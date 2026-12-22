@@ -84,19 +84,21 @@ pub fn export_metrics(snapshot: &RuntimeSnapshot) -> String {
     body
 }
 
-/// Appends one `<name>{engine="<id>"} 1` line per distinct Engine id, in first-seen order.
+/// Appends one `<name>{engine="<id>"} 1` line per distinct rendered label, in first-seen order.
 ///
 /// The id is escaped so a quote or newline inside a configured id cannot terminate the label or
-/// inject another exposition line. The same id may be listed by both Tracks; emitting it once
-/// keeps the name and label set unique, which the text format requires.
+/// inject another exposition line. The same id may be listed by both Tracks; emitting each
+/// rendered label once keeps the name and label set unique, which the text format requires.
+/// De-duplication keys on the rendered value so it never depends on the escaper being injective.
 fn push_engine_lines(lines: &mut Vec<String>, name: &str, engines: &[String]) {
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for engine in engines {
-        if seen.contains(&engine.as_str()) {
+        let label = sanitize_label(engine);
+        if seen.contains(&label) {
             continue;
         }
-        seen.push(engine);
-        lines.push(format!("{name}{{engine=\"{}\"}} 1", sanitize_label(engine)));
+        seen.push(label.clone());
+        lines.push(format!("{name}{{engine=\"{label}\"}} 1"));
     }
 }
 
