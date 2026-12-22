@@ -383,7 +383,7 @@ where
                     None => Ok(()),
                     Some(running) => running.kill_tree(KILL_BOUND).await,
                 };
-                if cancel.is_cancelled() && stopped.is_err() {
+                if cancel.is_cancelled() {
                     state.next(Observation::Cancelled)
                 } else {
                     match stopped {
