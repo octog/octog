@@ -440,13 +440,62 @@ fn detach_unconfirmed_session(client: RunningService<RoleClient, ClientConfig>, 
 
 async fn stop_session(client: RunningService<RoleClient, ClientConfig>, mut child: Child) {
     let _ = tokio::time::timeout(Duration::from_millis(250), client.cancel()).await;
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+    terminate_child_tree(&mut child).await;
 }
 
 async fn stop_session_after_failed_handshake(mut child: Child) {
-    let _ = child.start_kill();
+    terminate_child_tree(&mut child).await;
+}
+
+/// Kills the child's whole process tree and reaps the direct child.
+///
+/// The child is spawned as its own process-group leader on Unix, so killing only the direct
+/// child would leave helper processes spawned by an MCP server running.
+async fn terminate_child_tree(child: &mut Child) {
+    let pid = child.id();
+    if !kill_process_tree(pid) {
+        let _ = child.start_kill();
+    }
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+}
+
+fn kill_process_tree(pid: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal};
+        // The child leads its own process group; ESRCH means the group is already gone, which
+        // is a confirmed termination rather than an unresolved one.
+        pid.and_then(|pid| Pid::from_raw(pid.cast_signed()))
+            .is_some_and(|group| {
+                matches!(
+                    rustix::process::kill_process_group(group, Signal::KILL),
+                    Ok(()) | Err(rustix::io::Errno::SRCH)
+                )
+            })
+    }
+    #[cfg(windows)]
+    {
+        pid.is_some_and(|pid| {
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .map(|root| root.join("System32").join("taskkill.exe"))
+                .and_then(|taskkill| {
+                    std::process::Command::new(taskkill)
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .ok()
+                })
+                .is_some_and(|status| status.success())
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 #[async_trait]

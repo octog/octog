@@ -946,7 +946,7 @@ impl TaskRunner for Phase23BackgroundRunner {
     ) -> Result<String, AgentError> {
         let _ = (&self.workdir, &spec);
         Err(AgentError::EngineUnavailable {
-            reason: "background Task turns require a scheduler-assigned Attempt binding and are                      invoked through Orchestrator::run_turn"
+            reason: "background Task turns require a scheduler-assigned Attempt binding and are invoked through Orchestrator::run_turn"
                 .to_string(),
         })
     }

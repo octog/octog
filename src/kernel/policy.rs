@@ -102,7 +102,7 @@ fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
 
 fn command_tokens(text: &str) -> Vec<String> {
     text.to_ascii_lowercase()
-        .split_whitespace()
+        .split(|character: char| character.is_whitespace() || matches!(character, ';' | '|' | '&'))
         .map(|token| {
             token
                 .trim_matches(|character: char| {
@@ -123,6 +123,7 @@ fn command_tokens(text: &str) -> Vec<String> {
                             | '|'
                             | '&'
                             | ':'
+                            | '$'
                     )
                 })
                 .to_string()
@@ -137,16 +138,44 @@ fn is_git(tokens: &[String], index: usize) -> bool {
         .is_some_and(|token| token == "git" || token.ends_with("/git"))
 }
 
+/// Returns the subcommand token after `git` and its index, skipping global git options.
+fn git_subcommand(tokens: &[String], git_index: usize) -> Option<(usize, &str)> {
+    if !is_git(tokens, git_index) {
+        return None;
+    }
+    let mut index = git_index + 1;
+    while let Some(token) = tokens.get(index) {
+        if token.starts_with('-') {
+            let takes_separate_value = matches!(
+                token.as_str(),
+                "-C" | "-c"
+                    | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--config-env"
+                    | "--super-prefix"
+            );
+            index += if takes_separate_value && !token.contains('=') {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return Some((index, token.as_str()));
+    }
+    None
+}
+
 fn is_force_push(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains("force-push") || lower.contains("force_push") || lower.contains("forcepush") {
         return true;
     }
     let tokens = command_tokens(text);
-    let has_git_push = tokens
-        .iter()
-        .enumerate()
-        .any(|(index, token)| token == "push" && is_git(&tokens, index.wrapping_sub(1)));
+    let has_git_push = tokens.iter().enumerate().any(|(index, _)| {
+        git_subcommand(&tokens, index).is_some_and(|(_, subcommand)| subcommand == "push")
+    });
     if !has_git_push {
         return false;
     }
@@ -206,12 +235,10 @@ fn is_rm_rf_root(text: &str) -> bool {
 fn is_reset_remote_ref(text: &str) -> bool {
     let tokens = command_tokens(text);
     for index in 0..tokens.len() {
-        if tokens.get(index).is_none_or(|token| token != "reset")
-            || !is_git(&tokens, index.wrapping_sub(1))
-        {
+        let Some((subcommand_index, "reset")) = git_subcommand(&tokens, index) else {
             continue;
-        }
-        let rest = &tokens[index + 1..];
+        };
+        let rest = &tokens[subcommand_index + 1..];
         if !rest.iter().any(|token| token == "--hard") {
             continue;
         }
@@ -389,6 +416,14 @@ mod tests {
                 r#"{"command":"git push --force origin main"}"#,
             ),
             ("force_push", r#"{"command":"git push -f origin main"}"#),
+            (
+                "force_push",
+                r#"{"command":"git -C repo push --force origin main"}"#,
+            ),
+            (
+                "force_push",
+                r#"{"command":"git -c user.name=test push -f origin main"}"#,
+            ),
             ("rm_rf_root", r#"{"command":"rm -rf /"}"#),
             ("rm_rf_root", r#"{"command":"sudo rm -r -f /"}"#),
             (
@@ -397,7 +432,11 @@ mod tests {
             ),
             (
                 "reset_remote_ref",
-                r#"{"command":"git reset --hard refs/remotes/upstream/main"}"#,
+                r#"{"command":"git --git-dir=/repo/.git reset --hard origin/main"}"#,
+            ),
+            (
+                "reset_remote_ref",
+                r#"{"command":"git -C repo reset --hard refs/remotes/upstream/main"}"#,
             ),
         ];
         for (expected, input) in cases {
@@ -407,6 +446,9 @@ mod tests {
         }
         assert!(blast_radius_action("mcp__fs__read", r#"{"path":"/tmp/a"}"#).is_none());
         assert!(blast_radius_action("mcp__shell__run", r#"{"command":"git status"}"#).is_none());
+        assert!(
+            blast_radius_action("mcp__shell__run", r#"{"command":"git -C repo status"}"#).is_none()
+        );
         assert!(
             blast_radius_action(
                 "mcp__shell__run",

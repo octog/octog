@@ -825,19 +825,23 @@ impl ToolOperationLedger for SqliteOperationLedger {
                 reason: format!("task {} is not Running", start.task_id),
             });
         }
-        let attempt_session = sqlx::query_scalar::<_, String>(
-            "SELECT session_id FROM attempts WHERE id = ? AND task_id = ?",
+        // The Engine creates the Session (and therefore its Session ID) inside `create_session`,
+        // after the Attempt exists. Validate the Attempt/Task ownership here and record the
+        // runtime Session ID on the operation row; Attempt-to-Session dispatch binding is owned
+        // by the dispatch layer.
+        let attempt_belongs_to_task = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE id = ? AND task_id = ?)",
         )
         .bind(start.attempt_id.as_str())
         .bind(start.task_id.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_row)?;
-        if attempt_session.as_deref() != Some(start.session_id.as_str()) {
+        if attempt_belongs_to_task != 1 {
             tx.rollback().await.map_err(unavailable)?;
             return Err(StorageError::PreconditionFailed {
                 reason: format!(
-                    "session does not match attempt {} of task {}",
+                    "attempt {} does not belong to task {}",
                     start.attempt_id, start.task_id
                 ),
             });

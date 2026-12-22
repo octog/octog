@@ -6,18 +6,22 @@
 //! These tests use a temporary SQLite database and a scripted stdio MCP server; they never touch
 //! `~/.octog` or any real harness. The mock server is repository test code.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::{FakeProvider, Reply};
 use octog::adapters::mcp::{McpServerSpec, McpToolProxy};
 use octog::adapters::storage::sqlite::ledger::{
     SqliteOperationLedger, SqliteStartupReconciliation,
 };
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
-use octog::bootstrap::{Config, build, build_persistent};
+use octog::bootstrap::composition_root::{ToolGovernance, build_persistent_with_governance};
+use octog::bootstrap::{Config, LlmSettings, build, build_persistent};
 use octog::contracts::errors::{AgentError, PermissionError, ToolError};
 use octog::contracts::events::AgentEvent;
 use octog::contracts::models::{AttemptId, EffortTier, SessionId, TaskId, Track};
@@ -211,6 +215,79 @@ impl SessionFactory for MockSessionFactory {
             session_id: self.session_id.clone(),
             calls: self.calls.clone(),
             executor: Arc::clone(&self.executor),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct ProbeCounters {
+    create: AtomicUsize,
+    prompt: AtomicUsize,
+    cancel: AtomicUsize,
+    close: AtomicUsize,
+}
+
+struct NeverPromptSession {
+    session_id: String,
+    counters: Arc<ProbeCounters>,
+}
+
+#[async_trait]
+impl AgentSession for NeverPromptSession {
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    async fn prompt(
+        &self,
+        _input: String,
+        _event_tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<String, AgentError> {
+        self.counters.prompt.fetch_add(1, Ordering::SeqCst);
+        Err(AgentError::Protocol {
+            reason: "a cancelled turn must not start the prompt".to_string(),
+        })
+    }
+
+    async fn set_effort(&self, _tier: EffortTier) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    async fn cancel(&self) -> Result<(), AgentError> {
+        self.counters.cancel.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), AgentError> {
+        self.counters.close.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct CreateGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+struct TrackingSessionFactory {
+    counters: Arc<ProbeCounters>,
+    create_gate: Option<Arc<CreateGate>>,
+}
+
+#[async_trait]
+impl SessionFactory for TrackingSessionFactory {
+    async fn create_session(
+        &self,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError> {
+        if let Some(gate) = &self.create_gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
+        self.counters.create.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(NeverPromptSession {
+            session_id: "session-tracking".to_string(),
+            counters: Arc::clone(&self.counters),
         }))
     }
 }
@@ -1106,6 +1183,172 @@ async fn a12_orchestrator_run_turn_returns_per_call_outcomes_in_ledger() {
         );
         assert!(record.output_json.is_some());
     }
+}
+
+fn provider_tool_call_frame(id: &str, name: &str, arguments: &str) -> String {
+    serde_json::json!({
+        "choices": [{
+            "delta": { "tool_calls": [{
+                "index": 0,
+                "id": id,
+                "function": { "name": name, "arguments": arguments }
+            }] },
+            "finish_reason": "tool_calls"
+        }]
+    })
+    .to_string()
+}
+
+fn provider_text_frame(text: &str) -> String {
+    serde_json::json!({
+        "choices": [{ "delta": { "content": text }, "finish_reason": null }]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn a12_production_wiring_runs_governed_turn_through_application() {
+    let provider = FakeProvider::start(vec![
+        Reply::Sse(vec![provider_tool_call_frame(
+            "call-production",
+            "mcp__mock__write",
+            r#"{"value":"through-production-wiring"}"#,
+        )]),
+        Reply::Sse(vec![provider_text_frame("production wiring ok")]),
+    ])
+    .await;
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("production-mcp.log");
+    let config = Config::new(dir.path()).with_llm(LlmSettings {
+        base_url: provider.base_url(),
+        model: "test-model".to_string(),
+        api_key_env: None,
+        provider: "openai-compatible".to_string(),
+    });
+    let governance = ToolGovernance::new()
+        .with_policy(NamedPolicy::new("allow-mock-write", ["mcp__mock__write"]))
+        .with_mcp_server(mock_spec("mock", &log, None, None));
+    let (composition, _publisher) = build_persistent_with_governance(&config, governance)
+        .await
+        .expect("build persistent composition with governance");
+    let pool = open(&config.database_path())
+        .await
+        .expect("open the same database");
+    // The Engine generates its own Session ID during create_session; the Attempt cannot be
+    // pre-bound to it. Seed an ordinary Attempt and let the Operation record the actual Session.
+    seed_task(
+        &pool,
+        "task-production",
+        "attempt-production",
+        "session-placeholder",
+    )
+    .await;
+
+    let application = composition.application().expect("application").clone();
+    let request = TurnRequest::new(
+        TaskId::new("task-production"),
+        AttemptId::new("attempt-production"),
+        "hello",
+        SessionOptions {
+            track: Track::Chat,
+            workdir: dir.path().display().to_string(),
+            ..SessionOptions::default()
+        },
+    )
+    .with_snapshot_hash("snapshot-production-wiring");
+    let turn = tokio::time::timeout(Duration::from_secs(20), application.run_turn(request))
+        .await
+        .expect("production turn finishes");
+    assert_eq!(
+        turn.output.expect("production turn succeeds"),
+        "production wiring ok"
+    );
+    assert_eq!(turn.tool_calls.len(), 1);
+    assert!(turn.tool_calls[0].ok, "{:?}", turn.tool_calls[0]);
+    let rows = operation_rows(&pool, "task-production").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, "Succeeded");
+    assert_eq!(rows[0].tool_name, "mcp__mock__write");
+    assert_ne!(rows[0].session_id, "session-placeholder");
+    assert!(
+        rows[0].session_id.contains("openai-compatible:chat-"),
+        "the operation records the real Engine Session ID: {rows:?}"
+    );
+    let entries = log_entries(&log);
+    assert!(
+        entries.iter().any(|entry| entry["event"] == "call_started")
+            && entries
+                .iter()
+                .any(|entry| entry["event"] == "call_completed"),
+        "production wiring reached the mock MCP server: {entries:?}"
+    );
+    assert_eq!(provider.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a09_pre_cancelled_turn_never_creates_or_starts_a_session() {
+    let counters = Arc::new(ProbeCounters::default());
+    let factory = Arc::new(TrackingSessionFactory {
+        counters: Arc::clone(&counters),
+        create_gate: None,
+    });
+    let orchestrator = Orchestrator::new(factory);
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let request = TurnRequest::new(
+        TaskId::new("task-pre-cancel"),
+        AttemptId::new("attempt-pre-cancel"),
+        "hello",
+        SessionOptions::default(),
+    )
+    .with_cancellation(cancellation);
+    let result = run_turn(Arc::new(orchestrator), request).await;
+    assert!(matches!(result.output, Err(AgentError::Cancelled)));
+    assert_eq!(
+        counters.create.load(Ordering::SeqCst),
+        0,
+        "a pre-cancelled turn must not create a Session"
+    );
+    assert_eq!(counters.prompt.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.close.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a09_cancellation_during_session_creation_never_starts_a_prompt() {
+    let counters = Arc::new(ProbeCounters::default());
+    let gate = Arc::new(CreateGate {
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let factory = Arc::new(TrackingSessionFactory {
+        counters: Arc::clone(&counters),
+        create_gate: Some(Arc::clone(&gate)),
+    });
+    let orchestrator = Arc::new(Orchestrator::new(factory));
+    let cancellation = CancellationToken::new();
+    let request = TurnRequest::new(
+        TaskId::new("task-create-cancel"),
+        AttemptId::new("attempt-create-cancel"),
+        "hello",
+        SessionOptions::default(),
+    )
+    .with_cancellation(cancellation.clone());
+    let running = tokio::spawn(async move { orchestrator.run_turn(request).await });
+    gate.started.notified().await;
+    cancellation.cancel();
+    gate.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("turn finishes")
+        .expect("turn task");
+    assert!(matches!(result.output, Err(AgentError::Cancelled)));
+    assert_eq!(counters.create.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        counters.prompt.load(Ordering::SeqCst),
+        0,
+        "a Session created after cancellation must not enter its prompt"
+    );
+    assert_eq!(counters.close.load(Ordering::SeqCst), 1);
 }
 
 fn source_files(root: &Path) -> Vec<PathBuf> {

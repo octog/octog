@@ -164,6 +164,12 @@ impl Orchestrator {
                 tool_calls: Vec::new(),
             };
         }
+        if request.cancellation.is_cancelled() {
+            return TurnResult {
+                output: Err(AgentError::Cancelled),
+                tool_calls: Vec::new(),
+            };
+        }
 
         let session = match self.sessions.create_session(request.options.clone()).await {
             Ok(session) => session,
@@ -174,6 +180,13 @@ impl Orchestrator {
                 };
             }
         };
+        if request.cancellation.is_cancelled() {
+            let _ = session.close().await;
+            return TurnResult {
+                output: Err(AgentError::Cancelled),
+                tool_calls: Vec::new(),
+            };
+        }
 
         let session_id = SessionId::new(session.session_id());
         let cancellation = request.cancellation.clone();
@@ -193,14 +206,17 @@ impl Orchestrator {
 
         let prompt = with_tool_scope(Arc::clone(&scope), session.prompt(request.input, event_tx));
         tokio::pin!(prompt);
+        // Poll the prompt before checking cancellation so the Session has registered its active
+        // turn before `session.cancel()` is called. If the token was cancelled during
+        // `create_session`, the pre-check above already returned without starting the prompt.
         let output = tokio::select! {
             biased;
+            result = &mut prompt => result,
             () = cancellation.cancelled() => {
                 let _ = session.cancel().await;
                 let _ = (&mut prompt).await;
                 Err(AgentError::Cancelled)
             }
-            result = &mut prompt => result,
         };
         // Wait for any governed call whose future the Engine dropped to finish its durable
         // terminal write (or leave the row Executing for unconfirmed cancellation).
