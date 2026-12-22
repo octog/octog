@@ -85,6 +85,10 @@ async fn a01_production_router_serves_metrics_as_prometheus_text() {
         "the route must serve exactly the Phase 7 export"
     );
     assert!(
+        body.ends_with('\n'),
+        "the Prometheus text format requires the last line to end with a line feed"
+    );
+    assert!(
         body.contains("octog_tasks_total{status=\"created\"}"),
         "the export must carry the Task counters: {body}"
     );

@@ -42,7 +42,7 @@ $env:OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 
 The default binds only `127.0.0.1`. Do not expose the service to the public internet; the repository
 does not yet ship TLS, authentication, or reverse-proxy configuration.
-Once `GET /metrics` is delivered, the same boundary applies: deployments should restrict it to a
+`GET /metrics` is delivered under the same boundary: deployments should restrict it to a
 trusted monitoring network by default, or enforce access control through a reverse proxy; never
 expose an unprotected metrics endpoint directly to the public internet. Even when the metrics
 snapshot is DLP-sanitized, metric names, labels, and runtime status can still leak system

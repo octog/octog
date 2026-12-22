@@ -36,7 +36,8 @@ impl StructuredEvent {
 /// Deterministic, machine-readable metrics export.
 ///
 /// Labels are restricted to snapshot values that are already sanitized. No prompt, model output,
-/// credential, token, or path is accepted by this API.
+/// credential, token, or path is accepted by this API. The output ends with a line feed, as the
+/// Prometheus text format 0.0.4 requires of the last line.
 pub fn export_metrics(snapshot: &RuntimeSnapshot) -> String {
     let mut lines = Vec::new();
     for count in &snapshot.tasks.counts {
@@ -70,7 +71,9 @@ pub fn export_metrics(snapshot: &RuntimeSnapshot) -> String {
     for engine in &snapshot.engines.fallback {
         lines.push(format!("octog_engines_fallback{{engine=\"{engine}\"}} 1"));
     }
-    lines.join("\n")
+    let mut body = lines.join("\n");
+    body.push('\n');
+    body
 }
 
 /// Deterministic, sanitized audit export for lifecycle events.
