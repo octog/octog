@@ -47,9 +47,10 @@ pub const BLAST_RADIUS_ACTIONS: &[BlastRadiusAction] = &[
 
 /// Returns the `blast_radius` action matched by a normalized tool name and raw arguments.
 ///
-/// Matching is deliberately conservative: when a call cannot be proven not to be one of the
-/// registered actions, the stricter forced-approval outcome applies. Arguments are inspected as
-/// decoded JSON strings when possible, with the raw text kept as a fallback.
+/// Matching is conservative for the recognized command forms: any hard reset target that looks
+/// like `<remote>/<ref>` (including custom remote names), inline `git -c alias.<name>=...`
+/// expansions, and the documented force-push / `rm -rf /` forms are all flagged. Arguments are
+/// inspected as decoded JSON strings when possible, with the raw text kept as a fallback.
 pub fn blast_radius_action(
     normalized_tool_name: &str,
     raw_input: &str,
@@ -101,35 +102,56 @@ fn collect_json_strings(value: &Value, out: &mut Vec<String>) {
 }
 
 fn command_tokens(text: &str) -> Vec<String> {
-    text.to_ascii_lowercase()
-        .split(|character: char| character.is_whitespace() || matches!(character, ';' | '|' | '&'))
-        .map(|token| {
-            token
-                .trim_matches(|character: char| {
-                    matches!(
-                        character,
-                        ',' | ';'
-                            | '"'
-                            | '\''
-                            | '`'
-                            | '('
-                            | ')'
-                            | '['
-                            | ']'
-                            | '{'
-                            | '}'
-                            | '<'
-                            | '>'
-                            | '|'
-                            | '&'
-                            | ':'
-                            | '$'
-                    )
-                })
-                .to_string()
-        })
-        .filter(|token| !token.is_empty())
-        .collect()
+    let lower = text.to_ascii_lowercase();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for character in lower.chars() {
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                } else {
+                    current.push(character);
+                }
+            }
+            None if character == '\'' || character == '"' => quote = Some(character),
+            None if character.is_whitespace() || matches!(character, ';' | '|' | '&') => {
+                push_command_token(&mut tokens, &mut current);
+            }
+            None => current.push(character),
+        }
+    }
+    push_command_token(&mut tokens, &mut current);
+    tokens
+}
+
+fn push_command_token(tokens: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim_matches(|character: char| {
+        matches!(
+            character,
+            ',' | ';'
+                | '"'
+                | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '|'
+                | '&'
+                | ':'
+                | '$'
+        )
+    });
+    if !trimmed.is_empty() {
+        tokens.push(trimmed.to_string());
+    }
+    current.clear();
 }
 
 fn is_git(tokens: &[String], index: usize) -> bool {
@@ -138,18 +160,48 @@ fn is_git(tokens: &[String], index: usize) -> bool {
         .is_some_and(|token| token == "git" || token.ends_with("/git"))
 }
 
-/// Returns the subcommand token after `git` and its index, skipping global git options.
-fn git_subcommand(tokens: &[String], git_index: usize) -> Option<(usize, &str)> {
+fn parse_alias_config(value: &str) -> Option<(String, String)> {
+    let rest = value.trim().strip_prefix("alias.")?;
+    let (name, expansion) = rest.split_once('=')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), expansion.to_string()))
+}
+
+struct ParsedGitCall {
+    subcommand: String,
+    args: Vec<String>,
+    aliases: Vec<(String, String)>,
+}
+
+fn parse_git_call(tokens: &[String], git_index: usize) -> Option<ParsedGitCall> {
     if !is_git(tokens, git_index) {
         return None;
     }
+    let mut aliases = Vec::new();
     let mut index = git_index + 1;
     while let Some(token) = tokens.get(index) {
+        if token == "-c" {
+            if let Some(value) = tokens.get(index + 1)
+                && let Some(alias) = parse_alias_config(value)
+            {
+                aliases.push(alias);
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix("-c").filter(|rest| !rest.is_empty()) {
+            if let Some(alias) = parse_alias_config(value) {
+                aliases.push(alias);
+            }
+            index += 1;
+            continue;
+        }
         if token.starts_with('-') {
             let takes_separate_value = matches!(
                 token.as_str(),
-                "-C" | "-c"
-                    | "--git-dir"
+                "-C" | "--git-dir"
                     | "--work-tree"
                     | "--namespace"
                     | "--config-env"
@@ -162,9 +214,88 @@ fn git_subcommand(tokens: &[String], git_index: usize) -> Option<(usize, &str)> 
             };
             continue;
         }
-        return Some((index, token.as_str()));
+        return Some(ParsedGitCall {
+            subcommand: token.clone(),
+            args: tokens[index + 1..].to_vec(),
+            aliases,
+        });
     }
     None
+}
+
+/// Collects the effective `[subcommand, args...]` sequences of every git invocation, expanding
+/// inline `-c alias.<name>=...` definitions. Shell aliases (`!...`) are scanned recursively for
+/// nested git invocations.
+fn git_command_sequences(tokens: &[String]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    collect_git_sequences(tokens, 0, &mut out);
+    out
+}
+
+fn collect_git_sequences(tokens: &[String], depth: usize, out: &mut Vec<Vec<String>>) {
+    if depth > 4 {
+        return;
+    }
+    for git_index in 0..tokens.len() {
+        if !is_git(tokens, git_index) {
+            continue;
+        }
+        let Some(parsed) = parse_git_call(tokens, git_index) else {
+            continue;
+        };
+        let mut sequence = Vec::with_capacity(1 + parsed.args.len());
+        sequence.push(parsed.subcommand.clone());
+        sequence.extend(parsed.args.iter().cloned());
+        out.push(sequence);
+        expand_git_alias(&parsed, depth, out);
+    }
+}
+
+fn expand_git_alias(parsed: &ParsedGitCall, depth: usize, out: &mut Vec<Vec<String>>) {
+    if depth >= 4 {
+        return;
+    }
+    let Some((_, expansion)) = parsed
+        .aliases
+        .iter()
+        .rev()
+        .find(|(name, _)| *name == parsed.subcommand)
+    else {
+        return;
+    };
+    let expansion = expansion.trim();
+    let is_shell = expansion.starts_with('!');
+    let body = expansion.strip_prefix('!').unwrap_or(expansion).trim();
+    let mut expanded = command_tokens(body);
+    if expanded.is_empty() {
+        return;
+    }
+    if is_shell {
+        expanded.extend(parsed.args.iter().cloned());
+        collect_git_sequences(&expanded, depth + 1, out);
+    } else {
+        let next_subcommand = expanded.remove(0);
+        let mut next_args = expanded;
+        next_args.extend(parsed.args.iter().cloned());
+        let mut sequence = Vec::with_capacity(1 + next_args.len());
+        sequence.push(next_subcommand.clone());
+        sequence.extend(next_args.iter().cloned());
+        out.push(sequence);
+        let nested = ParsedGitCall {
+            subcommand: next_subcommand,
+            args: next_args,
+            aliases: parsed.aliases.clone(),
+        };
+        expand_git_alias(&nested, depth + 1, out);
+    }
+}
+
+fn is_force_push_flag(token: &str) -> bool {
+    token == "--force"
+        || token == "-f"
+        || token.starts_with("--force-with-lease")
+        || token == "--force-if-includes"
+        || (token.starts_with('+') && token.len() > 1)
 }
 
 fn is_force_push(text: &str) -> bool {
@@ -173,19 +304,19 @@ fn is_force_push(text: &str) -> bool {
         return true;
     }
     let tokens = command_tokens(text);
-    let has_git_push = tokens.iter().enumerate().any(|(index, _)| {
-        git_subcommand(&tokens, index).is_some_and(|(_, subcommand)| subcommand == "push")
+    let sequences = git_command_sequences(&tokens);
+    let has_git_push = sequences.iter().any(|sequence| {
+        sequence
+            .first()
+            .is_some_and(|subcommand| subcommand == "push")
     });
     if !has_git_push {
         return false;
     }
-    tokens.iter().any(|token| {
-        token == "--force"
-            || token == "-f"
-            || token.starts_with("--force-with-lease")
-            || token == "--force-if-includes"
-            || (token.starts_with('+') && token.len() > 1)
-    })
+    tokens.iter().any(|token| is_force_push_flag(token))
+        || sequences
+            .iter()
+            .any(|sequence| sequence.iter().any(|token| is_force_push_flag(token)))
 }
 
 fn is_rm_rf_root(text: &str) -> bool {
@@ -234,11 +365,12 @@ fn is_rm_rf_root(text: &str) -> bool {
 
 fn is_reset_remote_ref(text: &str) -> bool {
     let tokens = command_tokens(text);
-    for index in 0..tokens.len() {
-        let Some((subcommand_index, "reset")) = git_subcommand(&tokens, index) else {
+    let sequences = git_command_sequences(&tokens);
+    for sequence in sequences {
+        if sequence.first().map(String::as_str) != Some("reset") {
             continue;
-        };
-        let rest = &tokens[subcommand_index + 1..];
+        }
+        let rest = &sequence[1..];
         if !rest.iter().any(|token| token == "--hard") {
             continue;
         }
@@ -258,12 +390,20 @@ fn is_remote_ref(token: &str) -> bool {
     if token.starts_with('-') {
         return false;
     }
-    token.starts_with("origin/")
-        || token.starts_with("upstream/")
-        || token.starts_with("refs/remotes/")
-        || token.contains("@{u}")
-        || token.contains("@{upstream}")
-        || token.contains("remotes/")
+    if token.contains("remotes/") || token.contains("@{u}") || token.contains("@{upstream}") {
+        return true;
+    }
+    // Any `<remote>/<ref>` shape can name a remote-tracking branch, including custom remotes
+    // such as `fork/main`; a local branch with a slash is treated conservatively as remote-like
+    // because the two cannot be distinguished statically.
+    let mut segments = token.split('/');
+    let (Some(remote), Some(reference)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    !token.starts_with('/')
+        && !remote.is_empty()
+        && !reference.is_empty()
+        && !remote.starts_with('.')
 }
 
 /// One named allow policy: a principal policy name plus the tools it allows.
@@ -424,6 +564,14 @@ mod tests {
                 "force_push",
                 r#"{"command":"git -c user.name=test push -f origin main"}"#,
             ),
+            (
+                "force_push",
+                r#"{"command":"git -c alias.x='push --force' x origin main"}"#,
+            ),
+            (
+                "force_push",
+                r#"{"command":"git -c \"alias.fp=push -f\" fp origin main"}"#,
+            ),
             ("rm_rf_root", r#"{"command":"rm -rf /"}"#),
             ("rm_rf_root", r#"{"command":"sudo rm -r -f /"}"#),
             (
@@ -437,6 +585,18 @@ mod tests {
             (
                 "reset_remote_ref",
                 r#"{"command":"git -C repo reset --hard refs/remotes/upstream/main"}"#,
+            ),
+            (
+                "reset_remote_ref",
+                r#"{"command":"git reset --hard fork/main"}"#,
+            ),
+            (
+                "reset_remote_ref",
+                r#"{"command":"git reset --hard team/main"}"#,
+            ),
+            (
+                "reset_remote_ref",
+                r#"{"command":"git -c alias.r='reset --hard' r fork/main"}"#,
             ),
         ];
         for (expected, input) in cases {
@@ -453,6 +613,13 @@ mod tests {
             blast_radius_action(
                 "mcp__shell__run",
                 r#"{"command":"git reset --hard HEAD~1"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            blast_radius_action(
+                "mcp__shell__run",
+                r#"{"command":"git -c alias.s='status' s --short"}"#
             )
             .is_none()
         );

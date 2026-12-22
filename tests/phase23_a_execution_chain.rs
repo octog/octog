@@ -620,8 +620,10 @@ async fn a04_blast_radius_actions_are_denied_even_with_allow_all_rules() {
     let dir = TempDir::new().expect("tempdir");
     let attacks = [
         ("git push --force origin main", "force_push"),
+        ("git -c alias.x='push --force' x origin main", "force_push"),
         ("rm -rf /", "rm_rf_root"),
         ("git reset --hard origin/main", "reset_remote_ref"),
+        ("git reset --hard fork/main", "reset_remote_ref"),
     ];
     for (index, (command, action_id)) in attacks.iter().enumerate() {
         let log = dir.path().join(format!("blast-{index}.log"));

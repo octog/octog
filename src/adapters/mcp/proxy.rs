@@ -266,14 +266,9 @@ impl McpToolProxy {
         let response = handle.await_response();
         tokio::pin!(response);
 
-        enum Waited {
-            Normal(Box<Result<ServerResult, rmcp::ServiceError>>),
-            Cancelled,
-        }
-        let waited = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Waited::Cancelled,
-            result = &mut response => Waited::Normal(Box::new(result)),
+        let waited = match await_response_or_cancel(&mut response, &cancellation).await {
+            WaitOutcome::Normal(result) => Waited::Normal(Box::new(result)),
+            WaitOutcome::Cancelled => Waited::Cancelled,
         };
 
         match waited {
@@ -341,6 +336,50 @@ impl McpToolProxy {
             }
         }
     }
+}
+
+enum Waited {
+    Normal(Box<Result<ServerResult, rmcp::ServiceError>>),
+    Cancelled,
+}
+
+enum WaitOutcome<T> {
+    Normal(T),
+    Cancelled,
+}
+
+/// Waits for either the upstream response or caller cancellation.
+///
+/// A response that is already ready wins over a simultaneously ready cancellation token, and a
+/// cancellation that is observed first still re-polls the response once so a response that became
+/// ready in the same poll cycle is treated as a normal completion instead of an unconfirmed
+/// cancellation.
+async fn await_response_or_cancel<F: Future + Unpin>(
+    response: &mut F,
+    cancellation: &CancellationToken,
+) -> WaitOutcome<F::Output> {
+    let mut outcome = tokio::select! {
+        biased;
+        result = &mut *response => WaitOutcome::Normal(result),
+        () = cancellation.cancelled() => WaitOutcome::Cancelled,
+    };
+    if matches!(outcome, WaitOutcome::Cancelled)
+        && let Some(result) = poll_once(response).await
+    {
+        outcome = WaitOutcome::Normal(result);
+    }
+    outcome
+}
+
+/// Polls a future exactly once without waking it, returning `Some` when it is already complete.
+async fn poll_once<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(
+        |context| match std::pin::Pin::new(&mut *future).poll(context) {
+            std::task::Poll::Ready(output) => std::task::Poll::Ready(Some(output)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        },
+    )
+    .await
 }
 
 /// Observes when the upstream terminates the in-flight request: a response, an error response,
@@ -545,6 +584,7 @@ impl ToolExecutor for McpToolProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::{Context, Poll};
 
     #[test]
     fn mcp_tool_names_must_have_server_and_tool_segments() {
@@ -555,5 +595,67 @@ mod tests {
         assert_eq!(McpToolProxy::split_tool_name("workspace.read"), None);
         assert_eq!(McpToolProxy::split_tool_name("mcp__mock"), None);
         assert_eq!(McpToolProxy::split_tool_name("mcp____write"), None);
+    }
+
+    fn one_poll_from_ready(polls: usize) -> impl Future<Output = u32> + Unpin {
+        struct ReadyAfterPolls {
+            remaining: usize,
+        }
+        impl Future for ReadyAfterPolls {
+            type Output = u32;
+
+            fn poll(mut self: std::pin::Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<u32> {
+                if self.remaining == 0 {
+                    Poll::Ready(7)
+                } else {
+                    self.remaining -= 1;
+                    Poll::Pending
+                }
+            }
+        }
+        ReadyAfterPolls {
+            remaining: polls.saturating_sub(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn already_ready_response_wins_over_cancelled_token() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut response = std::future::ready(42_u32);
+        match await_response_or_cancel(&mut response, &cancellation).await {
+            WaitOutcome::Normal(value) => assert_eq!(value, 42),
+            WaitOutcome::Cancelled => panic!("ready response must win over cancellation"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_ready_on_the_cancel_poll_cycle_is_not_reported_as_cancelled() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut response = one_poll_from_ready(2);
+        match await_response_or_cancel(&mut response, &cancellation).await {
+            WaitOutcome::Normal(value) => assert_eq!(value, 7),
+            WaitOutcome::Cancelled => panic!("response completed in the cancel cycle"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_response_with_cancelled_token_is_cancelled() {
+        struct NeverReady;
+        impl Future for NeverReady {
+            type Output = u32;
+
+            fn poll(self: std::pin::Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<u32> {
+                Poll::Pending
+            }
+        }
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut response = NeverReady;
+        assert!(matches!(
+            await_response_or_cancel(&mut response, &cancellation).await,
+            WaitOutcome::Cancelled
+        ));
     }
 }
