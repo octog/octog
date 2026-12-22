@@ -49,6 +49,14 @@ Prompt，不注册工作，不启动 Engine 调用。
 模型输出、凭据或完整路径。快照失败返回不带原因的 `503`。当前 Background Track 队列块是占位：容量是配置
 常量，计数恒为 `0`。
 
+## 指标
+
+`GET /metrics` 以 Prometheus 文本格式（`text/plain; version=0.0.4`）输出同一份脱敏快照：
+`octog_tasks_total{status}`、`octog_queue_*`、`octog_resources_held` 和
+`octog_engines_{registered,preferred,fallback}{engine}`。与 `/api/status` 一样，它不包含 Prompt、
+模型输出、凭据或路径，并且**没有 authenticator**：请将其限制在可信监控网络内，或在前面加访问控制
+（见 `docs/DEPLOYMENT.md`）。快照失败返回不带原因的 `503`（`metrics unavailable`）。
+
 ## Task Watchdog SSE
 
 `GET /api/watchdog/events` 以 Server-Sent Events 广播 `task_timeout`。载荷只含 Task id。每个订阅者

@@ -1,7 +1,8 @@
 // Copyright (c) 2026 octog Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Axum runtime status boundary (spec section 17.6).
+//! Axum runtime status boundary (spec section 17.6). The Prometheus text view of the same
+//! snapshot lives in [`crate::runtime::metrics_http`].
 
 use std::sync::Arc;
 

@@ -11,6 +11,7 @@ pub mod evolution_skill;
 pub mod evolution_tool;
 pub mod interactive_track;
 pub mod memory_manager;
+pub mod metrics_http;
 pub mod notice_worker;
 
 pub mod notification_policy;

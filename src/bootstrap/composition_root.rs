@@ -699,6 +699,9 @@ async fn build_persistent_with_registry(
         process_identity(),
     )
     .with_runtime_status(monitor.clone())
+    .with_metrics_route(crate::runtime::metrics_http::metrics_router(
+        monitor.clone(),
+    ))
     .with_watchdog_feed(watchdog_feed, ingress.clone())
     .with_trusted_host_routes(trusted_host_routes)
     .with_inbox(notice_repository.clone())

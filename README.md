@@ -119,6 +119,8 @@ curl -s -X POST http://127.0.0.1:8080/api/tasks \
 curl -s http://127.0.0.1:8080/api/tasks
 curl -s http://127.0.0.1:8080/api/tasks/task-1
 curl -s http://127.0.0.1:8080/api/status
+# Prometheus text export of the same snapshot (no authenticator; keep on a trusted network):
+curl -s http://127.0.0.1:8080/metrics
 curl -s http://127.0.0.1:8080/api/schema/tasks
 ```
 

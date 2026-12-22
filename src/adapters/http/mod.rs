@@ -51,6 +51,15 @@ impl ServiceRouter {
         self
     }
 
+    /// Adds an already assembled Prometheus `/metrics` route.
+    ///
+    /// The route is built in `runtime`, next to `export_metrics`, because `adapters` must not
+    /// depend on `runtime`. No authenticator is attached, exactly like `/api/status`.
+    pub fn with_metrics_route(mut self, routes: Router) -> Self {
+        self.router = self.router.merge(routes);
+        self
+    }
+
     /// Adds the Task Watchdog SSE route; open streams end when `shutdown` fires.
     pub fn with_watchdog_feed(
         mut self,

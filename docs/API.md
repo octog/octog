@@ -57,6 +57,15 @@ identifiers, and recent error classes. It contains no prompts, model output, cre
 paths. A failed snapshot returns a `503` without a reason. The Background Track queue block is
 currently a placeholder: its capacity is a configuration constant and its counts are always `0`.
 
+## Metrics
+
+`GET /metrics` serves the same sanitized snapshot in Prometheus text format
+(`text/plain; version=0.0.4`): `octog_tasks_total{status}`, `octog_queue_*`,
+`octog_resources_held`, and `octog_engines_{registered,preferred,fallback}{engine}`. Like
+`/api/status`, it carries no prompts, model output, credentials, or paths, and it has **no
+authenticator**: restrict it to a trusted monitoring network or put access control in front of it
+(see `docs/DEPLOYMENT.md`). A failed snapshot returns a bare `503` (`metrics unavailable`).
+
 ## Task Watchdog SSE
 
 `GET /api/watchdog/events` broadcasts `task_timeout` over Server-Sent Events. The payload contains

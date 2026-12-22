@@ -113,6 +113,8 @@ curl -s -X POST http://127.0.0.1:8080/api/tasks \
 curl -s http://127.0.0.1:8080/api/tasks
 curl -s http://127.0.0.1:8080/api/tasks/task-1
 curl -s http://127.0.0.1:8080/api/status
+# 同一快照的 Prometheus 文本导出（无 authenticator；仅限可信网络）：
+curl -s http://127.0.0.1:8080/metrics
 curl -s http://127.0.0.1:8080/api/schema/tasks
 ```
 

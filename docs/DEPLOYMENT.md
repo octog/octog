@@ -61,6 +61,7 @@ verified against real external systems.
 | Liveness / readiness | `GET /healthz`, `GET /readyz` | Yes | Yes | Yes | Local process `NOT_RUN` |
 | Task API and Schema | `/api/tasks`, `/api/schema/tasks` | Yes | Yes | Yes | Local process `NOT_RUN` |
 | Runtime status snapshot | `GET /api/status` | Yes | Yes | Yes | Local process `NOT_RUN` |
+| Prometheus metrics | `GET /metrics` (same snapshot as `/api/status`; no authenticator) | Yes (Phase 7 library export) | Yes | Yes | Local process `NOT_RUN` |
 | Task Watchdog SSE | `GET /api/watchdog/events` | Yes | Yes | Yes | Local process `NOT_RUN` |
 | Phase 20 Inbox | `GET /api/inbox`, `POST /api/inbox/{intent_id}/close`, `POST /api/inbox/{intent_id}/ignore` | Yes | Yes | Yes | Local process / real notification channel `NOT_RUN` |
 | trusted-host status / outcome | `/api/trusted-host/retention-orchestration/...` | Yes | Yes | Yes (fail-closed) | `NOT_RUN` |
@@ -326,7 +327,10 @@ D-01…D-11 are covered by scripted fake child processes and temporary Git repos
 ## Verification
 
 1. Create, query, and cancel a Task: call `POST/GET /api/tasks`.
-2. Observe runtime status: `GET /api/status` returns a sanitized `RuntimeStatusMonitor` snapshot.
+2. Observe runtime status: `GET /api/status` returns a sanitized `RuntimeStatusMonitor` snapshot;
+   `GET /metrics` serves the same snapshot as Prometheus text for scrape jobs. Neither route has
+   an authenticator, so keep `/metrics` on a trusted monitoring network or behind a reverse proxy
+   that enforces access control; never expose it to the public Internet.
 3. Read SSE: connect to `GET /api/watchdog/events`; the event type is `task_timeout`.
 4. Run the four fixed gates:
 
