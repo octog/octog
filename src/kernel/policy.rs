@@ -8,7 +8,9 @@
 //! read [`BLAST_RADIUS_ACTIONS`] through [`blast_radius_action`], so an allow rule can never
 //! release one of these actions on its own.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -65,7 +67,7 @@ pub fn blast_radius_action(
 
 fn matches_action(id: &str, candidate: &str) -> bool {
     match id {
-        "force_push" => is_force_push(candidate),
+        "force_push" => is_force_push(candidate, current_workdir()),
         "rm_rf_root" => is_rm_rf_root(candidate),
         "reset_remote_ref" => is_reset_remote_ref(candidate),
         _ => false,
@@ -175,6 +177,17 @@ struct ParsedGitCall {
     aliases: Vec<(String, String)>,
 }
 
+impl std::fmt::Debug for ParsedGitCall {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParsedGitCall")
+            .field("subcommand", &self.subcommand)
+            .field("args", &self.args)
+            .field("aliases", &self.aliases)
+            .finish()
+    }
+}
+
 fn parse_git_call(tokens: &[String], git_index: usize) -> Option<ParsedGitCall> {
     if !is_git(tokens, git_index) {
         return None;
@@ -226,13 +239,21 @@ fn parse_git_call(tokens: &[String], git_index: usize) -> Option<ParsedGitCall> 
 /// Collects the effective `[subcommand, args...]` sequences of every git invocation, expanding
 /// inline `-c alias.<name>=...` definitions. Shell aliases (`!...`) are scanned recursively for
 /// nested git invocations.
-fn git_command_sequences(tokens: &[String]) -> Vec<Vec<String>> {
+fn git_command_sequences(
+    tokens: &[String],
+    repo_aliases: &BTreeMap<String, String>,
+) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    collect_git_sequences(tokens, 0, &mut out);
+    collect_git_sequences(tokens, 0, repo_aliases, &mut out);
     out
 }
 
-fn collect_git_sequences(tokens: &[String], depth: usize, out: &mut Vec<Vec<String>>) {
+fn collect_git_sequences(
+    tokens: &[String],
+    depth: usize,
+    repo_aliases: &BTreeMap<String, String>,
+    out: &mut Vec<Vec<String>>,
+) {
     if depth > 4 {
         return;
     }
@@ -240,27 +261,33 @@ fn collect_git_sequences(tokens: &[String], depth: usize, out: &mut Vec<Vec<Stri
         if !is_git(tokens, git_index) {
             continue;
         }
-        let Some(parsed) = parse_git_call(tokens, git_index) else {
-            continue;
-        };
-        let mut sequence = Vec::with_capacity(1 + parsed.args.len());
-        sequence.push(parsed.subcommand.clone());
-        sequence.extend(parsed.args.iter().cloned());
-        out.push(sequence);
-        expand_git_alias(&parsed, depth, out);
+        if let Some(parsed) = parse_git_call(tokens, git_index) {
+            let mut sequence = Vec::with_capacity(1 + parsed.args.len());
+            sequence.push(parsed.subcommand.clone());
+            sequence.extend(parsed.args.iter().cloned());
+            out.push(sequence);
+            expand_git_alias(&parsed, depth, repo_aliases, out);
+        }
     }
 }
 
-fn expand_git_alias(parsed: &ParsedGitCall, depth: usize, out: &mut Vec<Vec<String>>) {
+fn expand_git_alias(
+    parsed: &ParsedGitCall,
+    depth: usize,
+    repo_aliases: &BTreeMap<String, String>,
+    out: &mut Vec<Vec<String>>,
+) {
     if depth >= 4 {
         return;
     }
-    let Some((_, expansion)) = parsed
+    let expansion = parsed
         .aliases
         .iter()
         .rev()
-        .find(|(name, _)| *name == parsed.subcommand)
-    else {
+        .find(|(name, _)| name.as_str() == parsed.subcommand)
+        .map(|(_, expansion)| expansion.as_str())
+        .or_else(|| repo_aliases.get(&parsed.subcommand).map(String::as_str));
+    let Some(expansion) = expansion else {
         return;
     };
     let expansion = expansion.trim();
@@ -272,7 +299,7 @@ fn expand_git_alias(parsed: &ParsedGitCall, depth: usize, out: &mut Vec<Vec<Stri
     }
     if is_shell {
         expanded.extend(parsed.args.iter().cloned());
-        collect_git_sequences(&expanded, depth + 1, out);
+        collect_git_sequences(&expanded, depth + 1, repo_aliases, out);
     } else {
         let next_subcommand = expanded.remove(0);
         let mut next_args = expanded;
@@ -286,7 +313,7 @@ fn expand_git_alias(parsed: &ParsedGitCall, depth: usize, out: &mut Vec<Vec<Stri
             args: next_args,
             aliases: parsed.aliases.clone(),
         };
-        expand_git_alias(&nested, depth + 1, out);
+        expand_git_alias(&nested, depth + 1, repo_aliases, out);
     }
 }
 
@@ -298,13 +325,56 @@ fn is_force_push_flag(token: &str) -> bool {
         || (token.starts_with('+') && token.len() > 1)
 }
 
-fn is_force_push(text: &str) -> bool {
+thread_local! {
+    static WORKDIR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn current_workdir() -> Option<String> {
+    WORKDIR.with(|slot| slot.borrow().clone())
+}
+
+fn repo_aliases(workdir: &Option<String>) -> BTreeMap<String, String> {
+    let Some(directory) = workdir.as_deref().map(PathBuf::from) else {
+        return BTreeMap::new();
+    };
+    if !directory.is_absolute() {
+        return BTreeMap::new();
+    }
+    let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .arg("config")
+        .arg("--local")
+        .arg("--get-regexp")
+        .arg(r"^alias\.")
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    if !output.status.success() {
+        return BTreeMap::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(key, value)| {
+            let name = key.trim().strip_prefix("alias.")?;
+            Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+fn is_force_push(text: &str, workdir: Option<String>) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains("force-push") || lower.contains("force_push") || lower.contains("forcepush") {
         return true;
     }
     let tokens = command_tokens(text);
-    let sequences = git_command_sequences(&tokens);
+    let aliases = repo_aliases(&workdir);
+    let sequences = git_command_sequences(&tokens, &aliases);
     let has_git_push = sequences.iter().any(|sequence| {
         sequence
             .first()
@@ -365,7 +435,7 @@ fn is_rm_rf_root(text: &str) -> bool {
 
 fn is_reset_remote_ref(text: &str) -> bool {
     let tokens = command_tokens(text);
-    let sequences = git_command_sequences(&tokens);
+    let sequences = git_command_sequences(&tokens, &repo_aliases(&current_workdir()));
     for sequence in sequences {
         if sequence.first().map(String::as_str) != Some("reset") {
             continue;
@@ -548,8 +618,20 @@ mod tests {
         assert_eq!(ids, ["force_push", "rm_rf_root", "reset_remote_ref"]);
     }
 
+    fn set_workdir_for_test<T>(workdir: &str, run: impl FnOnce() -> T) -> T {
+        let previous = WORKDIR.with(|slot| slot.borrow().clone());
+        WORKDIR.with(|slot| *slot.borrow_mut() = Some(workdir.to_string()));
+        let result = run();
+        WORKDIR.with(|slot| *slot.borrow_mut() = previous);
+        result
+    }
+
     #[test]
     fn blast_radius_matcher_covers_each_registered_action() {
+        let repo_path = std::env::temp_dir()
+            .join("octog-policy-test-repo")
+            .display()
+            .to_string();
         let cases = [
             (
                 "force_push",
@@ -598,31 +680,48 @@ mod tests {
                 "reset_remote_ref",
                 r#"{"command":"git -c alias.r='reset --hard' r fork/main"}"#,
             ),
+            (
+                "force_push",
+                r#"{"command":"git fp origin main","workdir":"TEMP"}"#,
+            ),
+            (
+                "reset_remote_ref",
+                r#"{"command":"git rh","workdir":"TEMP"}"#,
+            ),
         ];
-        for (expected, input) in cases {
-            let matched = blast_radius_action("mcp__shell__run", input)
-                .unwrap_or_else(|| panic!("expected {expected} for {input}"));
-            assert_eq!(matched.id, expected);
+        for (expected, input) in cases.iter() {
+            let workdir_json = repo_path.replace('\\', "\\\\").replace('"', "\\\"");
+            let input = input.replace("TEMP", &workdir_json);
+            let matched = set_workdir_for_test(&repo_path, || {
+                blast_radius_action("mcp__shell__run", &input)
+            })
+            .unwrap_or_else(|| panic!("expected {expected} for {input}"));
+            assert_eq!(matched.id, *expected);
         }
-        assert!(blast_radius_action("mcp__fs__read", r#"{"path":"/tmp/a"}"#).is_none());
-        assert!(blast_radius_action("mcp__shell__run", r#"{"command":"git status"}"#).is_none());
-        assert!(
-            blast_radius_action("mcp__shell__run", r#"{"command":"git -C repo status"}"#).is_none()
-        );
-        assert!(
-            blast_radius_action(
-                "mcp__shell__run",
-                r#"{"command":"git reset --hard HEAD~1"}"#
-            )
-            .is_none()
-        );
-        assert!(
-            blast_radius_action(
-                "mcp__shell__run",
-                r#"{"command":"git -c alias.s='status' s --short"}"#
-            )
-            .is_none()
-        );
+        set_workdir_for_test(&repo_path, || {
+            assert!(blast_radius_action("mcp__fs__read", r#"{"path":"/tmp/a"}"#).is_none());
+            assert!(
+                blast_radius_action("mcp__shell__run", r#"{"command":"git status"}"#).is_none()
+            );
+            assert!(
+                blast_radius_action("mcp__shell__run", r#"{"command":"git -C repo status"}"#)
+                    .is_none()
+            );
+            assert!(
+                blast_radius_action(
+                    "mcp__shell__run",
+                    r#"{"command":"git reset --hard HEAD~1"}"#
+                )
+                .is_none()
+            );
+            assert!(
+                blast_radius_action(
+                    "mcp__shell__run",
+                    r#"{"command":"git -c alias.s='status' s --short"}"#
+                )
+                .is_none()
+            );
+        });
     }
 
     #[tokio::test]
