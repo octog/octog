@@ -628,10 +628,20 @@ mod tests {
 
     #[test]
     fn blast_radius_matcher_covers_each_registered_action() {
-        let repo_path = std::env::temp_dir()
-            .join("octog-policy-test-repo")
-            .display()
-            .to_string();
+        let repo = tempfile::tempdir().expect("temporary repository directory");
+        let repo_path = repo.path().display().to_string();
+        for arguments in [
+            vec!["init"],
+            vec!["config", "--local", "alias.fp", "push --force"],
+            vec!["config", "--local", "alias.rh", "reset --hard fork/main"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&arguments)
+                .current_dir(&repo_path)
+                .status()
+                .expect("git test setup");
+            assert!(status.success(), "git test setup failed: {arguments:?}");
+        }
         let cases = [
             (
                 "force_push",
