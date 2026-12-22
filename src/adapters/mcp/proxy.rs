@@ -261,31 +261,13 @@ impl McpToolProxy {
         let mut params = CallToolRequestParams::new(tool.to_string());
         params.arguments = Some(arguments);
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-        let send = async {
-            if cancellation.is_cancelled() {
-                None
-            } else {
-                Some(
-                    client
-                        .peer()
-                        .send_request_with_option(request, PeerRequestOptions::default())
-                        .await,
-                )
-            }
-        };
-        let handle = match tokio::select! {
-            _ = cancellation.cancelled() => None,
-            handle = send => handle,
-        } {
-            None => {
-                stop_session(client, child).await;
-                return Err(ToolError::Cancelled {
-                    tool: request_tool.to_string(),
-                    reason: "cancelled before the MCP call was sent".to_string(),
-                });
-            }
-            Some(Ok(handle)) => handle,
-            Some(Err(error)) => {
+        let handle = match client
+            .peer()
+            .send_request_with_option(request, PeerRequestOptions::default())
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
                 stop_session(client, child).await;
                 return Err(ToolError::Failed {
                     tool: request_tool.to_string(),
