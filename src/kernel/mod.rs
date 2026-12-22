@@ -9,6 +9,7 @@
 //! and `event_bus` land when they are first needed, in Phase 5 (context) and Phase 2
 //! (tools/events).
 
+pub mod agent_spec_validation;
 pub mod context_budget;
 pub mod effort_router;
 pub mod json_digest;

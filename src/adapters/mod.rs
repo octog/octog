@@ -6,6 +6,7 @@
 //! Adapters implement Ports declared in [`crate::contracts`] and must not depend on `runtime`
 //! (spec §3.2). Composition happens in `bootstrap/composition_root.rs`, never here.
 
+pub mod agent_spec;
 pub mod engines;
 pub mod gates;
 pub mod http;

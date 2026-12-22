@@ -7,6 +7,7 @@
 //! only mention domain types, primitive types and domain errors. Driver types and
 //! transaction handles are forbidden (spec §4.6).
 
+pub mod agent_spec;
 pub mod errors;
 pub mod events;
 pub mod evolution;
