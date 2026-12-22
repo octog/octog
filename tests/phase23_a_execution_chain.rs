@@ -1434,7 +1434,7 @@ fn a13_no_bypass_path_enumerates_tool_execution_call_sites() {
         .find("self.permission.decide(")
         .expect("permission decision call");
     let blast = tool_ledger
-        .find("blast_radius_action(&tool")
+        .find("blast_radius_action(")
         .expect("blast_radius registry check");
     let begin = tool_ledger
         .find("begin_tool_operation(start)")

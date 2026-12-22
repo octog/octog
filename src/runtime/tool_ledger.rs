@@ -173,7 +173,9 @@ impl GovernedState {
 
         // Both the PermissionHandler and this executor read the same kernel registry: even a
         // handler that returned AllowOnce cannot release a blast_radius action here.
-        if let Some(action) = blast_radius_action(&tool, &request.arguments_json) {
+        if let Some(action) =
+            blast_radius_action(&tool, &request.arguments_json, Some(scope.workdir.as_str()))
+        {
             let reason = format!(
                 "blast_radius action `{}` requires human approval and cannot be auto-released by the executor: {}",
                 action.id, action.description

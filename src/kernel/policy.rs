@@ -8,7 +8,6 @@
 //! read [`BLAST_RADIUS_ACTIONS`] through [`blast_radius_action`], so an allow rule can never
 //! release one of these actions on its own.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -56,20 +55,21 @@ pub const BLAST_RADIUS_ACTIONS: &[BlastRadiusAction] = &[
 pub fn blast_radius_action(
     normalized_tool_name: &str,
     raw_input: &str,
+    workdir: Option<&str>,
 ) -> Option<&'static BlastRadiusAction> {
     let candidates = input_candidates(normalized_tool_name, raw_input);
     BLAST_RADIUS_ACTIONS.iter().find(|action| {
         candidates
             .iter()
-            .any(|candidate| matches_action(action.id, candidate))
+            .any(|candidate| matches_action(action.id, candidate, workdir))
     })
 }
 
-fn matches_action(id: &str, candidate: &str) -> bool {
+fn matches_action(id: &str, candidate: &str, workdir: Option<&str>) -> bool {
     match id {
-        "force_push" => is_force_push(candidate, current_workdir()),
+        "force_push" => is_force_push(candidate, workdir),
         "rm_rf_root" => is_rm_rf_root(candidate),
-        "reset_remote_ref" => is_reset_remote_ref(candidate),
+        "reset_remote_ref" => is_reset_remote_ref(candidate, workdir),
         _ => false,
     }
 }
@@ -325,14 +325,6 @@ fn is_force_push_flag(token: &str) -> bool {
         || (token.starts_with('+') && token.len() > 1)
 }
 
-thread_local! {
-    static WORKDIR: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-fn current_workdir() -> Option<String> {
-    WORKDIR.with(|slot| slot.borrow().clone())
-}
-
 fn repo_aliases(workdir: &Option<String>) -> BTreeMap<String, String> {
     let Some(directory) = workdir.as_deref().map(PathBuf::from) else {
         return BTreeMap::new();
@@ -367,13 +359,13 @@ fn repo_aliases(workdir: &Option<String>) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn is_force_push(text: &str, workdir: Option<String>) -> bool {
+fn is_force_push(text: &str, workdir: Option<&str>) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains("force-push") || lower.contains("force_push") || lower.contains("forcepush") {
         return true;
     }
     let tokens = command_tokens(text);
-    let aliases = repo_aliases(&workdir);
+    let aliases = repo_aliases(&workdir.map(String::from));
     let sequences = git_command_sequences(&tokens, &aliases);
     let has_git_push = sequences.iter().any(|sequence| {
         sequence
@@ -433,9 +425,9 @@ fn is_rm_rf_root(text: &str) -> bool {
     false
 }
 
-fn is_reset_remote_ref(text: &str) -> bool {
+fn is_reset_remote_ref(text: &str, workdir: Option<&str>) -> bool {
     let tokens = command_tokens(text);
-    let sequences = git_command_sequences(&tokens, &repo_aliases(&current_workdir()));
+    let sequences = git_command_sequences(&tokens, &repo_aliases(&workdir.map(String::from)));
     for sequence in sequences {
         if sequence.first().map(String::as_str) != Some("reset") {
             continue;
@@ -567,8 +559,11 @@ impl PermissionHandler for NamedPolicyPermissionHandler {
                 reason: "tool name is empty".to_string(),
             });
         }
-        if let Some(action) = blast_radius_action(&request.normalized_tool_name, &request.raw_input)
-        {
+        if let Some(action) = blast_radius_action(
+            &request.normalized_tool_name,
+            &request.raw_input,
+            Some(&request.workdir),
+        ) {
             return Ok(PermissionDecision::Deny {
                 reason: format!(
                     "blast_radius action `{}` requires human approval and cannot be auto-released by a named policy: {}",
@@ -616,14 +611,6 @@ mod tests {
             .map(|action| action.id)
             .collect();
         assert_eq!(ids, ["force_push", "rm_rf_root", "reset_remote_ref"]);
-    }
-
-    fn set_workdir_for_test<T>(workdir: &str, run: impl FnOnce() -> T) -> T {
-        let previous = WORKDIR.with(|slot| slot.borrow().clone());
-        WORKDIR.with(|slot| *slot.borrow_mut() = Some(workdir.to_string()));
-        let result = run();
-        WORKDIR.with(|slot| *slot.borrow_mut() = previous);
-        result
     }
 
     #[test]
@@ -702,36 +689,46 @@ mod tests {
         for (expected, input) in cases.iter() {
             let workdir_json = repo_path.replace('\\', "\\\\").replace('"', "\\\"");
             let input = input.replace("TEMP", &workdir_json);
-            let matched = set_workdir_for_test(&repo_path, || {
-                blast_radius_action("mcp__shell__run", &input)
-            })
-            .unwrap_or_else(|| panic!("expected {expected} for {input}"));
+            let matched = blast_radius_action("mcp__shell__run", &input, Some(&repo_path))
+                .unwrap_or_else(|| panic!("expected {expected} for {input}"));
             assert_eq!(matched.id, *expected);
         }
-        set_workdir_for_test(&repo_path, || {
-            assert!(blast_radius_action("mcp__fs__read", r#"{"path":"/tmp/a"}"#).is_none());
-            assert!(
-                blast_radius_action("mcp__shell__run", r#"{"command":"git status"}"#).is_none()
-            );
-            assert!(
-                blast_radius_action("mcp__shell__run", r#"{"command":"git -C repo status"}"#)
-                    .is_none()
-            );
-            assert!(
-                blast_radius_action(
-                    "mcp__shell__run",
-                    r#"{"command":"git reset --hard HEAD~1"}"#
-                )
+        assert!(
+            blast_radius_action("mcp__fs__read", r#"{"path":"/tmp/a"}"#, Some(&repo_path))
                 .is_none()
-            );
-            assert!(
-                blast_radius_action(
-                    "mcp__shell__run",
-                    r#"{"command":"git -c alias.s='status' s --short"}"#
-                )
-                .is_none()
-            );
-        });
+        );
+        assert!(
+            blast_radius_action(
+                "mcp__shell__run",
+                r#"{"command":"git status"}"#,
+                Some(&repo_path)
+            )
+            .is_none()
+        );
+        assert!(
+            blast_radius_action(
+                "mcp__shell__run",
+                r#"{"command":"git -C repo status"}"#,
+                Some(&repo_path)
+            )
+            .is_none()
+        );
+        assert!(
+            blast_radius_action(
+                "mcp__shell__run",
+                r#"{"command":"git reset --hard HEAD~1"}"#,
+                Some(&repo_path)
+            )
+            .is_none()
+        );
+        assert!(
+            blast_radius_action(
+                "mcp__shell__run",
+                r#"{"command":"git -c alias.s='status' s --short"}"#,
+                Some(&repo_path)
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]
