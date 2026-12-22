@@ -274,3 +274,67 @@ fn missing_root_config_is_a_directory_error() {
     let error = AgentDirectory::load(&dir.path().join("nowhere")).expect_err("no directory");
     assert!(matches!(error, AgentSpecError::Directory { .. }), "{error}");
 }
+
+/// Review P1 through real YAML: a container of the wrong shape is rejected at its path, and
+/// `policies: [{yolo: true}]` can no longer slip past the open keyed-collection row.
+#[test]
+fn review_p1_wrong_shape_containers_are_rejected_through_the_loader() {
+    // (block key, injected YAML, expected path, expected kind, found kind)
+    let cases: Vec<(&str, &str, &'static str, &'static str, &'static str)> = vec![
+        (
+            "guardrails",
+            "guardrails: []\n",
+            "guardrails",
+            "a mapping",
+            "a list",
+        ),
+        ("tools", "tools: ~\n", "tools", "a mapping", "null"),
+        (
+            "guardrails",
+            "guardrails:\n  policies: [{yolo: true}]\n",
+            "guardrails.policies",
+            "a mapping keyed by name",
+            "a list",
+        ),
+        (
+            "guardrails",
+            "guardrails:\n  policies: ~\n",
+            "guardrails.policies",
+            "a mapping",
+            "null",
+        ),
+    ];
+    for (_key, injection, expected_path, expected, found) in cases {
+        let (_dir, root) = fixture();
+        let text = std::fs::read_to_string(root.join("config.yaml")).expect("read");
+        std::fs::write(root.join("config.yaml"), inject(&text, injection)).expect("write");
+        let error = AgentDirectory::load(&root).expect_err(injection);
+        assert_eq!(
+            error,
+            AgentSpecError::TypeMismatch {
+                path: expected_path.to_string(),
+                expected,
+                found,
+            },
+            "{injection}"
+        );
+    }
+}
+
+/// Review P2 through real YAML: `null` is not an empty string for a required scalar.
+#[test]
+fn review_p2_null_required_scalar_is_rejected_through_the_loader() {
+    let (_dir, root) = fixture();
+    let text = std::fs::read_to_string(root.join("config.yaml")).expect("read");
+    let mutated = inject(&text, "os_env:\n  cwd: ~\n");
+    std::fs::write(root.join("config.yaml"), mutated).expect("write");
+    let error = AgentDirectory::load(&root).expect_err("cwd: null");
+    assert_eq!(
+        error,
+        AgentSpecError::TypeMismatch {
+            path: "os_env.cwd".to_string(),
+            expected: "a string",
+            found: "null",
+        }
+    );
+}

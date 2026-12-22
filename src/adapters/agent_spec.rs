@@ -105,7 +105,7 @@ fn convert(
 ) -> Result<DocumentNode, AgentSpecError> {
     use yaml_serde::Value;
     match value {
-        Value::Null => Ok(DocumentNode::Scalar(String::new())),
+        Value::Null => Ok(DocumentNode::Null),
         Value::Bool(flag) => Ok(DocumentNode::Scalar(flag.to_string())),
         Value::Number(number) => Ok(DocumentNode::Scalar(number.to_string())),
         Value::String(text) => Ok(DocumentNode::Scalar(text.clone())),

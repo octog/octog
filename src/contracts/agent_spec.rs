@@ -289,6 +289,8 @@ pub enum AgentSpecError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DocumentNode {
+    /// A YAML `null` / `~`; kept distinct from an empty string so required strings reject it.
+    Null,
     /// A mapping; keys are kept in document order.
     Mapping(Vec<(String, DocumentNode)>),
     /// A sequence.
@@ -303,6 +305,17 @@ impl DocumentNode {
         match self {
             Self::Mapping(entries) => entries
                 .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the mapping's value for `key`; `None` for non-mappings or a missing key.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut DocumentNode> {
+        match self {
+            Self::Mapping(entries) => entries
+                .iter_mut()
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value),
             _ => None,
@@ -347,7 +360,7 @@ impl DocumentNode {
                     item.collect_mappings(format!("{path}[{index}]"), found);
                 }
             }
-            Self::Scalar(_) => {}
+            Self::Scalar(_) | Self::Null => {}
         }
     }
 }

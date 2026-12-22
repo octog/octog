@@ -60,6 +60,11 @@ const ALLOWED_KEYS: &[(&str, &[&str])] = &[
     ("guardrails.policies.*.arguments", &["*"]),
 ];
 
+/// Collections keyed by an open name (`guardrails.policies`): every child must be a mapping,
+/// never a list, because a list item would resolve to the same open row and have any key
+/// accepted. Argument tables are open too but legitimately hold lists.
+const KEYED_COLLECTIONS: &[&str] = &["guardrails.policies"];
+
 /// The `arguments` keys each policy accepts.
 const POLICY_ARGUMENTS: &[(&str, &[&str])] = &[
     ("blast_radius", &["gate_pushes"]),
@@ -245,6 +250,16 @@ fn walk(
                 };
                 let child = match value {
                     DocumentNode::Sequence(items) => {
+                        // A keyed collection (`["*"]` row) takes mappings by name, never a
+                        // list: a list item would resolve to the open row and have any key
+                        // accepted, so `policies: [{yolo: true}]` must fail here.
+                        if lookup(&child_path).is_some_and(|row| KEYED_COLLECTIONS.contains(&row)) {
+                            return Err(type_mismatch(
+                                &child_path,
+                                "a mapping keyed by name",
+                                "a list",
+                            ));
+                        }
                         for (index, item) in items.iter().enumerate() {
                             walk(item, &format!("{child_path}[{index}]"), kind, visited)?;
                         }
@@ -258,7 +273,7 @@ fn walk(
             }
             Ok(())
         }
-        DocumentNode::Sequence(_) | DocumentNode::Scalar(_) => Ok(()),
+        DocumentNode::Sequence(_) | DocumentNode::Scalar(_) | DocumentNode::Null => Ok(()),
     }
 }
 
@@ -275,7 +290,7 @@ fn typed(
     kind: AgentKind,
     directory_name: Option<&str>,
 ) -> Result<AgentSpec, AgentSpecError> {
-    let version = scalar_u32(document, "spec_version")?;
+    let version = scalar_u32(document, "", "spec_version")?;
     if version != SPEC_VERSION {
         return Err(AgentSpecError::UnknownValue {
             path: "spec_version".to_string(),
@@ -283,7 +298,7 @@ fn typed(
             expected: SPEC_VERSION.to_string(),
         });
     }
-    let name = scalar_string(document, "name")?;
+    let name = scalar_string(document, "", "name")?;
     if kind == AgentKind::Peer
         && let Some(directory) = directory_name
         && directory != name
@@ -293,32 +308,31 @@ fn typed(
             found: name,
         });
     }
-    let description = scalar_string(document, "description")?;
-    let prompt = scalar_string(document, "prompt")?;
-    let executor_node = document.get("executor").ok_or(missing("", "executor"))?;
+    let description = scalar_string(document, "", "description")?;
+    let prompt = scalar_string(document, "", "prompt")?;
+    let executor_node = mapping_field(document, "", "executor")?;
     let executor = Executor {
-        kind: scalar_string(executor_node, "type")?,
-        model: optional_scalar_string(executor_node, "model")?,
-        context_window: optional_scalar_u64(executor_node, "context_window")?,
+        kind: scalar_string(executor_node, "executor", "type")?,
+        model: optional_scalar_string(executor_node, "executor", "model")?,
+        context_window: optional_scalar_u64(executor_node, "executor", "context_window")?,
         config: ExecutorConfig {
             harness: scalar_string(
-                executor_node
-                    .get("config")
-                    .ok_or(missing("executor", "config"))?,
+                mapping_field(executor_node, "executor", "config")?,
+                "executor.config",
                 "harness",
             )?,
         },
     };
-    let os_env_node = document.get("os_env").ok_or(missing("", "os_env"))?;
+    let os_env_node = mapping_field(document, "", "os_env")?;
     let os_env = OsEnv {
-        cwd: scalar_string(os_env_node, "cwd")?,
+        cwd: scalar_string(os_env_node, "os_env", "cwd")?,
     };
     let guardrails = guardrails(document.get("guardrails"))?;
     let root_flag = |key: &str| -> Result<bool, AgentSpecError> {
         if kind == AgentKind::Peer {
             return Ok(false);
         }
-        scalar_bool(document, key)
+        scalar_bool(document, "", key)
     };
     let tools = if kind == AgentKind::Peer {
         Tools::default()
@@ -341,26 +355,50 @@ fn typed(
     })
 }
 
+/// The required mapping `parent.key`; a missing key or a non-mapping value is an error at the
+/// exact dotted path.
+fn mapping_field<'a>(
+    parent: &'a DocumentNode,
+    parent_path: &str,
+    key: &str,
+) -> Result<&'a DocumentNode, AgentSpecError> {
+    let node = parent.get(key).ok_or(missing(parent_path, key))?;
+    if matches!(node, DocumentNode::Mapping(_)) {
+        Ok(node)
+    } else {
+        Err(type_mismatch(
+            &join(parent_path, key),
+            "a mapping",
+            kind_name(node),
+        ))
+    }
+}
+
+/// An optional mapping (`guardrails`, `tools`): absent is fine, present-but-not-mapping is not.
+fn optional_mapping<'a>(
+    node: Option<&'a DocumentNode>,
+    path: &str,
+) -> Result<Option<&'a DocumentNode>, AgentSpecError> {
+    match node {
+        None => Ok(None),
+        Some(DocumentNode::Mapping(_)) => Ok(node),
+        Some(other) => Err(type_mismatch(path, "a mapping", kind_name(other))),
+    }
+}
+
 fn tools(node: Option<&DocumentNode>) -> Result<Tools, AgentSpecError> {
-    let Some(node) = node else {
+    let Some(node) = optional_mapping(node, "tools")? else {
         return Ok(Tools::default());
     };
     let mut agents = Vec::new();
     if let Some(list) = node.get("agents") {
         let DocumentNode::Sequence(items) = list else {
-            return Err(type_mismatch(
-                "tools.agents",
-                "a list",
-                "a scalar or mapping",
-            ));
+            return Err(type_mismatch("tools.agents", "a list", kind_name(list)));
         };
         for (index, item) in items.iter().enumerate() {
+            let path = format!("tools.agents[{index}]");
             let DocumentNode::Scalar(name) = item else {
-                return Err(type_mismatch(
-                    &format!("tools.agents[{index}]"),
-                    "a string",
-                    "a mapping or list",
-                ));
+                return Err(type_mismatch(&path, "a string", kind_name(item)));
             };
             agents.push(name.clone());
         }
@@ -368,44 +406,42 @@ fn tools(node: Option<&DocumentNode>) -> Result<Tools, AgentSpecError> {
     let mut mcp = Vec::new();
     if let Some(list) = node.get("mcp") {
         let DocumentNode::Sequence(items) = list else {
-            return Err(type_mismatch("tools.mcp", "a list", "a scalar or mapping"));
+            return Err(type_mismatch("tools.mcp", "a list", kind_name(list)));
         };
         for (index, item) in items.iter().enumerate() {
-            let Some(name) = item.get("name") else {
-                return Err(missing(&format!("tools.mcp[{index}]"), "name"));
+            let path = format!("tools.mcp[{index}]");
+            // `optional_mapping` rejects a non-mapping at `path`; a `Some` input never yields
+            // `Ok(None)`, so the only remaining case is the mapping itself.
+            let Some(server) = optional_mapping(Some(item), &path)? else {
+                unreachable!("a Some input is either a mapping or an error")
             };
-            let DocumentNode::Scalar(name) = name else {
-                return Err(type_mismatch(
-                    &format!("tools.mcp[{index}].name"),
-                    "a string",
-                    "a mapping or list",
-                ));
-            };
-            mcp.push(McpToolServer { name: name.clone() });
+            let name = scalar_string(server, &path, "name")?;
+            mcp.push(McpToolServer { name });
         }
     }
     Ok(Tools { agents, mcp })
 }
 
 fn guardrails(node: Option<&DocumentNode>) -> Result<Guardrails, AgentSpecError> {
-    let Some(node) = node else {
+    let Some(node) = optional_mapping(node, "guardrails")? else {
         return Ok(Guardrails::empty());
     };
-    let ask_timeout = optional_scalar_u64(node, "ask_timeout")?;
+    let ask_timeout = optional_scalar_u64(node, "guardrails", "ask_timeout")?;
     let mut policies = BTreeMap::new();
-    if let Some(DocumentNode::Mapping(entries)) = node.get("policies") {
+    if let Some(DocumentNode::Mapping(entries)) =
+        optional_mapping(node.get("policies"), "guardrails.policies")?
+    {
         for (name, body) in entries {
+            let path = format!("guardrails.policies.{name}");
             let Some(policy) = PolicyName::parse(name) else {
                 return Err(AgentSpecError::UnknownValue {
-                    path: format!("guardrails.policies.{name}"),
+                    path: path.clone(),
                     value: name.clone(),
                     expected: "blast_radius, purpose_guard, spawn_bounds".to_string(),
                 });
             };
-            let arguments = body
-                .get("arguments")
-                .ok_or(missing(&format!("guardrails.policies.{name}"), "arguments"))?;
-            let declaration = policy_arguments(policy, arguments, name)?;
+            let arguments = mapping_field(body, &path, "arguments")?;
+            let declaration = policy_arguments(policy, arguments, &path)?;
             policies.insert(policy, declaration);
         }
     }
@@ -418,12 +454,12 @@ fn guardrails(node: Option<&DocumentNode>) -> Result<Guardrails, AgentSpecError>
 fn policy_arguments(
     policy: PolicyName,
     arguments: &DocumentNode,
-    name: &str,
+    policy_path: &str,
 ) -> Result<PolicyDeclaration, AgentSpecError> {
-    let path = format!("guardrails.policies.{name}.arguments");
+    let path = format!("{policy_path}.arguments");
     let expected = POLICY_ARGUMENTS
         .iter()
-        .find(|(candidate, _)| *candidate == name)
+        .find(|(candidate, _)| *candidate == policy.as_str())
         .map(|(_, keys)| *keys)
         .unwrap_or(&[]);
     for key in arguments.keys() {
@@ -436,36 +472,38 @@ fn policy_arguments(
     }
     match policy {
         PolicyName::BlastRadius => Ok(PolicyDeclaration::BlastRadius {
-            gate_pushes: scalar_bool(arguments, "gate_pushes")?,
+            gate_pushes: scalar_bool(arguments, &path, "gate_pushes")?,
         }),
         PolicyName::SpawnBounds => Ok(PolicyDeclaration::SpawnBounds {
-            max_dispatches_per_turn: scalar_u32(arguments, "max_dispatches_per_turn")?,
-            dispatch_tools: string_list(arguments, "dispatch_tools")?,
+            max_dispatches_per_turn: scalar_u32(arguments, &path, "max_dispatches_per_turn")?,
+            dispatch_tools: string_list(arguments, &path, "dispatch_tools")?,
         }),
         PolicyName::PurposeGuard => Ok(PolicyDeclaration::PurposeGuard {
-            allowed_purposes: purposes(arguments, "allowed_purposes")?,
+            allowed_purposes: purposes(arguments, &path, "allowed_purposes")?,
         }),
     }
 }
 
-fn purposes(node: &DocumentNode, key: &str) -> Result<Vec<Purpose>, AgentSpecError> {
+fn purposes(
+    node: &DocumentNode,
+    parent_path: &str,
+    key: &str,
+) -> Result<Vec<Purpose>, AgentSpecError> {
+    let path = join(parent_path, key);
     let items = match node.get(key) {
         Some(DocumentNode::Sequence(items)) => items,
-        Some(_) => return Err(type_mismatch(key, "a list", "a scalar or mapping")),
-        None => return Err(missing("", key)),
+        Some(other) => return Err(type_mismatch(&path, "a list", kind_name(other))),
+        None => return Err(missing(parent_path, key)),
     };
     let mut out = Vec::new();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{index}]");
         let DocumentNode::Scalar(value) = item else {
-            return Err(type_mismatch(
-                key,
-                "a list of strings",
-                "a list with other nodes",
-            ));
+            return Err(type_mismatch(&item_path, "a string", kind_name(item)));
         };
         out.push(
             Purpose::parse(value).ok_or_else(|| AgentSpecError::UnknownValue {
-                path: format!("{key}[?]").replace("[?]", ""),
+                path: item_path.clone(),
                 value: value.clone(),
                 expected: "explore, implement, review, search".to_string(),
             })?,
@@ -474,88 +512,131 @@ fn purposes(node: &DocumentNode, key: &str) -> Result<Vec<Purpose>, AgentSpecErr
     Ok(out)
 }
 
-fn string_list(node: &DocumentNode, key: &str) -> Result<Vec<String>, AgentSpecError> {
+fn string_list(
+    node: &DocumentNode,
+    parent_path: &str,
+    key: &str,
+) -> Result<Vec<String>, AgentSpecError> {
+    let path = join(parent_path, key);
     match node.get(key) {
         Some(DocumentNode::Sequence(items)) => {
             let mut out = Vec::new();
-            for item in items {
+            for (index, item) in items.iter().enumerate() {
                 match item {
                     DocumentNode::Scalar(value) => out.push(value.clone()),
-                    _ => {
+                    other => {
                         return Err(type_mismatch(
-                            key,
-                            "a list of strings",
-                            "a list with other nodes",
+                            &format!("{path}[{index}]"),
+                            "a string",
+                            kind_name(other),
                         ));
                     }
                 }
             }
             Ok(out)
         }
-        Some(_) => Err(type_mismatch(key, "a list", "a scalar or mapping")),
-        None => Err(missing("", key)),
+        Some(other) => Err(type_mismatch(&path, "a list", kind_name(other))),
+        None => Err(missing(parent_path, key)),
     }
 }
 
-fn scalar_string(node: &DocumentNode, key: &str) -> Result<String, AgentSpecError> {
+fn scalar_string(
+    node: &DocumentNode,
+    parent_path: &str,
+    key: &str,
+) -> Result<String, AgentSpecError> {
     match node.get(key) {
         Some(DocumentNode::Scalar(value)) => Ok(value.clone()),
-        Some(_) => Err(type_mismatch(key, "a string", "a mapping or list")),
-        None => Err(missing("", key)),
+        Some(other) => Err(type_mismatch(
+            &join(parent_path, key),
+            "a string",
+            kind_name(other),
+        )),
+        None => Err(missing(parent_path, key)),
     }
 }
 
 fn optional_scalar_string(
     node: &DocumentNode,
+    parent_path: &str,
     key: &str,
 ) -> Result<Option<String>, AgentSpecError> {
     match node.get(key) {
-        Some(DocumentNode::Scalar(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(type_mismatch(key, "a string", "a mapping or list")),
         None => Ok(None),
+        Some(DocumentNode::Scalar(value)) => Ok(Some(value.clone())),
+        Some(other) => Err(type_mismatch(
+            &join(parent_path, key),
+            "a string",
+            kind_name(other),
+        )),
     }
 }
 
-fn scalar_bool(node: &DocumentNode, key: &str) -> Result<bool, AgentSpecError> {
+fn scalar_bool(node: &DocumentNode, parent_path: &str, key: &str) -> Result<bool, AgentSpecError> {
+    let path = join(parent_path, key);
     match node.get(key) {
         Some(DocumentNode::Scalar(value)) => match value.as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
             other => Err(AgentSpecError::UnknownValue {
-                path: key.to_string(),
+                path,
                 value: other.to_string(),
                 expected: "false, true".to_string(),
             }),
         },
-        Some(_) => Err(type_mismatch(key, "a boolean", "a mapping or list")),
-        None => Err(missing("", key)),
+        Some(other) => Err(type_mismatch(&path, "a boolean", kind_name(other))),
+        None => Err(missing(parent_path, key)),
     }
 }
 
-fn scalar_u32(node: &DocumentNode, key: &str) -> Result<u32, AgentSpecError> {
-    scalar_u64(node, key)?
-        .try_into()
-        .map_err(|_| type_mismatch(key, "a u32", "an integer out of range"))
+fn scalar_u32(node: &DocumentNode, parent_path: &str, key: &str) -> Result<u32, AgentSpecError> {
+    let value = scalar_u64(node, parent_path, key)?;
+    u32::try_from(value)
+        .map_err(|_| type_mismatch(&join(parent_path, key), "a u32", "an integer out of range"))
 }
 
-fn scalar_u64(node: &DocumentNode, key: &str) -> Result<u64, AgentSpecError> {
+fn scalar_u64(node: &DocumentNode, parent_path: &str, key: &str) -> Result<u64, AgentSpecError> {
+    let path = join(parent_path, key);
     match node.get(key) {
         Some(DocumentNode::Scalar(value)) => value
             .parse::<u64>()
-            .map_err(|_| type_mismatch(key, "an unsigned integer", "another scalar")),
-        Some(_) => Err(type_mismatch(
-            key,
+            .map_err(|_| type_mismatch(&path, "an unsigned integer", "another scalar")),
+        Some(other) => Err(type_mismatch(
+            &path,
             "an unsigned integer",
-            "a mapping or list",
+            kind_name(other),
         )),
-        None => Err(missing("", key)),
+        None => Err(missing(parent_path, key)),
     }
 }
 
-fn optional_scalar_u64(node: &DocumentNode, key: &str) -> Result<Option<u64>, AgentSpecError> {
+fn optional_scalar_u64(
+    node: &DocumentNode,
+    parent_path: &str,
+    key: &str,
+) -> Result<Option<u64>, AgentSpecError> {
     match node.get(key) {
         None => Ok(None),
-        Some(_) => scalar_u64(node, key).map(Some),
+        Some(_) => scalar_u64(node, parent_path, key).map(Some),
+    }
+}
+
+/// `parent.key`, or `key` at the root.
+fn join(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+/// The document kind of a node, for `TypeMismatch.found`; never the value itself.
+fn kind_name(node: &DocumentNode) -> &'static str {
+    match node {
+        DocumentNode::Mapping(_) => "a mapping",
+        DocumentNode::Sequence(_) => "a list",
+        DocumentNode::Scalar(_) => "a scalar",
+        DocumentNode::Null => "null",
     }
 }
 
@@ -791,7 +872,7 @@ mod tests {
                     })
                     .collect(),
             ),
-            DocumentNode::Scalar(_) => node.clone(),
+            DocumentNode::Scalar(_) | DocumentNode::Null => node.clone(),
         }
     }
 
@@ -988,6 +1069,286 @@ mod tests {
             .expect_err("spawn is root-only");
         assert!(
             matches!(error, AgentSpecError::UnknownField { ref field, .. } if field == "spawn")
+        );
+    }
+
+    /// Review finding (P1): an optional container that is present but not a mapping must be
+    /// rejected, never read as "empty". A list under `policies` would otherwise let any key
+    /// through the open `*` row.
+    #[test]
+    fn review_p1_container_with_wrong_shape_is_rejected_with_its_path() {
+        let cases: Vec<(&str, DocumentNode)> = vec![
+            ("guardrails", DocumentNode::Sequence(vec![])),
+            ("guardrails", scalar("none")),
+            ("tools", DocumentNode::Sequence(vec![])),
+            ("tools", DocumentNode::Null),
+        ];
+        for (key, value) in cases {
+            let mut document = reference_root();
+            if let DocumentNode::Mapping(entries) = &mut document {
+                entries.retain(|(name, _)| name != key);
+                entries.push((key.to_string(), value.clone()));
+            }
+            let error =
+                compile(&document, AgentKind::Root, None).expect_err("wrong container shape");
+            assert_eq!(
+                error,
+                AgentSpecError::TypeMismatch {
+                    path: key.to_string(),
+                    expected: "a mapping",
+                    found: kind_name(&value),
+                },
+                "{key}: {:?}",
+                value
+            );
+        }
+
+        // `guardrails.policies: [{yolo: true}]`: the list item must not reach the open row.
+        let mut policies_list = reference_root();
+        if let Some(DocumentNode::Mapping(entries)) = policies_list.get("guardrails").cloned() {
+            let mut guardrails = entries;
+            if let Some(slot) = guardrails.iter_mut().find(|(k, _)| k == "policies") {
+                slot.1 = DocumentNode::Sequence(vec![mapping(vec![("yolo", scalar("true"))])]);
+            }
+            if let DocumentNode::Mapping(entries) = &mut policies_list {
+                entries.retain(|(key, _)| key != "guardrails");
+                entries.push(("guardrails".to_string(), DocumentNode::Mapping(guardrails)));
+            }
+        }
+        let error = compile(&policies_list, AgentKind::Root, None)
+            .expect_err("a list of policies is not a mapping");
+        assert_eq!(
+            error,
+            AgentSpecError::TypeMismatch {
+                path: "guardrails.policies".to_string(),
+                expected: "a mapping keyed by name",
+                found: "a list",
+            }
+        );
+
+        let mut policies_scalar = reference_root();
+        if let Some(DocumentNode::Mapping(entries)) = policies_scalar.get("guardrails").cloned() {
+            let mut guardrails = entries;
+            if let Some(slot) = guardrails.iter_mut().find(|(k, _)| k == "policies") {
+                slot.1 = scalar("none");
+            }
+            if let DocumentNode::Mapping(entries) = &mut policies_scalar {
+                entries.retain(|(key, _)| key != "guardrails");
+                entries.push(("guardrails".to_string(), DocumentNode::Mapping(guardrails)));
+            }
+        }
+        let error = compile(&policies_scalar, AgentKind::Root, None).expect_err("policies: none");
+        assert_eq!(
+            error,
+            AgentSpecError::TypeMismatch {
+                path: "guardrails.policies".to_string(),
+                expected: "a mapping",
+                found: "a scalar",
+            }
+        );
+    }
+
+    /// Review finding (P2): YAML `null` is not an empty string; required strings reject it.
+    #[test]
+    fn review_p2_null_is_rejected_for_required_scalars() {
+        for (parent_key, field_path) in [
+            ("", "name"),
+            ("executor", "executor.type"),
+            ("os_env", "os_env.cwd"),
+        ] {
+            let mut document = reference_root();
+            let field = field_path.rsplit('.').next().unwrap();
+            let target = if parent_key.is_empty() {
+                &mut document
+            } else {
+                document.get_mut(parent_key).expect("parent")
+            };
+            if let DocumentNode::Mapping(entries) = target {
+                for slot in entries.iter_mut() {
+                    if slot.0 == field {
+                        slot.1 = DocumentNode::Null;
+                    }
+                }
+            }
+            let error = compile(&document, AgentKind::Root, None).expect_err(field_path);
+            assert_eq!(
+                error,
+                AgentSpecError::TypeMismatch {
+                    path: field_path.to_string(),
+                    expected: "a string",
+                    found: "null",
+                }
+            );
+        }
+    }
+
+    /// Review finding (P2): the typed pass reports the exact dotted path, including list
+    /// indices, for missing fields, type mismatches and unknown enum values.
+    #[test]
+    fn review_p2_typed_pass_reports_exact_dotted_paths() {
+        let mut missing_harness = reference_root();
+        if let Some(DocumentNode::Mapping(entries)) = missing_harness.get("executor").cloned() {
+            let mut executor = entries;
+            if let Some(slot) = executor.iter_mut().find(|(k, _)| k == "config")
+                && let DocumentNode::Mapping(config) = &mut slot.1
+            {
+                config.retain(|(k, _)| k != "harness");
+            }
+            if let DocumentNode::Mapping(entries) = &mut missing_harness {
+                entries.retain(|(key, _)| key != "executor");
+                entries.push(("executor".to_string(), DocumentNode::Mapping(executor)));
+            }
+        }
+        let error = compile(&missing_harness, AgentKind::Root, None).expect_err("harness");
+        assert_eq!(
+            error,
+            AgentSpecError::MissingField {
+                path: "executor.config".to_string(),
+                field: "harness".to_string(),
+            }
+        );
+
+        let mut harness_list = reference_root();
+        if let Some(DocumentNode::Mapping(entries)) = harness_list.get("executor").cloned() {
+            let mut executor = entries;
+            if let Some(slot) = executor.iter_mut().find(|(k, _)| k == "config")
+                && let DocumentNode::Mapping(config) = &mut slot.1
+            {
+                for kv in config.iter_mut() {
+                    if kv.0 == "harness" {
+                        kv.1 = DocumentNode::Sequence(vec![]);
+                    }
+                }
+            }
+            if let DocumentNode::Mapping(entries) = &mut harness_list {
+                entries.retain(|(key, _)| key != "executor");
+                entries.push(("executor".to_string(), DocumentNode::Mapping(executor)));
+            }
+        }
+        let error = compile(&harness_list, AgentKind::Root, None).expect_err("harness list");
+        assert_eq!(
+            error,
+            AgentSpecError::TypeMismatch {
+                path: "executor.config.harness".to_string(),
+                expected: "a string",
+                found: "a list",
+            }
+        );
+
+        let mut bad_purpose = reference_root();
+        if let Some(DocumentNode::Mapping(entries)) = bad_purpose.get("guardrails").cloned() {
+            let mut guardrails = entries;
+            if let Some(DocumentNode::Mapping(policies)) = guardrails
+                .iter_mut()
+                .find(|(k, _)| k == "policies")
+                .map(|(_, v)| v)
+            {
+                for (_, policy) in policies.iter_mut() {
+                    if let DocumentNode::Mapping(body) = policy {
+                        for (_, arguments) in body.iter_mut() {
+                            if let DocumentNode::Mapping(args) = arguments {
+                                for (key, value) in args.iter_mut() {
+                                    if key == "allowed_purposes" {
+                                        *value = DocumentNode::Sequence(vec![
+                                            scalar("implement"),
+                                            scalar("yolo"),
+                                        ]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let DocumentNode::Mapping(entries) = &mut bad_purpose {
+                entries.retain(|(key, _)| key != "guardrails");
+                entries.push(("guardrails".to_string(), DocumentNode::Mapping(guardrails)));
+            }
+        }
+        let error = compile(&bad_purpose, AgentKind::Root, None).expect_err("bad purpose");
+        assert_eq!(
+            error,
+            AgentSpecError::UnknownValue {
+                path: "guardrails.policies.purpose_guard.arguments.allowed_purposes[1]".to_string(),
+                value: "yolo".to_string(),
+                expected: "explore, implement, review, search".to_string(),
+            }
+        );
+    }
+
+    fn reference_peer() -> DocumentNode {
+        let mut peer = reference_root();
+        if let DocumentNode::Mapping(entries) = &mut peer {
+            entries.retain(|key| {
+                !matches!(
+                    key.0.as_str(),
+                    "spawn" | "tools" | "async" | "cancellable" | "timers"
+                )
+            });
+        }
+        peer
+    }
+
+    /// B-15 on the peer document: the walk must visit every mapping of a peer too, and every
+    /// inserted unknown key must be rejected at its exact path.
+    #[test]
+    fn b15_peer_document_is_covered_by_the_same_walk() {
+        let reference = reference_peer();
+        let visited = deny_unknown_fields(&reference, AgentKind::Peer).expect("peer is valid");
+        let all_mappings: Vec<String> = reference
+            .mappings()
+            .into_iter()
+            .map(|(path, _)| {
+                if path.is_empty() {
+                    "<root>".to_string()
+                } else {
+                    path
+                }
+            })
+            .collect();
+        assert_eq!(
+            visited.len(),
+            all_mappings.len(),
+            "coverage: visited {visited:?}, peer has {all_mappings:?}"
+        );
+        for (path, _) in reference.mappings() {
+            let path = if path.is_empty() {
+                "<root>".to_string()
+            } else {
+                path
+            };
+            let mutated = insert_unknown(&reference, &path);
+            let error = compile(&mutated, AgentKind::Peer, Some("polly"))
+                .expect_err("an unknown key must be rejected on a peer");
+            if path == "guardrails.policies" {
+                assert!(
+                    matches!(error, AgentSpecError::UnknownValue { .. }),
+                    "{error}"
+                );
+                continue;
+            }
+            assert_eq!(
+                error,
+                AgentSpecError::UnknownField {
+                    path: path.clone(),
+                    field: "zz_unknown".to_string(),
+                },
+                "{path}"
+            );
+        }
+    }
+
+    /// A peer document that still carries a root-only key is rejected at the root.
+    #[test]
+    fn peer_with_root_only_tools_is_rejected() {
+        let error = compile(&reference_root(), AgentKind::Peer, Some("polly"))
+            .expect_err("tools is root-only");
+        assert_eq!(
+            error,
+            AgentSpecError::UnknownField {
+                path: "<root>".to_string(),
+                field: "spawn".to_string(),
+            }
         );
     }
 }
