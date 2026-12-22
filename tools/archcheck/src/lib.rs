@@ -912,6 +912,47 @@ const PHASE_SCOPES: &[PhaseScope] = &[
             "cargo-nextest",
         ],
     },
+    PhaseScope {
+        phase: 23,
+        // Phase 23 (Declarative Agents, RFC 0006) adds exactly one dependency: `yaml_serde`
+        // (exact pin `=0.10.7`, spec §15.2), used only by the Adapter that parses an agent
+        // declaration directory. Everything else is the Phase 22 cumulative set.
+        deps: &[
+            "tokio",
+            "tokio-util",
+            "async-trait",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "anyhow",
+            "tracing",
+            "uuid",
+            "agent-client-protocol",
+            "reqwest",
+            "rustix",
+            "rmcp",
+            "getrandom",
+            "sqlx",
+            "sha2",
+            "axum",
+            "futures-util",
+            "tokio-stream",
+            "cargo-nextest",
+            "cap-primitives",
+            "yaml_serde",
+        ],
+        dev_deps: &[
+            "serde_json",
+            "tempfile",
+            "tokio",
+            "async-trait",
+            "http-body-util",
+            "tower",
+            "futures-util",
+            "tokio-stream",
+            "cargo-nextest",
+        ],
+    },
 ];
 
 /// Phase declared in `[workspace.metadata.octog] phase`, or Phase 0 when the key is absent.

@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["crates/octog-core"]
+
+[workspace.metadata.octog]
+phase = 23

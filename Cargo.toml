@@ -36,7 +36,7 @@ repository = "https://github.com/octog/octog"
 # introduces the new phase's dependencies, together with the allowlist table in
 # tools/archcheck/src/lib.rs.
 [workspace.metadata.octog]
-phase = 22
+phase = 23
 
 # Phase 2 dependency scope (spec §16): the Phase 1 set plus MCP and the Scoped Token CSPRNG.
 # sqlx / axum / sha2 are introduced with their own phases. `reqwest` belongs to the model-provider
@@ -108,6 +108,9 @@ sha2.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 tokio-stream.workspace = true
+# Phase 23 (RFC 0006 §1.3, spec §15.2): the Adapter that parses an agent declaration directory.
+# Exact pin: duplicate keys are errors and tags are kept (fail-closed validation).
+yaml_serde = "=0.10.7"
 
 [target.'cfg(unix)'.dependencies]
 # `fs` (RFC 0229 §6, Unix only): handle-relative `openat` + `O_NOFOLLOW` for directory sources.

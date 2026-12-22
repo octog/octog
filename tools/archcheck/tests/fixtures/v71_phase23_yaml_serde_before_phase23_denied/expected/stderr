@@ -1,0 +1,4 @@
+architecture check failed: 2 violation(s)
+
+  - crates/octog-core/Cargo.toml: dependency `tracing-subscriber` is outside the Phase 22 allowlist (§16)
+  - crates/octog-core/Cargo.toml: dependency `yaml_serde` is outside the Phase 22 allowlist (§16)
