@@ -121,6 +121,7 @@ fn command_tokens(text: &str) -> Vec<String> {
             None if character.is_whitespace() || matches!(character, ';' | '|' | '&') => {
                 push_command_token(&mut tokens, &mut current);
             }
+            None if character == '\\' && quote.is_none() => continue,
             None => current.push(character),
         }
     }

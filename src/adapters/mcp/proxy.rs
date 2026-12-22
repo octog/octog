@@ -203,6 +203,12 @@ impl McpToolProxy {
         cancellation: CancellationToken,
         request_tool: &str,
     ) -> Result<ToolCallOutcome, ToolError> {
+        if cancellation.is_cancelled() {
+            return Err(ToolError::Cancelled {
+                tool: request_tool.to_string(),
+                reason: "cancelled before the MCP server was spawned".to_string(),
+            });
+        }
         let mut command = Self::build_command(spec);
         let mut child = command.spawn().map_err(|error| ToolError::Failed {
             tool: request_tool.to_string(),
@@ -229,6 +235,13 @@ impl McpToolProxy {
         .await
         {
             Ok(Ok(client)) => client,
+            Err(_) if cancellation.is_cancelled() => {
+                stop_session_after_failed_handshake(child).await;
+                return Err(ToolError::Cancelled {
+                    tool: request_tool.to_string(),
+                    reason: "cancelled during the MCP handshake".to_string(),
+                });
+            }
             Ok(Err(error)) => {
                 stop_session_after_failed_handshake(child).await;
                 return Err(ToolError::Failed {
@@ -248,13 +261,31 @@ impl McpToolProxy {
         let mut params = CallToolRequestParams::new(tool.to_string());
         params.arguments = Some(arguments);
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-        let handle = match client
-            .peer()
-            .send_request_with_option(request, PeerRequestOptions::default())
-            .await
-        {
-            Ok(handle) => handle,
-            Err(error) => {
+        let send = async {
+            if cancellation.is_cancelled() {
+                None
+            } else {
+                Some(
+                    client
+                        .peer()
+                        .send_request_with_option(request, PeerRequestOptions::default())
+                        .await,
+                )
+            }
+        };
+        let handle = match tokio::select! {
+            _ = cancellation.cancelled() => None,
+            handle = send => handle,
+        } {
+            None => {
+                stop_session(client, child).await;
+                return Err(ToolError::Cancelled {
+                    tool: request_tool.to_string(),
+                    reason: "cancelled before the MCP call was sent".to_string(),
+                });
+            }
+            Some(Ok(handle)) => handle,
+            Some(Err(error)) => {
                 stop_session(client, child).await;
                 return Err(ToolError::Failed {
                     tool: request_tool.to_string(),
