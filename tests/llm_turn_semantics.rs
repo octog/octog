@@ -36,6 +36,7 @@ fn options() -> SessionOptions {
         workdir: ".".to_string(),
         effort: EffortTier::Medium,
         model: None,
+        ..SessionOptions::default()
     }
 }
 

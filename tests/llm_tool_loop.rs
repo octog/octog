@@ -96,6 +96,7 @@ fn options() -> SessionOptions {
         workdir: ".".to_string(),
         effort: EffortTier::Low,
         model: None,
+        ..SessionOptions::default()
     }
 }
 

@@ -149,6 +149,11 @@ impl ExecutionEnginePort for AcpEngine {
         &self,
         options: SessionOptions,
     ) -> Result<Box<dyn AgentSession>, AgentError> {
+        // RFC 0006 §2.5: side-effecting or unproven direct MCP mounts are rejected before any
+        // Session is established, even for callers that bypass the Engine router.
+        options
+            .validate_direct_mcp_mounts()
+            .map_err(AgentError::Permission)?;
         let session = AcpSession::connect(
             self.id,
             self.config.clone(),

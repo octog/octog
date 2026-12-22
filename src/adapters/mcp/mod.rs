@@ -9,4 +9,7 @@
 
 mod server;
 
+pub mod proxy;
+
+pub use proxy::{McpServerSpec, McpToolProxy};
 pub use server::{MCP_AUTH_META_KEY, McpServer, McpServerConfig, McpServerError, McpServerHandle};

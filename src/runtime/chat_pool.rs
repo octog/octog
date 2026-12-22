@@ -197,6 +197,7 @@ impl ChatSessionPool {
                 workdir: self.workdir.clone(),
                 effort: self.effort,
                 model: self.model.clone(),
+                ..SessionOptions::default()
             })
             .await?;
         let session = Arc::from(session);

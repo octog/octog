@@ -25,6 +25,7 @@ use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineCatalog;
 use crate::adapters::gates::cargo::CargoGateRunner;
 use crate::adapters::http::{ProcessIdentity, ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
+use crate::adapters::mcp::{McpServerSpec, McpToolProxy};
 use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
 use crate::adapters::signals::address::ValidatingResolver;
 use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
@@ -45,18 +46,28 @@ use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::adapters::worktree::core::GitCoreWorktree;
 use crate::adapters::worktree::git::GitWorktreeAdapter;
 use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
+use crate::contracts::errors::AgentError;
 use crate::contracts::events::DomainEvent;
 use crate::contracts::notices::NoticeRepository;
-use crate::contracts::ports::StartupReconciliation;
-use crate::contracts::ports::{ExecutionEnginePort, PermissionHandler};
+use crate::contracts::ports::{
+    AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, StartupReconciliation,
+    ToolExecutor, ToolOperationLedger,
+};
 use crate::kernel::permission::DenyAllTools;
+use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::kernel::scoped_token::ScopedTokenManager;
+use crate::kernel::tool_registry::InternalToolRegistry;
+use crate::runtime::background_track::{BackgroundTrack, TaskRunner, TaskSpec};
 use crate::runtime::evolution_core::{CorePipeline, CorePolicy, EvolutionMetrics};
 use crate::runtime::evolution_skill::{Clock, SkillPipeline};
 use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
+use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
+use crate::runtime::orchestrator::{
+    Application, EngineSessionFactory, Orchestrator, SessionFactory,
+};
 use crate::runtime::outbox_publisher::OutboxPublisher;
 use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
 use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
@@ -66,6 +77,7 @@ use crate::runtime::service_lifecycle::StorageReadiness;
 use crate::runtime::signal_monitor::{SignalMonitor, WatcherSource, WatcherTiming};
 use crate::runtime::status_monitor::{RuntimeQueue, RuntimeStatusMonitor};
 use crate::runtime::task_manager::TaskManager;
+use crate::runtime::tool_ledger::LedgerBoundToolExecutor;
 use crate::runtime::watchdog::TaskWatchdog;
 
 use super::{Config, LlmSettings, SignalSourceSettings};
@@ -82,7 +94,7 @@ type CoreStack = CorePipeline<
 /// Assembled runtime: the router plus the ids it can reach.
 #[derive(Debug)]
 pub struct Composition {
-    router: EngineSelector,
+    router: Arc<EngineSelector>,
     engine_ids: Vec<String>,
     routing: EngineRouting,
     fallback: FallbackPolicy,
@@ -111,6 +123,70 @@ pub struct Composition {
     evolution_tool: Option<Arc<ToolValidator>>,
     /// Phase 21 Core core-change pipeline, assembled only when `[evolution]` is configured.
     evolution_core: Option<Arc<CoreStack>>,
+    /// Phase 23-A internal application entry; present when persistence was wired.
+    application: Option<Arc<Application>>,
+    /// Phase 23-A runtime-wide permission policy used by every Engine.
+    tool_permission: Option<PermissionHandle>,
+    /// Phase 23-A ledger-bound governed tool executor.
+    tool_executor: Option<ToolExecutorHandle>,
+}
+
+/// Debug wrapper for a trait-object permission handler.
+pub struct PermissionHandle(Arc<dyn PermissionHandler>);
+
+impl std::fmt::Debug for PermissionHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PermissionHandler")
+    }
+}
+
+/// Debug wrapper for a trait-object tool executor.
+pub struct ToolExecutorHandle(Arc<dyn ToolExecutor>);
+
+impl std::fmt::Debug for ToolExecutorHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ToolExecutor")
+    }
+}
+
+/// Programmatic Phase 23-A tool governance configuration.
+///
+/// Phase 23-A has no YAML policy compilation yet (that is P23-B), so policies and upstream MCP
+/// servers are supplied programmatically. An empty configuration preserves the fail-closed
+/// behaviour: every tool call is denied.
+#[derive(Debug, Clone, Default)]
+pub struct ToolGovernance {
+    policies: Vec<NamedPolicy>,
+    mcp_servers: Vec<McpServerSpec>,
+}
+
+impl ToolGovernance {
+    /// Creates an empty governance configuration (deny all tools).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds one named allow policy.
+    pub fn with_policy(mut self, policy: NamedPolicy) -> Self {
+        self.policies.push(policy);
+        self
+    }
+
+    /// Adds one upstream MCP stdio server reachable through the governed proxy.
+    pub fn with_mcp_server(mut self, spec: McpServerSpec) -> Self {
+        self.mcp_servers.push(spec);
+        self
+    }
+
+    /// Configured named policies.
+    pub fn policies(&self) -> &[NamedPolicy] {
+        &self.policies
+    }
+
+    /// Configured upstream MCP servers.
+    pub fn mcp_servers(&self) -> &[McpServerSpec] {
+        &self.mcp_servers
+    }
 }
 
 /// Identity `/healthz` reports (RFC 0269 §1). The boot identity is the process-wide one drawn on
@@ -127,7 +203,7 @@ fn process_identity() -> ProcessIdentity {
 impl Composition {
     /// Router for creating Sessions.
     pub fn router(&self) -> &EngineSelector {
-        &self.router
+        self.router.as_ref()
     }
 
     /// Ids of the registered Engines, sorted.
@@ -253,6 +329,28 @@ impl Composition {
             .as_ref()
             .map(|pipeline| pipeline.metrics())
     }
+
+    /// Phase 23-A internal application entry, present when persistence was wired.
+    pub fn application(&self) -> Option<&Arc<Application>> {
+        self.application.as_ref()
+    }
+
+    /// Phase 23-A governed Orchestrator, present when persistence was wired.
+    pub fn orchestrator(&self) -> Option<&Arc<Orchestrator>> {
+        self.application
+            .as_ref()
+            .map(|application| application.orchestrator())
+    }
+
+    /// Phase 23-A runtime-wide permission policy, present when persistence was wired.
+    pub fn tool_permission(&self) -> Option<&Arc<dyn PermissionHandler>> {
+        self.tool_permission.as_ref().map(|handle| &handle.0)
+    }
+
+    /// Phase 23-A governed tool executor, present when persistence was wired.
+    pub fn tool_executor(&self) -> Option<&Arc<dyn ToolExecutor>> {
+        self.tool_executor.as_ref().map(|handle| &handle.0)
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -265,8 +363,10 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
     let fallback = config.fallback().clone();
     let engine_ids = registry.ids().into_iter().map(str::to_string).collect();
     let (event_tx, event_rx) = mpsc::channel::<DomainEvent>(64);
-    let router = EngineSelector::new(Arc::new(registry), routing.clone(), fallback.clone())
-        .with_event_sink(event_tx);
+    let router = Arc::new(
+        EngineSelector::new(Arc::new(registry), routing.clone(), fallback.clone())
+            .with_event_sink(event_tx),
+    );
     Composition {
         router,
         engine_ids,
@@ -291,6 +391,9 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         evolution_skill: None,
         evolution_tool: None,
         evolution_core: None,
+        application: None,
+        tool_permission: None,
+        tool_executor: None,
     }
 }
 
@@ -307,7 +410,24 @@ pub async fn build_persistent(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_core_source(config, None).await
+    build_persistent_with_governance(config, ToolGovernance::default()).await
+}
+
+/// Builds the persistent runtime with programmatic Phase 23-A tool governance.
+///
+/// With an empty [`ToolGovernance`] this is identical to [`build_persistent`]: every tool call is
+/// denied (fail-closed).
+pub async fn build_persistent_with_governance(
+    config: &Config,
+    governance: ToolGovernance,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    build_persistent_with_registry(config, None, governance, None).await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -324,7 +444,13 @@ pub async fn build_persistent_with_core_source(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, build_registry(config), core_source_override).await
+    build_persistent_with_registry(
+        config,
+        None,
+        ToolGovernance::default(),
+        core_source_override,
+    )
+    .await
 }
 
 /// The `[evolution.core]` inputs once validated: the policy, the resolved primary checkout
@@ -489,7 +615,8 @@ fn checkout_error() -> crate::contracts::errors::StorageError {
 
 async fn build_persistent_with_registry(
     config: &Config,
-    registry: EngineCatalog,
+    registry: Option<EngineCatalog>,
+    governance: ToolGovernance,
     core_source_override: Option<&Path>,
 ) -> Result<
     (
@@ -498,7 +625,6 @@ async fn build_persistent_with_registry(
     ),
     crate::contracts::errors::StorageError,
 > {
-    let mut composition = build_with_registry(config, registry);
     config.notification_policy().validate().map_err(|error| {
         crate::contracts::errors::StorageError::InvalidConfiguration {
             reason: format!(
@@ -527,6 +653,24 @@ async fn build_persistent_with_registry(
     migration_delta_after_second_run(&pool).await?;
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     reconciliation.startup_reconciliation().await?;
+    let permission_handler: Arc<dyn PermissionHandler> = Arc::new(
+        NamedPolicyPermissionHandler::new(governance.policies().to_vec()),
+    );
+    let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    let governed_executor: Arc<dyn ToolExecutor> = Arc::new(LedgerBoundToolExecutor::new(
+        permission_handler.clone(),
+        Arc::new(operation_ledger.clone()) as Arc<dyn ToolOperationLedger>,
+        Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
+    ));
+    let registry = match registry {
+        Some(registry) => registry,
+        None => build_registry_with(
+            config,
+            permission_handler.clone(),
+            governed_executor.clone(),
+        ),
+    };
+    let mut composition = build_with_registry(config, registry);
     let notice_repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
     let evolution_repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let evolution_skill = match config.evolution() {
@@ -586,7 +730,6 @@ async fn build_persistent_with_registry(
         .with_timeout_sink(Arc::new(FeedSink(watchdog_feed.clone()))),
     );
     let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
-    let operation_ledger = SqliteOperationLedger::new(pool.clone());
     let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
     let operation_review_host =
         Arc::new(OperationReviewHostService::new(operation_review_repository));
@@ -729,7 +872,84 @@ async fn build_persistent_with_registry(
     composition.operation_review_host = Some(operation_review_host);
     composition.outbox = Some(outbox);
     composition.reconciliation = Some(reconciliation);
+
+    let workdir = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    let routed_engine: Arc<dyn ExecutionEnginePort> = Arc::new(RouterEngine {
+        selector: Arc::clone(&composition.router),
+    });
+    let sessions: Arc<dyn SessionFactory> =
+        Arc::new(EngineSessionFactory::new(routed_engine.clone()));
+    let orchestrator = Arc::new(Orchestrator::new(sessions));
+    let background_track = BackgroundTrack::new(Arc::new(Phase23BackgroundRunner {
+        workdir: workdir.clone(),
+    }));
+    let interactive_track = Arc::new(
+        InteractiveTrack::new(
+            routed_engine,
+            workdir,
+            InternalToolRegistry::new(),
+            governed_executor.clone(),
+        )
+        .with_background_track(background_track.clone()),
+    );
+    composition.application = Some(Arc::new(Application::new(
+        orchestrator,
+        interactive_track,
+        background_track,
+    )));
+    composition.tool_permission = Some(PermissionHandle(permission_handler));
+    composition.tool_executor = Some(ToolExecutorHandle(governed_executor));
     Ok((composition, publisher))
+}
+
+/// Adapts the Engine router to [`ExecutionEnginePort`] for the assembled tracks and Orchestrator.
+struct RouterEngine {
+    selector: Arc<EngineSelector>,
+}
+
+#[async_trait::async_trait]
+impl ExecutionEnginePort for RouterEngine {
+    fn id(&self) -> &str {
+        "engine-router"
+    }
+
+    async fn create_session(
+        &self,
+        options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError> {
+        let routed = self.selector.create_session(options).await?;
+        Ok(routed.session)
+    }
+
+    async fn health_check(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+/// Background Track runner seam.
+///
+/// Phase 23-A wires the Background Track with the governed executor, but a task turn needs an
+/// Attempt identity that the scheduler assigns in P23-C; until then every submission fails closed
+/// instead of inventing an Attempt binding.
+struct Phase23BackgroundRunner {
+    workdir: String,
+}
+
+#[async_trait::async_trait]
+impl TaskRunner for Phase23BackgroundRunner {
+    async fn run(
+        &self,
+        spec: TaskSpec,
+        _cancellation: CancellationToken,
+    ) -> Result<String, AgentError> {
+        let _ = (&self.workdir, &spec);
+        Err(AgentError::EngineUnavailable {
+            reason: "background Task turns require a scheduler-assigned Attempt binding and are                      invoked through Orchestrator::run_turn"
+                .to_string(),
+        })
+    }
 }
 
 fn build_signal_sources(
@@ -824,8 +1044,20 @@ const OUTBOX_PUBLISHER_TIMING: crate::runtime::outbox_publisher::PublisherTiming
 /// The model-provider engine is a separate change; when it lands it is registered here and
 /// nothing else in the runtime has to change, because the router resolves engines by id.
 fn build_registry(config: &Config) -> EngineCatalog {
+    build_registry_with(
+        config,
+        Arc::new(DenyAllTools),
+        Arc::new(LedgerBoundToolExecutor::closed()),
+    )
+}
+
+fn build_registry_with(
+    config: &Config,
+    permission: Arc<dyn PermissionHandler>,
+    tools: Arc<dyn ToolExecutor>,
+) -> EngineCatalog {
     let mut registry = EngineCatalog::new();
-    for engine in registered_engines(config) {
+    for engine in registered_engines(config, permission, tools) {
         // A duplicate or malformed id can only come from this file, so failing loudly is correct.
         registry
             .register(engine)
@@ -843,8 +1075,11 @@ fn build_registry(config: &Config) -> EngineCatalog {
 /// unconditionally would make the chat Track's default engine resolve to something that cannot
 /// answer a single prompt; leaving it out keeps the failure honest ("not registered" instead of
 /// "no credentials" for a user who never configured one).
-fn registered_engines(config: &Config) -> Vec<Arc<dyn ExecutionEnginePort>> {
-    let permission: Arc<dyn PermissionHandler> = Arc::new(DenyAllTools);
+fn registered_engines(
+    config: &Config,
+    permission: Arc<dyn PermissionHandler>,
+    tools: Arc<dyn ToolExecutor>,
+) -> Vec<Arc<dyn ExecutionEnginePort>> {
     let mut engines: Vec<Arc<dyn ExecutionEnginePort>> = preset::PRESETS
         .iter()
         .filter_map(
@@ -868,8 +1103,7 @@ fn registered_engines(config: &Config) -> Vec<Arc<dyn ExecutionEnginePort>> {
         let llm_config = llm_config_from(settings);
         let engine_id = llm_engine_id(llm_config.provider_kind());
         let engine_id = format!("{engine_id}:{name}");
-        let tools = Arc::new(crate::runtime::tool_ledger::LedgerBoundToolExecutor);
-        match ModelProviderEngine::new(engine_id, llm_config, Some(tools)) {
+        match ModelProviderEngine::new(engine_id, llm_config, Some(tools.clone())) {
             Ok(engine) => engines.push(Arc::new(engine)),
             Err(error) => {
                 tracing::error!(error = %error, "model-provider engine rejected by validation");
@@ -1076,9 +1310,14 @@ mod tests {
                 tool: tool.clone(),
             }))
             .expect("probe engine");
-        let (mut composition, _publisher) = build_persistent_with_registry(&config, registry, None)
-            .await
-            .expect("persistent composition");
+        let (mut composition, _publisher) = build_persistent_with_registry(
+            &config,
+            Some(registry),
+            ToolGovernance::default(),
+            None,
+        )
+        .await
+        .expect("persistent composition");
         let service = composition
             .service()
             .expect("service")

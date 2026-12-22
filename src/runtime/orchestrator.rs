@@ -1,0 +1,263 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Internal execution entry for governed agent turns (RFC 0006 §3.4 P23-A).
+//!
+//! [`Orchestrator::run_turn`] creates one Engine Session, establishes the durable
+//! [`ToolExecutionScope`] for the turn, drives the Session prompt, and returns the per-call tool
+//! outcomes. [`Application`] bundles the Orchestrator with the Interactive and Background track
+//! assembly so the composition root has one internal entry instead of scattering the governed
+//! executor across callers.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::contracts::errors::AgentError;
+use crate::contracts::models::{ApprovalId, AttemptId, SessionId, TaskId};
+use crate::contracts::ports::{AgentSession, ExecutionEnginePort, SessionOptions};
+use crate::kernel::policy_scope::{ToolCallRecord, ToolExecutionScope, with_tool_scope};
+use crate::runtime::background_track::BackgroundTrack;
+use crate::runtime::interactive_track::InteractiveTrack;
+
+/// Creates Engine Sessions for governed turns.
+///
+/// `runtime` cannot name the concrete routing adapter, so it receives this narrow seam and the
+/// composition root adapts the Engine router to it.
+#[async_trait]
+pub trait SessionFactory: Send + Sync {
+    /// Creates one Session with the supplied options.
+    async fn create_session(
+        &self,
+        options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError>;
+}
+
+/// Adapts one Engine to [`SessionFactory`].
+pub struct EngineSessionFactory {
+    engine: Arc<dyn ExecutionEnginePort>,
+}
+
+impl EngineSessionFactory {
+    /// Wraps one Engine.
+    pub fn new(engine: Arc<dyn ExecutionEnginePort>) -> Self {
+        Self { engine }
+    }
+}
+
+impl std::fmt::Debug for EngineSessionFactory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EngineSessionFactory")
+            .field("engine", &self.engine.id())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl SessionFactory for EngineSessionFactory {
+    async fn create_session(
+        &self,
+        options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError> {
+        self.engine.create_session(options).await
+    }
+}
+
+/// One governed turn request.
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    /// Durable Task that owns the turn.
+    pub task_id: TaskId,
+    /// Attempt that owns the turn.
+    pub attempt_id: AttemptId,
+    /// Snapshot digest bound to the turn.
+    pub snapshot_hash: String,
+    /// Optional approval authorizing the turn.
+    pub approval_id: Option<ApprovalId>,
+    /// Prompt input passed to the Session.
+    pub input: String,
+    /// Session options; direct MCP mounts are validated before Session creation.
+    pub options: SessionOptions,
+    /// Cancellation token shared by the turn and its in-flight tool calls.
+    pub cancellation: CancellationToken,
+}
+
+impl TurnRequest {
+    /// Creates a turn request with an uncancelled token and empty snapshot/approval context.
+    pub fn new(
+        task_id: TaskId,
+        attempt_id: AttemptId,
+        input: impl Into<String>,
+        options: SessionOptions,
+    ) -> Self {
+        Self {
+            task_id,
+            attempt_id,
+            snapshot_hash: String::new(),
+            approval_id: None,
+            input: input.into(),
+            options,
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    /// Binds the snapshot digest.
+    pub fn with_snapshot_hash(mut self, snapshot_hash: impl Into<String>) -> Self {
+        self.snapshot_hash = snapshot_hash.into();
+        self
+    }
+
+    /// Binds an approval identifier.
+    pub fn with_approval_id(mut self, approval_id: ApprovalId) -> Self {
+        self.approval_id = Some(approval_id);
+        self
+    }
+
+    /// Uses an explicit cancellation token.
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+}
+
+/// Outcome of one governed turn, including the per-call tool records.
+#[derive(Debug)]
+pub struct TurnResult {
+    /// Final Engine output, or the error that ended the turn.
+    pub output: Result<String, AgentError>,
+    /// Tool calls observed during the turn, in invocation order.
+    pub tool_calls: Vec<ToolCallRecord>,
+}
+
+/// Drives governed agent turns over a Session factory.
+pub struct Orchestrator {
+    sessions: Arc<dyn SessionFactory>,
+}
+
+impl std::fmt::Debug for Orchestrator {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Orchestrator")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Orchestrator {
+    /// Creates an orchestrator over the supplied Session factory.
+    pub fn new(sessions: Arc<dyn SessionFactory>) -> Self {
+        Self { sessions }
+    }
+
+    /// Runs one turn under a durable tool-execution scope.
+    ///
+    /// Direct side-effecting MCP mounts are rejected before any Session is created. Cancellation
+    /// stops the Engine turn, then waits for every in-flight governed tool call to settle before
+    /// returning, so the ledger holds either the confirmed `Cancelled` row or leaves the row
+    /// `Executing` for restart reconciliation.
+    pub async fn run_turn(&self, request: TurnRequest) -> TurnResult {
+        if let Err(error) = request.options.validate_direct_mcp_mounts() {
+            return TurnResult {
+                output: Err(AgentError::Permission(error)),
+                tool_calls: Vec::new(),
+            };
+        }
+
+        let session = match self.sessions.create_session(request.options.clone()).await {
+            Ok(session) => session,
+            Err(error) => {
+                return TurnResult {
+                    output: Err(error),
+                    tool_calls: Vec::new(),
+                };
+            }
+        };
+
+        let session_id = SessionId::new(session.session_id());
+        let cancellation = request.cancellation.clone();
+        let scope = Arc::new(ToolExecutionScope::new(
+            request.task_id,
+            request.attempt_id,
+            session_id,
+            request.options.track,
+            request.options.workdir.clone(),
+            request.snapshot_hash,
+            request.approval_id,
+            cancellation.clone(),
+        ));
+
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let prompt = with_tool_scope(Arc::clone(&scope), session.prompt(request.input, event_tx));
+        tokio::pin!(prompt);
+        let output = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                let _ = session.cancel().await;
+                let _ = (&mut prompt).await;
+                Err(AgentError::Cancelled)
+            }
+            result = &mut prompt => result,
+        };
+        // Wait for any governed call whose future the Engine dropped to finish its durable
+        // terminal write (or leave the row Executing for unconfirmed cancellation).
+        scope.wait_idle().await;
+        let _ = session.close().await;
+        drain.abort();
+        let tool_calls = scope.records();
+        TurnResult { output, tool_calls }
+    }
+}
+
+/// Internal application entry bundling the Orchestrator with the assembled tracks.
+pub struct Application {
+    orchestrator: Arc<Orchestrator>,
+    interactive_track: Arc<InteractiveTrack>,
+    background_track: BackgroundTrack,
+}
+
+impl std::fmt::Debug for Application {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Application")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Application {
+    /// Assembles the application entry over the wired orchestrator and tracks.
+    pub fn new(
+        orchestrator: Arc<Orchestrator>,
+        interactive_track: Arc<InteractiveTrack>,
+        background_track: BackgroundTrack,
+    ) -> Self {
+        Self {
+            orchestrator,
+            interactive_track,
+            background_track,
+        }
+    }
+
+    /// Governed turn entry.
+    pub fn orchestrator(&self) -> &Arc<Orchestrator> {
+        &self.orchestrator
+    }
+
+    /// Interactive Track wired with the governed tool executor.
+    pub fn interactive_track(&self) -> &Arc<InteractiveTrack> {
+        &self.interactive_track
+    }
+
+    /// Background Track wired with the governed tool executor.
+    pub fn background_track(&self) -> &BackgroundTrack {
+        &self.background_track
+    }
+
+    /// Runs one governed turn through the Orchestrator.
+    pub async fn run_turn(&self, request: TurnRequest) -> TurnResult {
+        self.orchestrator.run_turn(request).await
+    }
+}

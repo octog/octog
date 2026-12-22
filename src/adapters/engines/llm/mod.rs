@@ -112,6 +112,11 @@ impl ExecutionEnginePort for ModelProviderEngine {
         &self,
         options: SessionOptions,
     ) -> Result<Box<dyn AgentSession>, AgentError> {
+        // RFC 0006 §2.5: side-effecting or unproven direct MCP mounts are rejected before any
+        // Session is established, even for callers that bypass the Engine router.
+        options
+            .validate_direct_mcp_mounts()
+            .map_err(AgentError::Permission)?;
         // Model selection is per Session: `options.model` overrides the engine default, which is
         // what lets one engine serve several models without a second registration.
         let config = match &options.model {
@@ -520,6 +525,15 @@ impl LlmSession {
                 return Err(AgentError::Protocol {
                     reason: "the tool executor is unavailable".to_string(),
                 });
+            }
+            // Cancellation ends the turn; the ledger holds either the confirmed `Cancelled` row
+            // or leaves the row `Executing` for restart reconciliation.
+            Err(ToolError::Cancelled { .. }) | Err(ToolError::CancellationUnconfirmed { .. }) => {
+                sink.send(AgentEvent::ToolCompleted {
+                    call_id: call.id.clone(),
+                    ok: false,
+                });
+                return Err(AgentError::Cancelled);
             }
             // An ordinary tool failure is information for the model, not for the caller.
             Err(error) => ToolCallOutcome {

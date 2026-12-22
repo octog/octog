@@ -14,6 +14,8 @@ pub mod effort_router;
 pub mod json_digest;
 pub mod notice_headline;
 pub mod permission;
+pub mod policy;
+pub mod policy_scope;
 pub mod retention_audit;
 pub mod routing;
 pub mod scoped_token;

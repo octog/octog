@@ -32,6 +32,38 @@ use super::models::{
 pub use super::monitoring::{ResourceLeaseStatus, RuntimeSnapshot, RuntimeSnapshotError};
 use super::permissions::{PermissionDecision, PermissionRequest};
 
+/// Capability declaration of an MCP server mounted directly into an Engine Session.
+///
+/// RFC 0006 §2.5 allows only servers that are statically proven read-only and local to be
+/// mounted through `SessionOptions.mcp_servers`; anything else must go through the governed
+/// MCP proxy instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirectMcpAccess {
+    /// A local discovery/query server that performs no writes, remote calls, process spawns or
+    /// credential access.
+    ReadOnlyLocal,
+    /// The server may produce external side effects.
+    SideEffecting,
+    /// The capability was not proven read-only; treated as side-effecting.
+    Unproven,
+}
+
+/// One MCP server requested as a direct mount for an Engine Session.
+///
+/// The declaration is untrusted input: only an explicit [`DirectMcpAccess::ReadOnlyLocal`]
+/// survives [`SessionOptions::validate_direct_mcp_mounts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectMcpServer {
+    /// Stable server name used in normalized tool names (`mcp__<server>__<tool>`).
+    pub name: String,
+    /// Executable launched over stdio.
+    pub command: String,
+    /// Arguments passed to the executable.
+    pub args: Vec<String>,
+    /// Declared capability class.
+    pub access: DirectMcpAccess,
+}
+
 /// Parameters for creating a Session.
 ///
 /// Phase 0 keeps this to the minimum set. Phase 1 adds fields according to what the official
@@ -47,6 +79,43 @@ pub struct SessionOptions {
     pub effort: EffortTier,
     /// Model to use; `None` lets the Engine decide.
     pub model: Option<String>,
+    /// MCP servers requested as direct mounts for this Session (RFC 0006 §2.5).
+    ///
+    /// Only read-only local servers pass [`SessionOptions::validate_direct_mcp_mounts`];
+    /// side-effecting servers must go through the governed MCP proxy.
+    pub mcp_servers: Vec<DirectMcpServer>,
+}
+
+impl SessionOptions {
+    /// Rejects every direct MCP mount that is not statically declared read-only and local.
+    ///
+    /// Fail-closed: `SideEffecting` and `Unproven` servers are rejected at wiring time, before an
+    /// Engine Session is created, so a harness can never connect directly to a server that may
+    /// perform external side effects (RFC 0006 §2.5 item 2 and item 6).
+    pub fn validate_direct_mcp_mounts(&self) -> Result<(), PermissionError> {
+        for server in &self.mcp_servers {
+            if server.name.trim().is_empty() || server.command.trim().is_empty() {
+                return Err(PermissionError::Denied {
+                    tool: format!("mcp__{}", server.name),
+                    reason: "direct MCP mount requires a non-empty server name and command"
+                        .to_string(),
+                });
+            }
+            match server.access {
+                DirectMcpAccess::ReadOnlyLocal => {}
+                DirectMcpAccess::SideEffecting | DirectMcpAccess::Unproven => {
+                    return Err(PermissionError::Denied {
+                        tool: format!("mcp__{}__*", server.name),
+                        reason: format!(
+                            "direct mount of MCP server `{}` is rejected: only statically proven read-only local servers may be mounted through SessionOptions.mcp_servers",
+                            server.name
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for SessionOptions {
@@ -56,6 +125,7 @@ impl Default for SessionOptions {
             workdir: ".".to_string(),
             effort: EffortTier::Low,
             model: None,
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -570,6 +640,8 @@ pub enum OperationOutcome {
     Succeeded,
     /// The tool reported failure and the failure itself is known.
     Failed,
+    /// The call was cancelled and the upstream stop was confirmed.
+    Cancelled,
     /// The result cannot be proven; the operation stays non-replayable.
     Unknown,
 }
@@ -580,6 +652,7 @@ impl OperationOutcome {
         match self {
             Self::Succeeded => "Succeeded",
             Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
             Self::Unknown => "Unknown",
         }
     }
@@ -1193,6 +1266,63 @@ pub trait OperationRepository: Send + Sync {
     /// Runs the fused result transaction: records the proven outcome plus its event/outbox.
     async fn complete_execution(&self, completion: OperationCompletion)
     -> Result<(), StorageError>;
+}
+
+/// Request to commit the `Executing` row of one governed tool call.
+///
+/// The row is committed in its own `BEGIN IMMEDIATE` transaction before the upstream call is
+/// invoked. A failure to commit must leave the upstream uncalled (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOperationStart {
+    /// Operation identity created for this tool call.
+    pub operation_id: OperationId,
+    /// Owning Task.
+    pub task_id: TaskId,
+    /// Attempt that owns the call.
+    pub attempt_id: AttemptId,
+    /// Session that issued the call; bound into the operation row for tool identity.
+    pub session_id: String,
+    /// Normalized tool name.
+    pub tool_name: String,
+    /// SHA-256 digest of the canonical arguments.
+    pub args_hash: String,
+    /// Optional external idempotency key.
+    pub idempotency_key: Option<String>,
+    /// Epoch-millisecond commit timestamp.
+    pub timestamp_millis: u64,
+}
+
+/// Request to write the terminal row of one governed tool call.
+///
+/// When `outcome` is [`OperationOutcome::Cancelled`], `cancellation_reason` is the cancellation
+/// record written in the same transaction as the terminal row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOperationFinish {
+    /// Operation being finished; must currently be `Executing`.
+    pub operation_id: OperationId,
+    /// Proven outcome; an unconfirmed cancellation must not be written here.
+    pub outcome: OperationOutcome,
+    /// JSON result, when one exists.
+    pub result_json: Option<String>,
+    /// Why the call was cancelled; required when `outcome` is `Cancelled`.
+    pub cancellation_reason: Option<String>,
+    /// Epoch-millisecond commit timestamp.
+    pub timestamp_millis: u64,
+}
+
+/// Ledger contract for governed tool calls (RFC 0006 §2.5 item 1).
+///
+/// It is separate from [`OperationRepository`] because a governed tool call starts without a
+/// human approval ticket, while the approval resume path keeps its fused ticket transaction.
+/// Implementations still own every transaction handle inside the adapter.
+#[async_trait]
+pub trait ToolOperationLedger: Send + Sync {
+    /// Commits the `Executing` row and its start event in one `BEGIN IMMEDIATE` transaction.
+    async fn begin_tool_operation(&self, start: ToolOperationStart) -> Result<(), StorageError>;
+
+    /// Commits the terminal row, the cancellation record (when cancelled) and the terminal event
+    /// in one `BEGIN IMMEDIATE` transaction.
+    async fn finish_tool_operation(&self, finish: ToolOperationFinish) -> Result<(), StorageError>;
 }
 
 /// One undelivered event (spec §11.3). Delivery is at-least-once.

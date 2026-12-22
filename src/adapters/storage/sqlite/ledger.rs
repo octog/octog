@@ -11,9 +11,9 @@ use crate::contracts::errors::StorageError;
 use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::ports::{
     CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
-    OperationRecord, OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
-    StartupReconciliation, StoredTaskEvent, TICKET_TTL_MILLIS, TaskRecord, TaskRepository,
-    TaskTransition,
+    OperationOutcome, OperationRecord, OperationRepository, OutboxMessage, OutboxRepository,
+    ReconciliationReport, StartupReconciliation, StoredTaskEvent, TICKET_TTL_MILLIS, TaskRecord,
+    TaskRepository, TaskTransition, ToolOperationFinish, ToolOperationLedger, ToolOperationStart,
 };
 use crate::domain::task_fsm::is_allowed;
 
@@ -789,6 +789,167 @@ impl OperationRepository for SqliteOperationLedger {
             now,
         )
         .await?;
+        tx.commit().await.map_err(unavailable)
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolOperationLedger for SqliteOperationLedger {
+    async fn begin_tool_operation(&self, start: ToolOperationStart) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = i64::try_from(start.timestamp_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "tool operation timestamp exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        if start.operation_id.as_str().is_empty()
+            || start.session_id.is_empty()
+            || start.tool_name.is_empty()
+            || start.args_hash.is_empty()
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: "tool operation start has an empty binding field".to_string(),
+            });
+        }
+        let running = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND status = 'running')",
+        )
+        .bind(start.task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if running != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("task {} is not Running", start.task_id),
+            });
+        }
+        let attempt_session = sqlx::query_scalar::<_, String>(
+            "SELECT session_id FROM attempts WHERE id = ? AND task_id = ?",
+        )
+        .bind(start.attempt_id.as_str())
+        .bind(start.task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if attempt_session.as_deref() != Some(start.session_id.as_str()) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "session does not match attempt {} of task {}",
+                    start.attempt_id, start.task_id
+                ),
+            });
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO operations
+             (id, task_id, attempt_id, status, args_hash, tool_name, idempotency_key,
+              session_id, claimed_at, created_at)
+             VALUES (?, ?, ?, 'Executing', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(start.operation_id.as_str())
+        .bind(start.task_id.as_str())
+        .bind(start.attempt_id.as_str())
+        .bind(start.args_hash.as_str())
+        .bind(start.tool_name.as_str())
+        .bind(start.idempotency_key.as_deref())
+        .bind(start.session_id.as_str())
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(map_row(error));
+        }
+        let payload = serde_json::json!({
+            "operation_id": start.operation_id.as_str(),
+            "tool_name": start.tool_name,
+            "session_id": start.session_id,
+        })
+        .to_string();
+        write_event(
+            &mut tx,
+            &start.task_id,
+            "operation_executing",
+            &payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)
+    }
+
+    async fn finish_tool_operation(&self, finish: ToolOperationFinish) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = i64::try_from(finish.timestamp_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "tool operation timestamp exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        if finish.outcome == OperationOutcome::Cancelled
+            && finish
+                .cancellation_reason
+                .as_deref()
+                .is_none_or(|reason| reason.trim().is_empty())
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: "a cancelled operation requires a cancellation record".to_string(),
+            });
+        }
+        let task_id: Option<String> =
+            sqlx::query_scalar::<_, String>("SELECT task_id FROM operations WHERE id = ?")
+                .bind(finish.operation_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_row)?;
+        let Some(task_id) = task_id else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::NotFound {
+                entity: "operation".to_string(),
+                id: finish.operation_id.to_string(),
+            });
+        };
+        let updated = sqlx::query(
+            "UPDATE operations
+             SET status = ?, result = ?, completed_at = ?
+             WHERE id = ? AND status = 'Executing'",
+        )
+        .bind(finish.outcome.as_str())
+        .bind(finish.result_json.as_deref())
+        .bind(now)
+        .bind(finish.operation_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if updated != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("operation {} is not Executing", finish.operation_id),
+            });
+        }
+        let (event_kind, payload) = match finish.outcome {
+            OperationOutcome::Cancelled => (
+                "operation_cancelled",
+                serde_json::json!({
+                    "operation_id": finish.operation_id.as_str(),
+                    "cancelled": true,
+                    "reason": finish.cancellation_reason.unwrap_or_default(),
+                })
+                .to_string(),
+            ),
+            outcome => (
+                "operation_finished",
+                serde_json::json!({
+                    "operation_id": finish.operation_id.as_str(),
+                    "status": outcome.as_str(),
+                })
+                .to_string(),
+            ),
+        };
+        write_event(&mut tx, &TaskId::new(task_id), event_kind, &payload, now).await?;
         tx.commit().await.map_err(unavailable)
     }
 }

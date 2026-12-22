@@ -102,7 +102,12 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
         .await
         .expect("released migration history");
     }
+    // The released v13 schema also contains the base tables that migration 15 alters.
     for legacy_schema in [
+        include_str!("../migrations/0001_initial.sql"),
+        include_str!("../migrations/0002_ledger_bindings.sql"),
+        include_str!("../migrations/0003_attempt_ledger.sql"),
+        include_str!("../migrations/0006_operation_reviews.sql"),
         include_str!("../migrations/0010_signal_ingestion.sql"),
         include_str!("../migrations/0011_notice_ledger.sql"),
         include_str!("../migrations/0013_evolution_ledger.sql"),

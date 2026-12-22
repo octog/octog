@@ -185,6 +185,21 @@ pub enum ToolError {
         /// Normalized tool name.
         tool: String,
     },
+    /// The call was cancelled and the upstream stop was confirmed.
+    #[error("tool {tool} cancelled: {reason}")]
+    Cancelled {
+        /// Normalized tool name.
+        tool: String,
+        /// Why the call was aborted.
+        reason: String,
+    },
+    /// The call was cancelled but the upstream stop could not be confirmed within the evidence
+    /// window; the ledger row must stay `Executing` for restart reconciliation.
+    #[error("tool {tool} cancellation unconfirmed: upstream stop was not proven")]
+    CancellationUnconfirmed {
+        /// Normalized tool name.
+        tool: String,
+    },
 }
 
 /// Task state machine and lifecycle errors.

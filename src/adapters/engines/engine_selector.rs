@@ -94,6 +94,11 @@ impl EngineSelector {
         &self,
         options: SessionOptions,
     ) -> Result<RoutedSession, AgentError> {
+        // RFC 0006 §2.5: side-effecting or unproven MCP servers must never be mounted directly
+        // into an Engine Session. Rejecting at the routing boundary covers every caller.
+        options
+            .validate_direct_mcp_mounts()
+            .map_err(AgentError::Permission)?;
         let track = options.track;
         let requested = self.routing.for_track(track).to_string();
 
