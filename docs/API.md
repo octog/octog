@@ -60,7 +60,7 @@ currently a placeholder: its capacity is a configuration constant and its counts
 ## Metrics
 
 `GET /metrics` serves the same sanitized snapshot in Prometheus text format
-(`text/plain; version=0.0.4`): `octog_tasks_total{status}`, `octog_queue_*`,
+(`text/plain; version=0.0.4; charset=utf-8`): `octog_tasks_total{status}`, `octog_queue_*`,
 `octog_resources_held`, and `octog_engines_{registered,preferred,fallback}{engine}`. Like
 `/api/status`, it carries no prompts, model output, credentials, or paths, and it has **no
 authenticator**: restrict it to a trusted monitoring network or put access control in front of it

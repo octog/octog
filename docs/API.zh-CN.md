@@ -51,7 +51,7 @@ Prompt，不注册工作，不启动 Engine 调用。
 
 ## 指标
 
-`GET /metrics` 以 Prometheus 文本格式（`text/plain; version=0.0.4`）输出同一份脱敏快照：
+`GET /metrics` 以 Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`）输出同一份脱敏快照：
 `octog_tasks_total{status}`、`octog_queue_*`、`octog_resources_held` 和
 `octog_engines_{registered,preferred,fallback}{engine}`。与 `/api/status` 一样，它不包含 Prompt、
 模型输出、凭据或路径，并且**没有 authenticator**：请将其限制在可信监控网络内，或在前面加访问控制

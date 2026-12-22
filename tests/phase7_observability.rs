@@ -72,6 +72,46 @@ fn a02_and_a03_metrics_export_is_deterministic_and_complete() {
 }
 
 #[test]
+fn a01_engine_labels_are_escaped_and_unique() {
+    let mut snap = snapshot();
+    snap.engines.preferred = vec![
+        "llm:openai".to_string(),
+        "llm:openai".to_string(),
+        "llm:foo\"bar\\baz\noctog_resources_held 99".to_string(),
+    ];
+    let exported = export_metrics(&snap);
+
+    assert_eq!(
+        exported
+            .lines()
+            .filter(|line| line.starts_with("octog_engines_preferred{"))
+            .count(),
+        2,
+        "a duplicated Track id must be exported once: {exported}"
+    );
+    assert_eq!(
+        exported
+            .lines()
+            .filter(|line| *line == r#"octog_engines_preferred{engine="llm:openai"} 1"#)
+            .count(),
+        1
+    );
+    assert!(
+        exported.contains(
+            r#"octog_engines_preferred{engine="llm:foo\"bar\\baz\noctog_resources_held 99"} 1"#
+        ),
+        "quotes, backslashes and newlines must stay inside the label: {exported}"
+    );
+    assert!(
+        !exported
+            .lines()
+            .any(|line| line.starts_with("octog_resources_held 99")),
+        "an Engine id must not inject another exposition line: {exported}"
+    );
+    assert!(exported.ends_with('\n'));
+}
+
+#[test]
 fn a01_audit_export_uses_stable_fields() {
     let event = StructuredEvent::new("task_cancelled", "succeeded");
     assert_eq!(
