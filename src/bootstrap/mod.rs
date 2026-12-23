@@ -8,6 +8,7 @@
 //! routing configuration.
 
 pub mod boot_identity;
+pub mod cli;
 pub mod composition_root;
 pub mod config;
 pub mod data_dir_lease;

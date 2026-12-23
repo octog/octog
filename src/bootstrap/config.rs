@@ -929,7 +929,7 @@ pub fn agent_defaults_from_toml(input: &str) -> Result<Vec<PathBuf>, ConfigError
     Ok(paths.unwrap_or_default())
 }
 
-fn agent_defaults_from_file(path: Option<&OsStr>) -> Result<Vec<PathBuf>, ConfigError> {
+pub(super) fn agent_defaults_from_file(path: Option<&OsStr>) -> Result<Vec<PathBuf>, ConfigError> {
     let Some(path) = path else {
         return Ok(Vec::new());
     };
@@ -1804,6 +1804,28 @@ pub fn default_data_dir_from(
     home: Option<&OsStr>,
     userprofile: Option<&OsStr>,
 ) -> Result<PathBuf, ConfigError> {
+    default_octog_home(home, userprofile).map(|home| home.join("workspace"))
+}
+
+/// User plugins share the platform-specific home lookup, independent of the service data dir.
+pub(super) fn user_plugin_dir() -> Option<PathBuf> {
+    std::env::var_os("OCTOG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            default_octog_home(
+                std::env::var_os("HOME").as_deref(),
+                std::env::var_os("USERPROFILE").as_deref(),
+            )
+            .ok()
+        })
+        .map(|home| home.join("plugins"))
+}
+
+fn default_octog_home(
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> Result<PathBuf, ConfigError> {
     let candidates: [(&'static str, Option<&OsStr>); 2] = if cfg!(windows) {
         [("USERPROFILE", userprofile), ("HOME", home)]
     } else {
@@ -1817,7 +1839,7 @@ pub fn default_data_dir_from(
         };
         let path = PathBuf::from(value);
         if path.is_absolute() {
-            return Ok(path.join(".octog").join("workspace"));
+            return Ok(path.join(".octog"));
         }
         rejected.get_or_insert((env, path.to_string_lossy().into_owned()));
     }

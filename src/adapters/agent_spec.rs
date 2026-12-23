@@ -38,35 +38,57 @@ impl AgentDirectory {
     /// every `tools.agents` entry must have a peer, and a peer's `name` must equal its
     /// directory. Nothing is executed and nothing is written.
     pub fn load(root: &Path) -> Result<Self, AgentSpecError> {
+        Self::load_located(root).map_err(|(_, error)| error)
+    }
+
+    /// Retain the file alongside the schema error for CLI diagnostics. The same dotted
+    /// field can occur in every peer, and the kernel deliberately has no filesystem context.
+    pub(crate) fn load_located(root: &Path) -> Result<Self, (PathBuf, AgentSpecError)> {
         let display = root.display().to_string();
-        let root_document = parse_file(&root.join("config.yaml"), &display)?;
-        let spec = agent_spec_validation::compile(&root_document, AgentKind::Root, None)?;
+        let compile = |dir: &Path, kind, name: Option<&str>| {
+            let path = dir.join("config.yaml");
+            parse_file(&path, &display)
+                .and_then(|doc| agent_spec_validation::compile(&doc, kind, name))
+                .map_err(|error| (path, error))
+        };
+        let spec = compile(root, AgentKind::Root, None)?;
 
         let mut peers = BTreeMap::new();
         let agents_dir = root.join("agents");
-        if agents_dir.is_dir() {
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(&agents_dir)
-                .map_err(|error| directory(&display, &error))?
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
-                .collect();
-            entries.sort();
-            for entry in entries {
-                let name = entry
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| AgentSpecError::Directory {
-                        path: display.clone(),
-                        reason: "agent directory name is not UTF-8".to_string(),
-                    })?;
-                let document = parse_file(&entry.join("config.yaml"), &display)?;
-                let peer = agent_spec_validation::compile(&document, AgentKind::Peer, Some(name))?;
-                peers.insert(name.to_string(), peer);
+        let mut entries = match std::fs::read_dir(&agents_dir) {
+            Ok(read) => read
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| (agents_dir.clone(), directory(&display, &error)))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err((agents_dir, directory(&display, &error))),
+        };
+        entries.sort();
+        for entry in entries {
+            let metadata = entry
+                .metadata()
+                .map_err(|error| (entry.clone(), directory(&display, &error)))?;
+            if !metadata.is_dir() {
+                continue;
             }
+            let name = entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    (
+                        entry.clone(),
+                        AgentSpecError::Directory {
+                            path: display.clone(),
+                            reason: "agent directory name is not UTF-8".to_string(),
+                        },
+                    )
+                })?;
+            let peer = compile(&entry, AgentKind::Peer, Some(name))?;
+            peers.insert(name.to_string(), peer);
         }
         let existing: Vec<String> = peers.keys().cloned().collect();
-        agent_spec_validation::check_agent_references(&spec, &existing)?;
+        agent_spec_validation::check_agent_references(&spec, &existing)
+            .map_err(|error| (root.join("config.yaml"), error))?;
         Ok(Self {
             root: root.to_path_buf(),
             spec,

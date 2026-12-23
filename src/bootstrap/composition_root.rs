@@ -18,7 +18,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::adapters::engines::acp::preset;
+use crate::adapters::agent_spec::AgentDirectory;
+use crate::adapters::engines::acp::config::resolve_executable;
+use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
+use crate::adapters::engines::acp::{plugin, preset};
 use crate::adapters::engines::engine_selector::EngineSelector;
 use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
@@ -31,6 +34,7 @@ use crate::adapters::signals::address::ValidatingResolver;
 use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
 use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
 use crate::adapters::skills::audit_repo::AuditRepo;
+use crate::adapters::skills::catalog::SkillCatalog;
 use crate::adapters::skills::store::LocalSkillFiles;
 use crate::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
 use crate::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
@@ -46,8 +50,12 @@ use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::adapters::worktree::core::GitCoreWorktree;
 use crate::adapters::worktree::git::GitWorktreeAdapter;
 use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
+use crate::contracts::agent_spec::AgentSpecError;
 use crate::contracts::errors::AgentError;
 use crate::contracts::events::DomainEvent;
+use crate::contracts::harness::{
+    HarnessReadiness, PluginLoadResult, ReadinessReason, ReadinessStatus,
+};
 use crate::contracts::notices::NoticeRepository;
 use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, StartupReconciliation,
@@ -80,7 +88,133 @@ use crate::runtime::task_manager::TaskManager;
 use crate::runtime::tool_ledger::LedgerBoundToolExecutor;
 use crate::runtime::watchdog::TaskWatchdog;
 
-use super::{Config, LlmSettings, SignalSourceSettings};
+use super::{Config, LlmSettings, SignalSourceSettings, config};
+
+/// Only the fields safe to display leave the validation path. In particular the report
+/// never contains a prompt, a Skill body, launcher arguments or a raw plugin rejection.
+pub(super) struct ValidationReport {
+    pub name: String,
+    pub version: u32,
+    pub executor: String,
+    pub peers: usize,
+    pub harnesses: Vec<HarnessReadiness>,
+    pub skills: Vec<String>,
+    pub quarantined: Vec<PathBuf>,
+    pub errors: Vec<String>,
+}
+
+/// Assemble the read-only CLI checks independently of service configuration, storage,
+/// process startup and the runtime lease (RFC 0006 sections 1.1 and 1.4).
+pub(super) fn validate_agent_directory(
+    root: &Path,
+    cli_enabled: Vec<PathBuf>,
+) -> anyhow::Result<ValidationReport> {
+    let directory = AgentDirectory::load_located(root)
+        .map_err(|(path, error)| validation_error(&path, error))?;
+    let allowlisted = match std::env::var_os(config::ENV_SIGNAL_SOURCES_FILE) {
+        Some(path) => config::agent_defaults_from_file(Some(&path))
+            .map_err(|error| anyhow::anyhow!("{}: {error}", Path::new(&path).display()))?,
+        None => Vec::new(),
+    };
+    let loaded = plugin::load(&plugin::PluginDiscovery {
+        user_level_dir: config::user_plugin_dir(),
+        cli_enabled,
+        allowlisted,
+    });
+    let plugins = loaded.list();
+    let quarantined = loaded
+        .audit
+        .into_iter()
+        .filter(|row| row.result == PluginLoadResult::Quarantined)
+        .map(|row| PathBuf::from(row.source_path).join(plugin::MANIFEST_FILE))
+        .collect();
+
+    let mut errors = Vec::new();
+    let mut harnesses = Vec::new();
+    let root_spec = std::iter::once((root.to_path_buf(), &directory.spec));
+    let peers = directory
+        .peers
+        .iter()
+        .map(|(name, spec)| (root.join("agents").join(name), spec));
+    for (dir, spec) in root_spec.chain(peers) {
+        let key = &spec.executor.config.harness;
+        let missing = ReadinessStatus::NotReady(ReadinessReason::BinaryMissing);
+        let (harness_id, status) = match descriptor::resolve(key, &plugins) {
+            Resolution::Resolved(harness) => {
+                let status = if resolve_executable(&harness.command).is_some() {
+                    ReadinessStatus::Ready
+                } else {
+                    missing
+                };
+                (Some(harness.id), status)
+            }
+            // Conditional aliases are valid declarations even without a local bridge.
+            Resolution::Unresolved(UnresolvedReason::NoUpstreamBridge) => (None, missing),
+            Resolution::Unresolved(UnresolvedReason::UnknownName) => {
+                errors.push(format!(
+                    "{}: executor.config.harness: unknown harness {key:?}",
+                    dir.join("config.yaml").display()
+                ));
+                continue;
+            }
+        };
+        harnesses.push(HarnessReadiness {
+            key: key.clone(),
+            harness_id,
+            status,
+        });
+    }
+
+    let skills_dir = root.join("skills");
+    let catalog = SkillCatalog::discover(&skills_dir)
+        .map_err(|error| anyhow::anyhow!("{}: {}", skills_dir.display(), error.reason()))?;
+    for rejected in catalog.rejected() {
+        use crate::contracts::skills::SkillRejection;
+        let mut path = PathBuf::from(&rejected.path);
+        if !matches!(
+            rejected.reason,
+            SkillRejection::InvalidSlug | SkillRejection::LinkedSkillDir
+        ) {
+            path.push(crate::adapters::skills::catalog::SKILL_FILE);
+        }
+        errors.push(format!("{}: {}", path.display(), rejected.reason.as_str()));
+    }
+    Ok(ValidationReport {
+        name: directory.spec.name,
+        version: directory.spec.spec_version,
+        executor: directory.spec.executor.kind,
+        peers: directory.peers.len(),
+        harnesses,
+        skills: catalog.entries().iter().map(|s| s.slug.clone()).collect(),
+        quarantined,
+        errors,
+    })
+}
+
+fn validation_error(file: &Path, error: AgentSpecError) -> anyhow::Error {
+    let field_path = |path: String, field: String| {
+        if path == "<root>" {
+            field
+        } else {
+            format!("{path}.{field}")
+        }
+    };
+    let detail = match error {
+        AgentSpecError::UnknownField { path, field } => {
+            format!("{}: unknown field", field_path(path, field))
+        }
+        AgentSpecError::MissingField { path, field } => {
+            format!("{}: missing required field", field_path(path, field))
+        }
+        // A YAML parser diagnostic can contain source text. Only report the affected file.
+        AgentSpecError::Directory { .. } if file.ends_with("config.yaml") => {
+            "cannot read or parse agent YAML".to_string()
+        }
+        AgentSpecError::Directory { .. } => "cannot inspect agent directory".to_string(),
+        _ => error.to_string(),
+    };
+    anyhow::anyhow!("{}: {detail}", file.display())
+}
 
 /// The Core pipeline over the persistent SQLite adapters.
 type CoreStack = CorePipeline<

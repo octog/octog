@@ -3,9 +3,8 @@
 
 //! Executable entry point for octog.
 //!
-//! It only loads configuration and starts up (spec §3.2 item 7): it carries no business logic and
-//! names no adapter. Assembly lives in `bootstrap/composition_root.rs`; this file just reports what
-//! was assembled, so a wiring mistake shows up in the startup line rather than in a prompt.
+//! Dispatches commands before service startup (spec §3.2 item 7). Only the no-argument
+//! service path claims the data directory. Assembly lives in `bootstrap/composition_root.rs`.
 //!
 //! Exit codes are a contract of the Process Supervisor (RFC 0269 §4a): `2` configuration error,
 //! `3` data-directory lease held by another instance, `4` listen address already in use, `1` any
@@ -20,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use octog::VERSION;
 use octog::bootstrap::{
-    Config, DataDirLease, LeaseError, ServiceLifecycleError, boot_id, build_persistent,
+    Config, DataDirLease, LeaseError, ServiceLifecycleError, boot_id, build_persistent, cli,
 };
 use octog::contracts::errors::StorageError;
 
@@ -34,6 +33,11 @@ const EXIT_PORT_OCCUPIED: u8 = 4;
 const EXIT_UNCLASSIFIED: u8 = 1;
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some() {
+        return cli::run(args);
+    }
+
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(error) => {
