@@ -418,6 +418,7 @@ async fn c02_confirmed_success_allows_scheduler_resource_reacquisition() {
 
     let lease = SqliteResourceLockRepository::new(pool.clone())
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new(TASK_ID),
             keys: vec!["resource".to_string()],
             expires_at_millis: 50_000,

@@ -77,13 +77,20 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
         }
         let keys_json = serde_json::to_string(&keys).expect("serialize resource keys");
         let task_id = request.task_id.as_str();
-        let now = request.expires_at_millis.saturating_sub(120_000);
+        // Reconstructing the clock from the requested expiry would let the
+        // contender's TTL change how long the current owner holds its lease.
+        if request.expires_at_millis <= request.now_millis {
+            return Err(LockError::InvalidLeaseTime);
+        }
+        let expires =
+            i64::try_from(request.expires_at_millis).map_err(|_| LockError::InvalidLeaseTime)?;
+        let now = request.now_millis as i64;
         let mut tx = begin_immediate(&self.pool)
             .await
             .map_err(|error| storage_to_lock(error, keys[0].clone()))?;
 
         sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
-            .bind(now as i64)
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(|error| busy_as_conflict(error).into_lock(keys[0].clone()))?;
@@ -93,7 +100,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
              WHERE expires_at > ? AND owner_task_id <> ? \
              AND key IN (SELECT value FROM json_each(?)) ORDER BY key LIMIT 1",
         )
-        .bind(now as i64)
+        .bind(now)
         .bind(task_id)
         .bind(&keys_json)
         .fetch_optional(&mut *tx)
@@ -116,7 +123,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
             )
             .bind(key)
             .bind(task_id)
-            .bind(request.expires_at_millis as i64)
+            .bind(expires)
             .execute(&mut *tx)
             .await
             .map_err(|error| busy_as_conflict(error).into_lock(key.clone()))?;
@@ -143,7 +150,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
             .await
             .map_err(|error| storage_to_lock(error, task_id.to_string()))?;
         sqlx::query("UPDATE resource_locks SET expires_at = ? WHERE owner_task_id = ?")
-            .bind(expires_at_millis as i64)
+            .bind(i64::try_from(expires_at_millis).map_err(|_| LockError::InvalidLeaseTime)?)
             .bind(task_id.as_str())
             .execute(&mut *tx)
             .await
@@ -277,6 +284,7 @@ mod tests {
 
     fn request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
         ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new(task),
             keys: keys.iter().map(|key| (*key).to_string()).collect(),
             expires_at_millis: expires_at,

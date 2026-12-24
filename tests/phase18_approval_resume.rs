@@ -113,6 +113,7 @@ async fn seed_resumable(pool: &SqlitePool) {
 
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
     ResourceLeaseRequest {
+        now_millis: 0,
         task_id: TaskId::new(task),
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
         expires_at_millis: expires_at,

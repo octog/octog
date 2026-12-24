@@ -228,6 +228,7 @@ async fn a03_snapshot_excludes_sensitive_fields() {
         .expect("create task");
     locks
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("task-with-path"),
             keys: vec!["D:/private/worktree".to_string()],
             expires_at_millis: 10,

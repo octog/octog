@@ -470,6 +470,8 @@ pub struct ResourceLeaseRequest {
     pub task_id: TaskId,
     /// Resource keys; duplicates are invalid and must be rejected.
     pub keys: Vec<String>,
+    /// Epoch milliseconds at this acquisition attempt, independent of the lease TTL.
+    pub now_millis: u64,
     /// Epoch-millisecond expiry.
     pub expires_at_millis: u64,
 }

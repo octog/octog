@@ -938,6 +938,7 @@ async fn scheduler_resumes(harness: &Harness) -> Result<(), String> {
     let resume = RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("task"),
             keys: vec![LOCK_KEY.to_string()],
             expires_at_millis: 10_000_000,
@@ -2534,6 +2535,7 @@ async fn core_lock_conflict_is_resumable() {
     ));
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("other"),
             keys: vec![LOCK_KEY.to_string()],
             expires_at_millis: 10_000_000,
@@ -2562,6 +2564,7 @@ async fn core_lock_conflict_is_resumable() {
         .expect("release");
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("task"),
             keys: vec![LOCK_KEY.to_string()],
             expires_at_millis: 10_000_000,
@@ -3361,6 +3364,7 @@ async fn core_applied_retry_after_a_lost_task_transition_completes_the_task() {
         .expect("simulate the lost transition");
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("task"),
             keys: vec![LOCK_KEY.to_string()],
             expires_at_millis: 10_000_000,
@@ -3435,6 +3439,7 @@ async fn core_applied_retry_releases_the_locks_of_a_completed_task() {
     // The release that failed after the completion: the leases are still held.
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("task"),
             keys: vec![LOCK_KEY.to_string()],
             expires_at_millis: 10_000_000,
@@ -3484,6 +3489,7 @@ async fn core_fenced_release_keeps_the_leases_of_a_requeued_task() {
     set_status("needs_human_check").await;
     locks
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("task"),
             keys: vec![LOCK_KEY.to_string()],
             expires_at_millis: 10_000_000,
@@ -3494,6 +3500,7 @@ async fn core_fenced_release_keeps_the_leases_of_a_requeued_task() {
     set_status("queued").await;
     locks
         .acquire_all(ResourceLeaseRequest {
+            now_millis: 0,
             task_id: TaskId::new("task"),
             keys: vec![LOCK_KEY.to_string()],
             expires_at_millis: 20_000_000,
