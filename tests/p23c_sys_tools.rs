@@ -512,7 +512,29 @@ async fn c05_get_info_reports_declared_agents_and_harnesses() {
     .await;
     let value = body(&outcome);
     assert_eq!(value["spawnable_agents"], serde_json::json!(["worker"]));
-    assert_eq!(value["configured_harnesses"][0]["harness"], "codex-native");
+    assert_eq!(value["agent_harnesses"][0]["agent"], "worker");
+    assert_eq!(value["agent_harnesses"][0]["harness"], "codex-native");
+    let rows = value["configured_harnesses"].as_object().unwrap();
+    assert_eq!(rows.len(), 7);
+    for key in [
+        "claude-native",
+        "codex-native",
+        "opencode-native",
+        "cursor-native",
+        "hermes-native",
+        "antigravity-native",
+        "pi",
+    ] {
+        // The service did no session handshake. Even an installed launcher is insufficient.
+        if matches!(key, "claude-native" | "codex-native") {
+            assert!(matches!(
+                rows[key].as_str(),
+                Some("binary-missing" | "needs-auth" | "version-too-low")
+            ));
+        } else {
+            assert_eq!(rows[key], "binary-missing");
+        }
+    }
 }
 
 /// `sys_session_get_history` returns the real event history of a descendant.
