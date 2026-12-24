@@ -340,16 +340,15 @@ async fn a09_waiting_approval_suspends_instead_of_replaying() {
 async fn a10_reconciliation_cleans_orphans_and_stays_idempotent() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", "running").await;
+    seed_task(&pool, "done", "completed").await;
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('lock', 'task', 0)",
+        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES
+         ('expired', 'done', 9000), ('boundary', 'task', 10000),
+         ('missing', 'gone', 130000), ('requeued', 'task', 130000)",
     )
     .execute(&pool)
     .await
-    .expect("seed expired lock");
-    sqlx::query("INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('orphan', 'gone', 100)")
-        .execute(&pool)
-        .await
-        .expect("seed orphan lock");
+    .expect("seed expired and orphaned locks");
     let outbox = SqliteOutbox::new(pool.clone());
     outbox
         .append(OutboxMessage {
@@ -362,19 +361,23 @@ async fn a10_reconciliation_cleans_orphans_and_stays_idempotent() {
         .expect("append");
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     let first = reconciliation
-        .startup_reconciliation()
+        .startup_reconciliation_at(10000)
         .await
         .expect("first run");
-    assert_eq!(first.pending_outbox, 1);
+    assert_eq!(first.pending_outbox, 2, "existing message plus recovery");
+    assert_eq!(first.expired_locks_removed, 2);
+    assert_eq!(first.orphan_locks_removed, 2);
     let locks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM resource_locks")
         .fetch_one(&pool)
         .await
         .expect("locks");
     assert_eq!(locks, 0);
     let second = reconciliation
-        .startup_reconciliation()
+        .startup_reconciliation_at(10000)
         .await
         .expect("second run");
+    assert_eq!(second.expired_locks_removed, 0);
+    assert_eq!(second.orphan_locks_removed, 0);
     assert_eq!(second.pending_outbox, first.pending_outbox);
 }
 
@@ -406,7 +409,11 @@ async fn a11_crash_points_one_two_three_four_and_nine_recover_deterministically(
         .await
         .expect("point 2");
     assert_eq!(task_status(&pool, "crash-after-commit").await, "queued");
-    assert_eq!(outbox.pending().await.expect("pending").len(), 1);
+    let pending = outbox.pending().await.expect("pending");
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|row| row.event_id == "committed"));
+    assert!(pending.iter().any(|row| row.topic == "task.lifecycle"
+        && row.event_id == "task-reconciled-crash-after-commit-1"));
 
     seed_task(&pool, "crash-executing", "running").await;
     sqlx::query("INSERT INTO attempts (id, task_id, session_id, reason, started_at) VALUES ('attempt-executing', 'crash-executing', 'session', 'initial', 1)").execute(&pool).await.expect("seed attempt");
@@ -478,4 +485,62 @@ async fn complete_execution_records_unknown_without_replaying() {
         .await
         .expect("reconcile");
     assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+}
+
+#[tokio::test]
+async fn recovery_publishes_every_real_transition_once_with_its_commit_time() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    let recovery = SqliteStartupReconciliation::new(pool.clone());
+    for (now, expected) in [(10000, 1), (20000, 2)] {
+        let first = recovery.startup_reconciliation_at(now).await.unwrap();
+        assert_eq!(first.tasks_requeued, 1);
+        let again = recovery.startup_reconciliation_at(now + 1).await.unwrap();
+        assert_eq!(again.tasks_requeued, 0);
+        assert_eq!(again.pending_outbox, expected);
+        let rows = sqlx::query_as::<_, (String, i64, i64, i64, String)>(
+            "SELECT t.status,t.updated_at,e.created_at,o.created_at,o.payload FROM tasks t
+             JOIN task_events e ON t.id=e.task_id
+             JOIN outbox o ON o.payload=e.payload AND o.created_at=e.created_at
+             WHERE t.id='task' AND e.kind='reconciled' AND o.topic='task.lifecycle'
+             ORDER BY e.seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), expected);
+        let (status, updated, event, outbox, payload) = rows.last().unwrap();
+        assert_eq!(status, "queued");
+        assert_eq!([*updated, *event, *outbox], [now as i64; 3]);
+        let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(value["task_id"], "task");
+        assert_eq!(value["to"], "queued");
+        if expected == 1 {
+            sqlx::query("UPDATE tasks SET status='running' WHERE id='task'")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_outbox_failure_rolls_back_state_and_event() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    sqlx::query(
+        "CREATE TRIGGER stop_recovery BEFORE INSERT ON outbox
+        BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let recovery = SqliteStartupReconciliation::new(pool.clone());
+    assert!(recovery.startup_reconciliation_at(10000).await.is_err());
+    assert_eq!(task_status(&pool, "task").await, "running");
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
 }

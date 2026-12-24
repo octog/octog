@@ -850,12 +850,22 @@ async fn c07_parked_parent_at_restart_is_not_replayed() {
     assert_eq!(status(&pool, "child").await, "queued");
 
     let report = SqliteStartupReconciliation::new(pool.clone())
-        .startup_reconciliation()
+        .startup_reconciliation_at(500)
         .await
         .expect("reconcile");
     assert_eq!(status(&pool, "parent").await, "needs_human_check");
     assert_eq!(status(&pool, "child").await, "needs_human_check");
-    assert!(report.tasks_suspended >= 1);
+    assert_eq!(report.tasks_suspended, 2);
+    let notified: Vec<String> = sqlx::query_scalar(
+        "SELECT t.id FROM tasks t JOIN task_events e ON e.task_id=t.id
+         JOIN outbox o ON o.payload=e.payload AND o.created_at=e.created_at
+         WHERE e.kind='reconciled' AND e.created_at=500 AND t.updated_at=500
+           AND o.topic='task.lifecycle' ORDER BY t.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(notified, ["child", "parent"]);
     let unread = inbox.unread(&TaskId::new("parent")).await.unwrap();
     assert_eq!(unread.len(), 1);
     assert_eq!(unread[0].kind, InboxKind::Notice);

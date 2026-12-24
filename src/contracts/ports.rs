@@ -1441,11 +1441,11 @@ pub struct ReconciliationReport {
     pub operations_unknown: usize,
     /// Tasks moved from `Running` back to `Queued`.
     pub tasks_requeued: usize,
-    /// Tasks moved from `Running` or `WaitingApproval` to `NeedsHumanCheck`.
+    /// Tasks moved to `NeedsHumanCheck`, including stranded children.
     pub tasks_suspended: usize,
     /// Expired resource locks removed.
     pub expired_locks_removed: usize,
-    /// Resource locks whose owning Task is no longer `Running`.
+    /// Unexpired locks with no remaining `Running` owner.
     pub orphan_locks_removed: usize,
     /// Approvals closed because their Task left `WaitingApproval`.
     pub orphan_approvals_closed: usize,

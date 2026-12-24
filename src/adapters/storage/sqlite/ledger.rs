@@ -1108,12 +1108,45 @@ impl OutboxRepository for SqliteOutbox {
     }
 }
 
-async fn count(pool: &SqlitePool, sql: &'static str) -> Result<usize, StorageError> {
-    let value = sqlx::query_scalar::<_, i64>(sql)
-        .fetch_one(pool)
-        .await
-        .map_err(map_row)?;
-    Ok(value.max(0) as usize)
+// Recovery has its own transition table (spec §12.2). Keep its notifications
+// in the same transaction, even for children stranded by a parked parent.
+async fn reconcile_task(
+    tx: &mut sqlx::SqliteConnection,
+    id: &TaskId,
+    from: &str,
+    to: &str,
+    reason: &str,
+    now: i64,
+) -> Result<(), StorageError> {
+    let changed =
+        sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
+            .bind(to)
+            .bind(now)
+            .bind(id.as_str())
+            .bind(from)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?
+            .rows_affected();
+    if changed != 1 {
+        return Err(StorageError::Conflict {
+            resource: "task reconciliation".into(),
+        });
+    }
+    let payload = serde_json::json!({
+        "task_id": id.as_str(), "from": from, "to": to, "reason": reason
+    })
+    .to_string();
+    let seq = write_event(tx, id, "reconciled", &payload, now).await?;
+    // A later restart can legitimately reconcile the same task again.
+    write_outbox(
+        tx,
+        Some(&format!("task-reconciled-{id}-{seq}")),
+        Some("task.lifecycle"),
+        &payload,
+        now,
+    )
+    .await
 }
 
 /// SQLite startup reconciliation (spec §12). One idempotent pass, `BEGIN IMMEDIATE`.
@@ -1134,6 +1167,9 @@ impl SqliteStartupReconciliation {
         &self,
         now_millis: u64,
     ) -> Result<ReconciliationReport, StorageError> {
+        let now = i64::try_from(now_millis).map_err(|_| StorageError::PreconditionFailed {
+            reason: "reconciliation time exceeds the SQLite integer range".into(),
+        })?;
         let mut tx = begin_immediate(&self.pool).await?;
         let operations_unknown = sqlx::query(
             "UPDATE operations SET status = 'Unknown', completed_at = NULL WHERE status = 'Executing'",
@@ -1179,32 +1215,27 @@ impl SqliteStartupReconciliation {
                       WHERE task_id = ? AND status = 'requested' AND deadline_at IS NULL)",
                 )
                 .bind(task_id.as_str())
-                .bind(now_millis as i64)
+                .bind(now)
                 .bind(task_id.as_str())
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_row)?;
-                if open_wait == 0 {
-                    // Decided, expired, or no open approval at all: not a live wait.
-                } else {
-                    // Still waiting, still inside the deadline: leave it exactly as it is.
+                if open_wait != 0 {
                     continue;
                 }
             }
-            let target = if uncertain == 1 || row.1 != "running" {
-                tasks_suspended += 1;
-                "needs_human_check"
-            } else {
-                tasks_requeued += 1;
-                "queued"
+            let (target, reason) = match (uncertain, row.1.as_str()) {
+                (1, _) => ("needs_human_check", "uncertain_operation"),
+                (_, "running") => ("queued", "interrupted_at_restart"),
+                (_, "waiting_children") => ("needs_human_check", "parked_at_restart"),
+                _ => ("needs_human_check", "approval_not_resumable"),
             };
-            sqlx::query("UPDATE tasks SET status = ? WHERE id = ?")
-                .bind(target)
-                .bind(task_id.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(map_row)?;
-            write_event(&mut tx, &task_id, "reconciled", "{}", 0).await?;
+            reconcile_task(&mut tx, &task_id, &row.1, target, reason, now).await?;
+            if target == "queued" {
+                tasks_requeued += 1;
+            } else {
+                tasks_suspended += 1;
+            }
         }
 
         // Children of a parked parent that never started are not replayed either: they move to
@@ -1222,21 +1253,16 @@ impl SqliteStartupReconciliation {
         for (child_id, parent_id) in orphan_children {
             let child = TaskId::new(child_id);
             let parent = TaskId::new(parent_id);
-            sqlx::query(
-                "UPDATE tasks SET status = 'needs_human_check' WHERE id = ? AND status = 'queued'",
-            )
-            .bind(child.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_row)?;
-            write_event(
+            reconcile_task(
                 &mut tx,
                 &child,
-                "reconciled",
-                r#"{"reason":"parent_parked_at_restart"}"#,
-                0,
+                "queued",
+                "needs_human_check",
+                "parent_parked_at_restart",
+                now,
             )
             .await?;
+            tasks_suspended += 1;
             let seq = sqlx::query_scalar::<_, i64>(
                 "INSERT INTO orchestration_seq (parent_task_id, last_seq) VALUES (?, 1)
                  ON CONFLICT(parent_task_id) DO UPDATE SET last_seq = last_seq + 1
@@ -1247,51 +1273,35 @@ impl SqliteStartupReconciliation {
             .await
             .map_err(map_row)?;
             let notice_key = format!("reconciled-{child}");
-            let inserted = sqlx::query(
+            sqlx::query(
                 "INSERT INTO agent_inbox
                  (parent_task_id, key, child_task_id, kind, seq, created_at_millis)
-                 VALUES (?, ?, ?, 'notice', ?, 0)
+                 VALUES (?, ?, ?, 'notice', ?, ?)
                  ON CONFLICT(parent_task_id, key) DO NOTHING",
             )
             .bind(parent.as_str())
             .bind(&notice_key)
             .bind(child.as_str())
             .bind(seq)
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(map_row)?;
-            let _ = inserted;
         }
 
-        let orphan_locks = sqlx::query(
-            "DELETE FROM resource_locks
-             WHERE owner_task_id NOT IN (SELECT id FROM tasks)",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_row)?
-        .rows_affected() as usize;
-
-        let mut report = ReconciliationReport {
-            operations_unknown,
-            tasks_requeued,
-            tasks_suspended,
-            orphan_locks_removed: orphan_locks,
-            ..Default::default()
-        };
-        sqlx::query("DELETE FROM resource_locks WHERE expires_at <= 0")
+        // Expired leases take precedence so a row is never counted twice.
+        let expired_locks_removed = sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
+            .bind(now)
             .execute(&mut *tx)
             .await
-            .map_err(map_row)?;
-        let orphan_locks = sqlx::query(
-            "DELETE FROM resource_locks
-             WHERE owner_task_id NOT IN (SELECT id FROM tasks)",
+            .map_err(map_row)?
+            .rows_affected() as usize;
+        let orphan_locks_removed = sqlx::query(
+            "DELETE FROM resource_locks WHERE NOT EXISTS (
+                SELECT 1 FROM tasks WHERE tasks.id = resource_locks.owner_task_id AND status = 'running'
+            )",
         )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_row)?
-        .rows_affected() as usize;
-        report.orphan_locks_removed = orphan_locks;
+        .execute(&mut *tx).await.map_err(map_row)?.rows_affected() as usize;
         sqlx::query(
             "DELETE FROM sandbox_tickets
              WHERE approval_id IN (
@@ -1303,21 +1313,29 @@ impl SqliteStartupReconciliation {
         .execute(&mut *tx)
         .await
         .map_err(map_row)?;
-        sqlx::query(
+        let orphan_approvals_closed = sqlx::query(
             "DELETE FROM approvals
              WHERE task_id IN (SELECT id FROM tasks WHERE status != 'waiting_approval')",
         )
         .execute(&mut *tx)
         .await
-        .map_err(map_row)?;
-
+        .map_err(map_row)?
+        .rows_affected() as usize;
+        let pending_outbox =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox WHERE published_at IS NULL")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_row)? as usize;
         tx.commit().await.map_err(unavailable)?;
-        report.pending_outbox = count(
-            &self.pool,
-            "SELECT COUNT(*) FROM outbox WHERE published_at IS NULL",
-        )
-        .await?;
-        Ok(report)
+        Ok(ReconciliationReport {
+            operations_unknown,
+            tasks_requeued,
+            tasks_suspended,
+            expired_locks_removed,
+            orphan_locks_removed,
+            orphan_approvals_closed,
+            pending_outbox,
+        })
     }
 }
 
