@@ -18,7 +18,7 @@ use cap_primitives::fs::{
 };
 use sha2::{Digest, Sha256};
 
-use super::scan::{ReadOutcome, scan_candidates};
+use super::scan::{ReadOutcome, scan_candidates, with_poll_counters};
 use super::{DirectoryLimits, ScanCounters};
 use crate::contracts::signals::{
     BlockingSignalSourcePort, SignalSourceCounters, SignalSourceError, SignalSourceId,
@@ -66,7 +66,7 @@ impl DirectorySource {
         &self.inner.limits
     }
 
-    /// Counters of the most recent scan.
+    /// Counters of the last successful poll, preserved across cancellation and errors.
     pub fn counters(&self) -> ScanCounters {
         *self.inner.counters.lock().unwrap()
     }
@@ -275,6 +275,9 @@ impl AsRef<str> for Candidate {
 
 impl DirectorySource {
     /// Blocking scan entry point; the caller owns the blocking task (RFC 0229 §4).
+    ///
+    /// A skipped file advances the checkpoint without adding a manifest entry. A full
+    /// scan considers it again. Inspect skip counters for files that repeatedly fail.
     pub fn scan(&self, cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {
         self.scan_with_cancellation(cursor, &|| false)
     }
@@ -284,29 +287,28 @@ impl DirectorySource {
         cursor: Option<&SourceCursor>,
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<SourcePoll, SignalSourceError> {
-        let mut counters = ScanCounters::default();
-        let mut candidates = Vec::new();
-        let mut directories = HashMap::new();
-        self.enumerate_with_cancellation(
-            &mut candidates,
-            &mut directories,
-            &mut counters,
-            is_cancelled,
-        )?;
-        let mut parents = ParentCache::default();
-        let poll = scan_candidates(
-            &self.inner.source_id,
-            &self.inner.limits,
-            cursor,
-            &mut counters,
-            &mut candidates,
-            is_cancelled,
-            |candidate, counters, allowance| {
-                self.read_candidate(candidate, &directories, &mut parents, counters, allowance)
-            },
-        )?;
-        *self.inner.counters.lock().unwrap() = counters;
-        Ok(poll)
+        with_poll_counters(&self.inner.counters, |counters| {
+            let mut candidates = Vec::new();
+            let mut directories = HashMap::new();
+            self.enumerate_with_cancellation(
+                &mut candidates,
+                &mut directories,
+                counters,
+                is_cancelled,
+            )?;
+            let mut parents = ParentCache::default();
+            scan_candidates(
+                &self.inner.source_id,
+                &self.inner.limits,
+                cursor,
+                counters,
+                &mut candidates,
+                is_cancelled,
+                |candidate, counters, allowance| {
+                    self.read_candidate(candidate, &directories, &mut parents, counters, allowance)
+                },
+            )
+        })
     }
 
     /// Walks the whole tree from the anchor with handle-relative, no-follow opens.

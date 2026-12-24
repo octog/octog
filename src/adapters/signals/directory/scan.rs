@@ -4,6 +4,7 @@
 //! Per-poll ordering, budgets and checkpoints shared by both directory adapters.
 
 use sha2::{Digest, Sha256};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{DirectoryLimits, ScanCounters};
@@ -34,6 +35,18 @@ pub(super) enum ReadOutcome {
     Budget,
     /// The candidate could not be observed reliably; committing would falsely report absence.
     Failed,
+}
+
+/// Keep the last successful counters visible while a poll runs. Both enumeration and
+/// reads work on a private copy. The lock is held only to publish a successful result.
+pub(super) fn with_poll_counters(
+    published: &Mutex<ScanCounters>,
+    scan: impl FnOnce(&mut ScanCounters) -> Result<SourcePoll, SignalSourceError>,
+) -> Result<SourcePoll, SignalSourceError> {
+    let mut pending = ScanCounters::default();
+    let poll = scan(&mut pending)?;
+    *published.lock().unwrap() = pending;
+    Ok(poll)
 }
 
 /// Candidates expose only their UTF-8 relative path, with slash separators on both
@@ -256,34 +269,74 @@ mod tests {
     #[test]
     fn cancellation_and_read_failures_discard_the_partial_poll() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        let prior = ScanCounters {
+            files_read: 7,
+            skipped_too_large: 2,
+            ..ScanCounters::default()
+        };
+        let published = Mutex::new(prior);
         for cancel in [false, true] {
             let cancelled = AtomicBool::new(false);
-            let result = scan_candidates(
-                &SignalSourceId::new("inbox").unwrap(),
-                &DirectoryLimits::default(),
-                None,
-                &mut ScanCounters::default(),
-                &mut ["a", "b"],
-                &|| cancelled.load(Ordering::Relaxed),
-                |&path, _, _| {
-                    if path == "a" {
-                        cancelled.store(cancel, Ordering::Relaxed);
-                        ReadOutcome::Hashed {
+            let result = with_poll_counters(&published, |pending| {
+                let result = scan_candidates(
+                    &SignalSourceId::new("inbox").unwrap(),
+                    &DirectoryLimits::default(),
+                    None,
+                    pending,
+                    &mut ["a", "b", "c"],
+                    &|| cancelled.load(Ordering::Relaxed),
+                    |&path, counters, _| match path {
+                        "a" => ReadOutcome::Hashed {
                             digest: [1; 32],
                             bytes: 1,
                             mtime_millis: 2,
+                        },
+                        "b" => {
+                            counters.skipped_special += 1;
+                            cancelled.store(cancel, Ordering::Relaxed);
+                            ReadOutcome::Skipped { bytes: 0 }
                         }
-                    } else {
-                        assert!(!cancel);
-                        ReadOutcome::Failed
-                    }
-                },
-            );
+                        _ => {
+                            assert!(!cancel);
+                            ReadOutcome::Failed
+                        }
+                    },
+                );
+                assert_eq!((pending.files_read, pending.skipped_special), (1, 1));
+                assert_eq!(*published.lock().unwrap(), prior);
+                result
+            });
             if cancel {
                 assert!(matches!(result, Err(SignalSourceError::Cancelled)));
             } else {
                 assert!(matches!(result, Err(SignalSourceError::Transport { .. })));
             }
+            assert_eq!(*published.lock().unwrap(), prior);
         }
+    }
+
+    #[test]
+    fn native_source_preserves_previous_poll_counters_on_cancellation() {
+        use super::super::DirectorySourceConfig;
+        use crate::contracts::signals::BlockingSignalSourcePort;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let source = DirectorySourceConfig::new(
+            "inbox",
+            root.path().to_str().unwrap(),
+            DirectoryLimits::default(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        source.scan(None).unwrap();
+        let prior = source.counters();
+        assert_eq!(prior.files_read, 1);
+        assert!(matches!(
+            source.poll_blocking(None, &|| true),
+            Err(SignalSourceError::Cancelled)
+        ));
+        assert_eq!(source.counters(), prior);
     }
 }
