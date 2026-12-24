@@ -1943,7 +1943,7 @@ Docker Sandbox Adapter；其他任何路径都不得装配或自动选择它。
 | Trusted Host Audit Projection | 现有 runtime / storage 契约 | Phase 16（只读、脱敏、分页；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Trusted Host Audit HTTP Transport | 现有 Axum | Phase 17（仅暴露 Phase 16 审计投影；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Runtime Closure | 现有 Tokio / Axum / SQLite | Phase 18（优先复用现有依赖；补齐 Outbox、审批恢复、SSE、监控与 trusted-host 路由的生产装配） |
-| Zero-Cost Signal Ingestion | 现有 Tokio / Reqwest / SQLite；`cap-primitives 4.0.3`（仅 Windows） | Phase 19（目录与 Feed 信号源；显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs`（Unix 目录源）；按 RFC 0229 A3 唯一新增 Windows 直接依赖 `cap-primitives = "=4.0.3"`，用于句柄相对打开、重解析点拒绝与文件身份读取，`Cargo.lock` 仅随之更新） |
+| Zero-Cost Signal Ingestion | 现有 Tokio / Reqwest / SQLite；`cap-primitives 4.0.3`（仅 Windows） | Phase 19（目录与 Feed 信号源；显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs` 与 `std`（Unix 目录源，`std` 提供目录迭代、标准库路径与 I/O 错误适配，见 RFC 0229 §6）；按 RFC 0229 A3 唯一新增 Windows 直接依赖 `cap-primitives = "=4.0.3"`，用于句柄相对打开、重解析点拒绝与文件身份读取，`Cargo.lock` 仅随之更新） |
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
 | Controlled Evolution | 现有 Worktree / Docker Sandbox / approval contracts | Phase 21（Skill/Tool/Core；不新增依赖；Tool 经既有 Docker `Sandbox` Port 验证；默认不允许 Core 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |

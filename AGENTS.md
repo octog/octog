@@ -148,7 +148,12 @@ cargo test --locked --workspace
 cargo run --locked --quiet -p octog-archcheck
 ```
 
-Also check the product binary separately. An all-target build can enable features through dev-dependencies that are missing in the production graph.
+The standalone binary check below and all-target Clippy are both required. Run both from the
+workspace root with the pinned Rust toolchain, the committed lockfile and no extra feature flags.
+CI runs this check first in the `clippy` matrix job and a failure fails that job. It checks the
+selected binary with workspace resolution on the runner's host target. This catches missing
+production features masked by dev-dependencies without claiming isolation from the workspace or
+coverage of other targets. Branch protection is configured separately on GitHub.
 
 ```
 cargo check --locked -p octog --bin octog
