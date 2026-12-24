@@ -909,9 +909,9 @@ async fn build_persistent_with_registry(
     let notice_metrics = Arc::new(NoticeMetrics::default());
     notice_metrics.record_unknown(recovered_notices);
     let task_ledger = SqliteTaskLedger::new(pool.clone());
-    // Validate all persisted task groups once at startup. Subsequent readiness
-    // probes only check storage availability and the expected task columns.
-    task_ledger.task_summary().await?;
+    // Validate all rows through grouped predicates and parse each status at
+    // startup. Subsequent readiness probes read at most one task.
+    task_ledger.task_summary(&[]).await?;
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
     let watchdog_ledger = task_ledger.clone();
     let watchdog_feed = TaskWatchdogFeed::new(64);
@@ -1022,7 +1022,7 @@ async fn build_persistent_with_registry(
             .map(str::to_string)
             .collect(),
     )
-    .with_task_summary(|ledger| Box::pin(ledger.task_summary()))
+    .with_task_summary(|ledger, selected| Box::pin(ledger.task_summary(selected)))
     .with_clock(Arc::new(system_epoch_millis));
     composition.watchdog = Some(watchdog.clone());
     composition.watchdog_feed = Some(watchdog_feed.clone());
@@ -1559,6 +1559,63 @@ mod tests {
         AgentSession, SessionOptions, ToolCallOutcome, ToolCallRequest, ToolExecutor,
     };
     use crate::contracts::signals::{SignalRepository, SignalSourceId};
+
+    #[tokio::test]
+    async fn monitoring_keeps_the_aggregate_with_either_builder_order() {
+        use crate::contracts::models::{TaskId, TaskStatus};
+        use crate::contracts::ports::{CreateTaskRequest, RuntimeMonitoring, TaskRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("octog.db")).await.unwrap();
+        migration_delta_after_second_run(&pool).await.unwrap();
+        let ledger = SqliteTaskLedger::new(pool.clone());
+        for (id, status) in [
+            ("queued", TaskStatus::Queued),
+            ("failed", TaskStatus::Failed),
+        ] {
+            ledger
+                .create(CreateTaskRequest {
+                    task_id: TaskId::new(id),
+                    status,
+                    created_at_millis: 1,
+                })
+                .await
+                .unwrap();
+        }
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let with_reader =
+            |monitor: RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>| {
+                monitor.with_task_summary(|ledger, selected| {
+                    READS.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(ledger.task_summary(selected))
+                })
+            };
+        fn queued(status: TaskStatus) -> bool {
+            status == TaskStatus::Queued
+        }
+        for reader_first in [true, false] {
+            let monitor = RuntimeStatusMonitor::new(
+                ledger.clone(),
+                SqliteResourceLockRepository::new(pool.clone()),
+                RuntimeQueue::new(Arc::new(EmptyRuntimeQueueState)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let monitor = if reader_first {
+                with_reader(monitor).with_error_source(queued)
+            } else {
+                with_reader(monitor.with_error_source(queued))
+            };
+            let before = READS.load(Ordering::Relaxed);
+            let snapshot = monitor.snapshot().await.unwrap();
+            assert_eq!(READS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(
+                snapshot.tasks.recent_failed_task_id.as_deref(),
+                Some("queued")
+            );
+        }
+    }
 
     struct ProbeTool {
         calls: AtomicUsize,

@@ -15,7 +15,8 @@ use crate::contracts::ports::{ResourceLockRepository, TaskRepository};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
-type SummaryReader<T> = fn(&T) -> BoxFuture<'_, Result<TaskStatusSummary, StorageError>>;
+type SummaryReader<T> =
+    for<'a> fn(&'a T, &'a [TaskStatus]) -> BoxFuture<'a, Result<TaskStatusSummary, StorageError>>;
 
 /// Aggregates existing persistence and scheduler state into one sanitized snapshot.
 pub struct RuntimeStatusMonitor<
@@ -95,7 +96,11 @@ where
         T: TaskRepository,
     {
         if let Some(read) = self.summary_reader {
-            return read(&self.tasks)
+            let selected: Vec<_> = TaskStatus::ALL
+                .into_iter()
+                .filter(|status| (self.recent_error_source)(*status))
+                .collect();
+            return read(&self.tasks, &selected)
                 .await
                 .map_err(RuntimeSnapshotError::from_storage);
         }
@@ -136,10 +141,9 @@ where
         Ok(summary)
     }
 
-    /// Selects the Task status used for the recent failure summary.
+    /// Selects statuses for the recent failure summary. The predicate should be pure.
+    /// A storage reader evaluates it once per status, regardless of builder order.
     pub fn with_error_source(mut self, source: F) -> Self {
-        // The storage aggregate implements only the default Failed predicate.
-        self.summary_reader = None;
         self.recent_error_source = source;
         self
     }

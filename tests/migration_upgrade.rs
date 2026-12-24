@@ -89,9 +89,27 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .execute(&pool)
     .await
     .expect("migration history table");
-    // Execute exactly the migrations we record. In particular, the task indexes
-    // introduced in 0021 depend on the created_at column added in 0005.
-    for (version, description, source) in APPLIED_MIGRATIONS {
+    // Compare the released prefix only. Newer migrations must still run during upgrade.
+    let embedded = sqlx::migrate!("./migrations");
+    let released: Vec<_> = embedded
+        .iter()
+        .filter(|migration| migration.version <= 13)
+        .collect();
+    assert_eq!(released.len(), APPLIED_MIGRATIONS.len());
+    for ((version, description, source), migration) in APPLIED_MIGRATIONS.into_iter().zip(released)
+    {
+        let checksum = Sha384::digest(source.as_bytes()).to_vec();
+        assert_eq!(migration.version, version);
+        assert_eq!(
+            migration.description.as_ref(),
+            description,
+            "migration {version}"
+        );
+        assert_eq!(
+            migration.checksum.as_ref(),
+            checksum.as_slice(),
+            "migration {version}"
+        );
         sqlx::raw_sql(source)
             .execute(&pool)
             .await
@@ -103,7 +121,7 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
         )
         .bind(version)
         .bind(description)
-        .bind(Sha384::digest(source.as_bytes()).to_vec())
+        .bind(checksum)
         .execute(&pool)
         .await
         .expect("released migration history");

@@ -14,8 +14,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use octog::adapters::http::{TASK_API_SCHEMA, task_router};
-use octog::adapters::storage::sqlite::open;
 use octog::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
+use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::bootstrap::{Config, build_persistent};
 use octog::contracts::ports::{ResourceLeaseRequest, ResourceLockRepository};
 use serde_json::{Value, json};
@@ -48,11 +48,13 @@ fn router(composition: &mut Composition) -> Router {
 }
 
 async fn seed_stale_running_task(pool: &sqlx::SqlitePool, task_id: &str) {
-    sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?1, 'running', 0)")
-        .bind(task_id)
-        .execute(pool)
-        .await
-        .expect("seed a stale Running Task");
+    sqlx::query(
+        "INSERT INTO tasks (id, status, created_at, updated_at) VALUES (?1, 'running', 0, 0)",
+    )
+    .bind(task_id)
+    .execute(pool)
+    .await
+    .expect("seed a stale Running Task");
 }
 
 /// Decodes complete `event:`/`data:` pairs from buffered SSE bytes.
@@ -734,8 +736,8 @@ async fn persistent_watchdog_drains_tied_pages_without_skipping_or_replaying() {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO tasks(id, status, updated_at) VALUES
-        ('future','running',9223372036854775807), ('queued','queued',1)",
+        "INSERT INTO tasks(id, status, created_at, updated_at) VALUES
+        ('future','running',1,9223372036854775807), ('queued','queued',1,1)",
     )
     .execute(&pool)
     .await
@@ -797,10 +799,42 @@ async fn persistent_storage_failure_is_sanitized_and_never_ready() {
 }
 
 #[tokio::test]
-async fn startup_still_validates_tasks_beyond_the_first_row() {
-    let (dir, composition) = composition().await;
-    drop(composition);
+async fn corrupt_group_fails_both_snapshot_routes_without_leaking_data() {
+    let (dir, mut composition) = composition().await;
+    let router = router(&mut composition);
     let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tasks(id,status,created_at,updated_at) VALUES
+         ('good','failed',1,20), ('bad','failed',2,-1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = send(
+        router.clone(),
+        Request::get(STATUS_PATH).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, json!({"status":"unavailable"}));
+    let response = router
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "metrics unavailable\n"
+    );
+}
+
+#[tokio::test]
+async fn startup_still_validates_tasks_beyond_the_first_row() {
+    // Seed a migrated database before constructing the service. Closing this
+    // sole pool leaves no previous composition or background work to tear down.
+    let dir = TempDir::new().unwrap();
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    migration_delta_after_second_run(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO tasks(id,status,created_at,updated_at) VALUES
          ('a','created',1,1), ('b','created',2,-1)",

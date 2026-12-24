@@ -19,6 +19,10 @@ use crate::domain::task_fsm::is_allowed;
 
 use super::{begin_immediate, busy_as_conflict};
 
+// Keep the read queries and their plan tests inside the ledger's privacy boundary.
+#[path = "task_reads.rs"]
+mod task_reads;
+
 fn unavailable(error: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable {
         reason: error.to_string(),
@@ -121,7 +125,7 @@ pub(super) async fn write_outbox(
 /// SQLite task ledger: one atomic state change plus event plus outbox record.
 #[derive(Debug, Clone)]
 pub struct SqliteTaskLedger {
-    pub(super) pool: SqlitePool,
+    pool: SqlitePool,
 }
 
 impl SqliteTaskLedger {
@@ -388,22 +392,20 @@ impl TaskRepository for SqliteTaskLedger {
     }
 }
 
-pub(super) fn task_record(
+fn task_record(
     (id, status, created_at, updated_at): (String, String, i64, i64),
 ) -> Result<TaskRecord, StorageError> {
     let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
-        reason: format!("task {id} has unknown status '{status}'"),
+        reason: "task has an unknown status".to_string(),
     })?;
-    if updated_at < 0 || created_at < 0 {
-        return Err(StorageError::Corrupt {
-            reason: format!("task {id} has a negative timestamp"),
-        });
-    }
+    let invalid_time = |_| StorageError::Corrupt {
+        reason: "task has a negative timestamp".to_string(),
+    };
     Ok(TaskRecord {
         task_id: TaskId::new(id),
         status,
-        created_at_millis: created_at as u64,
-        updated_at_millis: updated_at as u64,
+        created_at_millis: u64::try_from(created_at).map_err(invalid_time)?,
+        updated_at_millis: u64::try_from(updated_at).map_err(invalid_time)?,
     })
 }
 

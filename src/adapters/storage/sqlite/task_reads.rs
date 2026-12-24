@@ -3,14 +3,15 @@
 
 //! Read paths for the persistent service. The public ordered task list stays unchanged.
 
-use super::ledger::{SqliteTaskLedger, map_row, task_record};
+use super::{SqliteTaskLedger, map_row, task_record};
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
 use crate::contracts::monitoring::TaskStatusSummary;
 use crate::contracts::ports::TaskRecord;
 
 impl SqliteTaskLedger {
-    /// Exercise all task columns without loading the history on each readiness request.
+    /// Check storage availability and the expected columns. An empty table is ready.
+    /// Decode at most one row. Startup and snapshot reads validate the whole history.
     pub(crate) async fn probe(&self) -> Result<(), StorageError> {
         sqlx::query_as::<_, (String, String, i64, i64)>(
             "SELECT id, status, created_at, updated_at FROM tasks LIMIT 1",
@@ -23,34 +24,49 @@ impl SqliteTaskLedger {
         Ok(())
     }
 
-    /// Fetch at most one group per status plus one to detect unexpected states.
-    pub(crate) async fn task_summary(&self) -> Result<TaskStatusSummary, StorageError> {
-        let groups = sqlx::query_as::<_, (String, i64, i64, bool, Option<String>)>(include_str!(
-            "task_summary.sql"
-        ))
+    /// Read at most one candidate per status and one extra group to detect corruption.
+    /// Decode each candidate with the same status parser and checked timestamps as list().
+    pub(crate) async fn task_summary(
+        &self,
+        error_statuses: &[TaskStatus],
+    ) -> Result<TaskStatusSummary, StorageError> {
+        let groups = sqlx::query_as::<_, (String, String, i64, i64, i64, bool, Option<String>)>(
+            include_str!("task_summary.sql"),
+        )
         .bind(TaskStatus::ALL.len() as i64 + 1)
         .fetch_all(&self.pool)
         .await
         .map_err(map_row)?;
         let mut summary = TaskStatusSummary::empty();
-        for (status, count, latest, valid, id) in groups {
+        let invalid = || StorageError::Corrupt {
+            reason: "invalid task in monitoring summary".to_string(),
+        };
+        let mut recent: Option<TaskRecord> = None;
+        for (id, status, created_at, updated_at, count, valid, current_id) in groups {
+            if !valid {
+                return Err(invalid());
+            }
+            let candidate = task_record((id, status, created_at, updated_at))?;
             let entry = summary
                 .counts
                 .iter_mut()
-                .find(|entry| entry.status.as_str() == status)
-                .filter(|_| valid)
-                .ok_or_else(|| StorageError::Corrupt {
-                    reason: "invalid task in monitoring summary".to_string(),
-                })?;
-            entry.count = count as u64;
-            match entry.status {
-                TaskStatus::Running => summary.current_task_id = id,
-                TaskStatus::Failed => {
-                    summary.recent_failed_task_id = id;
-                    summary.recent_failed_at_millis = Some(latest as u64);
-                }
-                _ => {}
+                .find(|entry| entry.status == candidate.status)
+                .ok_or_else(invalid)?;
+            entry.count = u64::try_from(count).map_err(|_| invalid())?;
+            if candidate.status == TaskStatus::Running {
+                summary.current_task_id = Some(current_id.ok_or_else(invalid)?);
             }
+            if error_statuses.contains(&candidate.status)
+                && recent
+                    .as_ref()
+                    .is_none_or(|prior| recent_order(&candidate) < recent_order(prior))
+            {
+                recent = Some(candidate);
+            }
+        }
+        if let Some(task) = recent {
+            summary.recent_failed_at_millis = Some(task.updated_at_millis);
+            summary.recent_failed_task_id = Some(task.task_id.to_string());
         }
         Ok(summary)
     }
@@ -75,10 +91,21 @@ impl SqliteTaskLedger {
     }
 }
 
+// The list path retains the first task among tied latest updates, including
+// ties across different statuses selected by a custom monitoring predicate.
+fn recent_order(task: &TaskRecord) -> (std::cmp::Reverse<u64>, u64, &str) {
+    (
+        std::cmp::Reverse(task.updated_at_millis),
+        task.created_at_millis,
+        task.task_id.as_str(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+    use crate::contracts::ports::TaskRepository;
 
     async fn fixture() -> (tempfile::TempDir, SqliteTaskLedger) {
         let dir = tempfile::tempdir().unwrap();
@@ -149,25 +176,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aggregate_detects_corruption_outside_the_selected_ids() {
+    async fn list_and_summary_reject_bad_statuses_and_negative_times_in_mixed_groups() {
         let (_dir, ledger) = fixture().await;
         sqlx::query(
-            "INSERT INTO tasks(id, status, updated_at) VALUES ('a','created',1),('b','created',1)",
+            "INSERT INTO tasks(id, status, created_at, updated_at) VALUES
+             ('a','failed',1,50),('b','failed',2,1)",
         )
         .execute(&ledger.pool)
         .await
         .unwrap();
         for sql in [
             "UPDATE tasks SET status='invalid' WHERE id='b'",
-            "UPDATE tasks SET status='created', created_at=-1 WHERE id='b'",
+            "UPDATE tasks SET status='Failed' WHERE id='b'",
+            "UPDATE tasks SET status='failed', created_at=-1 WHERE id='b'",
             "UPDATE tasks SET created_at=1, updated_at=-1 WHERE id='b'",
-            "UPDATE tasks SET updated_at=1, id=printf('%0256d',1) WHERE id='b'",
         ] {
             sqlx::query(sql).execute(&ledger.pool).await.unwrap();
             assert!(matches!(
-                ledger.task_summary().await,
+                ledger.list().await,
+                Err(StorageError::Corrupt { .. })
+            ));
+            assert!(matches!(
+                ledger.task_summary(&[TaskStatus::Failed]).await,
                 Err(StorageError::Corrupt { .. })
             ));
         }
+
+        // Monitoring also bounds the byte length of every ID, even unselected ones.
+        sqlx::query("UPDATE tasks SET updated_at=1, id=printf('%0256d',1) WHERE id='b'")
+            .execute(&ledger.pool)
+            .await
+            .unwrap();
+        assert!(ledger.list().await.is_ok());
+        assert!(matches!(
+            ledger.task_summary(&[]).await,
+            Err(StorageError::Corrupt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_group_is_detected_even_when_all_known_groups_exist() {
+        let (_dir, ledger) = fixture().await;
+        for status in TaskStatus::ALL {
+            sqlx::query("INSERT INTO tasks (id,status,updated_at) VALUES (?1,?1,0)")
+                .bind(status.as_str())
+                .execute(&ledger.pool)
+                .await
+                .unwrap();
+        }
+        assert!(ledger.task_summary(&[]).await.is_ok());
+        sqlx::query("INSERT INTO tasks (id,status,updated_at) VALUES ('extra','zzz',0)")
+            .execute(&ledger.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            ledger.task_summary(&[]).await,
+            Err(StorageError::Corrupt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn aggregate_rejects_a_malformed_text_id_rejected_by_list() {
+        let (_dir, ledger) = fixture().await;
+        sqlx::query(
+            "INSERT INTO tasks(id, status, created_at, updated_at) VALUES
+             (CAST(X'80' AS TEXT),'created',1,1), ('ok','created',2,2)",
+        )
+        .execute(&ledger.pool)
+        .await
+        .unwrap();
+        assert!(ledger.list().await.is_err());
+        assert!(ledger.task_summary(&[TaskStatus::Failed]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stored_zero_and_max_timestamps_and_predicate_ties_match_list_order() {
+        let (_dir, ledger) = fixture().await;
+        sqlx::query(
+            "INSERT INTO tasks(id,status,created_at,updated_at) VALUES
+             ('legacy','created',0,0), ('z','queued',1,9223372036854775807),
+             ('b','failed',1,9223372036854775807), ('a','queued',2,9223372036854775807)",
+        )
+        .execute(&ledger.pool)
+        .await
+        .unwrap();
+        let rows = ledger.list().await.unwrap();
+        assert_eq!(rows[0].updated_at_millis, 0);
+        let selected = [TaskStatus::Queued, TaskStatus::Failed];
+        let summary = ledger.task_summary(&selected).await.unwrap();
+        assert_eq!(
+            summary.recent_failed_task_id.as_deref(),
+            Some(rows[1].task_id.as_str())
+        );
+        assert_eq!(summary.recent_failed_at_millis, Some(i64::MAX as u64));
+        let queued = ledger.task_summary(&[TaskStatus::Queued]).await.unwrap();
+        assert_eq!(queued.recent_failed_task_id.as_deref(), Some("z"));
+        let none = ledger.task_summary(&[]).await.unwrap();
+        assert_eq!(none.counts, summary.counts);
+        assert_eq!(
+            (none.recent_failed_task_id, none.recent_failed_at_millis),
+            (None, None)
+        );
     }
 }

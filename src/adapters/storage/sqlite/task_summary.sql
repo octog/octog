@@ -1,21 +1,35 @@
 -- Copyright (c) 2026 octog Authors.
 -- SPDX-License-Identifier: Apache-2.0
 
--- Counts and both identities must come from the same SQLite snapshot.
--- In (created_at, id) order the last running task wins. Among failures tied
--- on the latest update, the first task wins.
+-- Validate every row, including those not selected as representatives. Task IDs
+-- use printable ASCII (spec §8.0). SQLite TEXT alone does not guarantee UTF-8.
+-- This checks storage shape and the monitoring byte limit. TaskManager owns
+-- request syntax, including the first character and reserved separators.
+-- Storage permits epoch zero for legacy rows (0005) and internal transitions.
+-- HTTP requests independently require positive timestamps.
+-- Group by the exact persisted status. Rust uses TaskStatus::parse on each
+-- representative, so unknown or differently cased values fail without folding.
+-- With N known statuses, any N+1 distinct groups include an unknown status.
+-- The bound detects corruption independently of SQLite's group order.
 WITH totals AS (
     SELECT status, COUNT(*) AS n, MAX(updated_at) AS latest,
            MIN(typeof(id) = 'text' AND length(CAST(id AS BLOB)) <= 255
+               AND id NOT GLOB '*[^ -~]*' AND instr(id, char(0)) = 0
                AND typeof(created_at) = 'integer' AND created_at >= 0
                AND typeof(updated_at) = 'integer' AND updated_at >= 0) AS valid
     FROM tasks GROUP BY status LIMIT ?1
 )
-SELECT status, n, latest, valid,
-    CASE status
-        WHEN 'running' THEN (SELECT id FROM tasks WHERE status = 'running'
-                             ORDER BY created_at DESC, id DESC LIMIT 1)
-        WHEN 'failed' THEN (SELECT id FROM tasks WHERE status = 'failed'
-                            AND updated_at = totals.latest ORDER BY created_at, id LIMIT 1)
-    END
-FROM totals;
+-- Return the first task in list order tied for the latest update in each
+-- group. The current running task is the last in list order, independently
+-- of which statuses the monitor treats as errors. All reads share a snapshot.
+SELECT candidate.id, candidate.status, candidate.created_at, candidate.updated_at,
+       totals.n, totals.valid,
+       CASE WHEN totals.status = 'running' THEN
+           (SELECT id FROM tasks WHERE status = 'running'
+            ORDER BY created_at DESC, id DESC LIMIT 1)
+       END
+FROM totals
+JOIN tasks AS candidate ON candidate.rowid = (
+    SELECT rowid FROM tasks WHERE status = totals.status AND updated_at = totals.latest
+    ORDER BY created_at, id LIMIT 1
+);
