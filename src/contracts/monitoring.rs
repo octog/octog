@@ -32,6 +32,21 @@ pub struct TaskStatusSummary {
     pub recent_failed_at_millis: Option<u64>,
 }
 
+impl TaskStatusSummary {
+    /// Keep zero-count states and their order identical for every monitoring source.
+    pub(crate) fn empty() -> Self {
+        Self {
+            counts: TaskStatus::ALL
+                .into_iter()
+                .map(|status| TaskStatusCount { status, count: 0 })
+                .collect(),
+            current_task_id: None,
+            recent_failed_task_id: None,
+            recent_failed_at_millis: None,
+        }
+    }
+}
+
 /// Number of Tasks in one lifecycle status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStatusCount {

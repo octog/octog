@@ -121,7 +121,7 @@ pub(super) async fn write_outbox(
 /// SQLite task ledger: one atomic state change plus event plus outbox record.
 #[derive(Debug, Clone)]
 pub struct SqliteTaskLedger {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 
 impl SqliteTaskLedger {
@@ -388,7 +388,7 @@ impl TaskRepository for SqliteTaskLedger {
     }
 }
 
-fn task_record(
+pub(super) fn task_record(
     (id, status, created_at, updated_at): (String, String, i64, i64),
 ) -> Result<TaskRecord, StorageError> {
     let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {

@@ -7,14 +7,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use serde_json::json;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
-use crate::contracts::ports::{TaskRepository, TaskTransition};
+use crate::contracts::ports::{TaskRecord, TaskRepository, TaskTransition};
 use crate::domain::task_fsm::is_allowed;
+
+const PAGE_SIZE: usize = 128;
+type StalePage = dyn Fn(u64, Option<TaskRecord>, usize) -> BoxFuture<'static, Result<Vec<TaskRecord>, StorageError>>
+    + Send
+    + Sync;
 
 /// Observer of Watchdog timeouts.
 ///
@@ -27,6 +33,7 @@ pub trait TaskTimeoutSink: Send + Sync {
 /// Periodically times out eligible Tasks through the Task state machine.
 pub struct TaskWatchdog {
     repository: Arc<dyn TaskRepository>,
+    stale_page: Option<Box<StalePage>>,
     interval: Duration,
     timeout: Duration,
     timeout_sink: Option<Arc<dyn TaskTimeoutSink>>,
@@ -47,10 +54,17 @@ impl TaskWatchdog {
     pub fn new(repository: Arc<dyn TaskRepository>, interval: Duration, timeout: Duration) -> Self {
         Self {
             repository,
+            stale_page: None,
             interval,
             timeout,
             timeout_sink: None,
         }
+    }
+
+    /// Use a bounded, ordered range read when the persistent store supports it.
+    pub(crate) fn with_stale_page(mut self, read: Box<StalePage>) -> Self {
+        self.stale_page = Some(read);
+        self
     }
 
     /// Observes every Task the Watchdog times out, by task id, after the transition commits.
@@ -71,7 +85,7 @@ impl TaskWatchdog {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Err(error) = self.scan().await {
+                    if let Err(error) = self.scan_until_cancelled(&shutdown, |_| {}).await {
                         tracing::warn!(error = %map_storage_error(&error), "task watchdog scan failed");
                     }
                 }
@@ -80,40 +94,74 @@ impl TaskWatchdog {
     }
 
     /// Times out every eligible stale Task once.
-    pub async fn scan(&self) -> Result<Vec<crate::contracts::ports::TaskRecord>, StorageError> {
+    pub async fn scan(&self) -> Result<Vec<TaskRecord>, StorageError> {
+        let mut timed_out = Vec::new();
+        self.scan_until_cancelled(&CancellationToken::new(), |task| timed_out.push(task))
+            .await?;
+        Ok(timed_out)
+    }
+
+    // Only explicit scan callers collect results. A background sweep retains one page.
+    async fn scan_until_cancelled(
+        &self,
+        shutdown: &CancellationToken,
+        mut on_timeout: impl FnMut(TaskRecord),
+    ) -> Result<(), StorageError> {
         let now_millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or_default();
-        let mut timed_out = Vec::new();
-        for task in self.repository.list().await? {
-            if task.status != TaskStatus::Running {
-                continue;
+        let timeout = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
+        let cutoff = match timeout {
+            0 => u64::MAX,
+            _ => match now_millis.checked_sub(timeout) {
+                Some(value) => value,
+                None => return Ok(()),
+            },
+        };
+        let mut after = None;
+        while !shutdown.is_cancelled() {
+            let page = match &self.stale_page {
+                Some(read) => read(cutoff, after.take(), PAGE_SIZE).await?,
+                None => self.repository.list().await?,
+            };
+            let has_more = self.stale_page.is_some() && page.len() == PAGE_SIZE;
+            if has_more {
+                after = page.last().cloned();
             }
-            let elapsed_millis = now_millis.saturating_sub(task.updated_at_millis);
-            if elapsed_millis < self.timeout.as_millis() as u64
-                || !is_allowed(task.status, TaskStatus::Failed)
-            {
-                continue;
+            for task in page {
+                // Never interrupt the transition between its commit and notification.
+                if shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                if task.status != TaskStatus::Running
+                    || task.updated_at_millis > cutoff
+                    || !is_allowed(task.status, TaskStatus::Failed)
+                {
+                    continue;
+                }
+                self.repository
+                    .commit_transition(TaskTransition {
+                        task_id: task.task_id.clone(),
+                        from: task.status,
+                        to: TaskStatus::Failed,
+                        event_kind: "task.timeout".to_string(),
+                        event_payload: json!({ "task_id": task.task_id.as_str() }).to_string(),
+                        outbox_event_id: format!("task-timeout-{}", task.task_id.as_str()),
+                        outbox_topic: "task.lifecycle".to_string(),
+                        timestamp_millis: now_millis,
+                    })
+                    .await?;
+                if let Some(sink) = &self.timeout_sink {
+                    sink.timed_out(task.task_id.as_str());
+                }
+                on_timeout(task);
             }
-            self.repository
-                .commit_transition(TaskTransition {
-                    task_id: task.task_id.clone(),
-                    from: task.status,
-                    to: TaskStatus::Failed,
-                    event_kind: "task.timeout".to_string(),
-                    event_payload: json!({ "task_id": task.task_id.as_str() }).to_string(),
-                    outbox_event_id: format!("task-timeout-{}", task.task_id.as_str()),
-                    outbox_topic: "task.lifecycle".to_string(),
-                    timestamp_millis: now_millis,
-                })
-                .await?;
-            if let Some(sink) = &self.timeout_sink {
-                sink.timed_out(task.task_id.as_str());
+            if !has_more {
+                break;
             }
-            timed_out.push(task);
         }
-        Ok(timed_out)
+        Ok(())
     }
 }
 

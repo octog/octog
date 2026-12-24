@@ -89,7 +89,13 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .execute(&pool)
     .await
     .expect("migration history table");
+    // Execute exactly the migrations we record. In particular, the task indexes
+    // introduced in 0021 depend on the created_at column added in 0005.
     for (version, description, source) in APPLIED_MIGRATIONS {
+        sqlx::raw_sql(source)
+            .execute(&pool)
+            .await
+            .expect("apply released schema");
         sqlx::query(
             "INSERT INTO _sqlx_migrations
                 (version, description, success, checksum, execution_time)
@@ -102,21 +108,12 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
         .await
         .expect("released migration history");
     }
-    // The released v13 schema also contains the base tables that migration 15 alters.
-    for legacy_schema in [
-        include_str!("../migrations/0001_initial.sql"),
-        include_str!("../migrations/0002_ledger_bindings.sql"),
-        include_str!("../migrations/0003_attempt_ledger.sql"),
-        include_str!("../migrations/0006_operation_reviews.sql"),
-        include_str!("../migrations/0010_signal_ingestion.sql"),
-        include_str!("../migrations/0011_notice_ledger.sql"),
-        include_str!("../migrations/0013_evolution_ledger.sql"),
-    ] {
-        sqlx::raw_sql(legacy_schema)
-            .execute(&pool)
-            .await
-            .expect("legacy schema");
-    }
+    sqlx::query(
+        "INSERT INTO tasks(id, status, created_at, updated_at) VALUES ('legacy-task', 'running', 8, 12)",
+    )
+    .execute(&pool)
+    .await
+    .expect("legacy task");
     sqlx::query(
         "INSERT INTO external_signals
             (source_id, key, content_digest, headline, observed_at_millis, token_class)
@@ -160,6 +157,12 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
         0
     );
 
+    let task: (String, i64, i64) =
+        sqlx::query_as("SELECT status, created_at, updated_at FROM tasks WHERE id='legacy-task'")
+            .fetch_one(&pool)
+            .await
+            .expect("preserved task");
+    assert_eq!(task, ("running".to_string(), 8, 12));
     let signal: (String, String, i64) =
         sqlx::query_as("SELECT headline, cost_class, length(content_digest) FROM external_signals")
             .fetch_one(&pool)

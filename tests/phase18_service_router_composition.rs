@@ -645,3 +645,172 @@ async fn a06_task_api_routes_and_wire_format_are_unchanged() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn persistent_monitor_preserves_counts_ties_and_metrics_with_large_history() {
+    use octog::contracts::models::TaskStatus;
+    use octog::contracts::ports::RuntimeMonitoring;
+    let (dir, mut composition) = composition().await;
+    let router = router(&mut composition);
+    let monitor = composition.monitoring().unwrap();
+    let empty = monitor.snapshot().await.unwrap().tasks;
+    assert_eq!(empty.counts.len(), TaskStatus::ALL.len());
+    assert!(empty.counts.iter().all(|entry| entry.count == 0));
+    assert!(empty.current_task_id.is_none() && empty.recent_failed_task_id.is_none());
+
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 10000)
+         INSERT INTO tasks(id, status, created_at, updated_at)
+         SELECT printf('history-%05d', n), 'created', n, n FROM seq",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks(id, status, created_at, updated_at) VALUES
+         ('r-c','running',2,4), ('r-b','running',2,5), ('r-z','running',1,9),
+         ('f-b','failed',3,10), ('f-c','failed',3,10), ('f-a','failed',4,10),
+         ('f-z','failed',1,9), ('parent','waiting_children',1,1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let summary = monitor.snapshot().await.unwrap().tasks;
+    assert_eq!(summary.current_task_id.as_deref(), Some("r-c"));
+    assert_eq!(summary.recent_failed_task_id.as_deref(), Some("f-b"));
+    assert_eq!(summary.recent_failed_at_millis, Some(10));
+    let (code, body) = send(
+        router.clone(),
+        Request::get(STATUS_PATH).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["tasks"], json!(summary));
+    let metrics = router
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        metrics
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(summary.counts.len(), TaskStatus::ALL.len());
+    for (entry, status) in summary.counts.iter().zip(TaskStatus::ALL) {
+        let expected = match status {
+            TaskStatus::Created => 10_000,
+            TaskStatus::Running => 3,
+            TaskStatus::Failed => 4,
+            TaskStatus::WaitingChildren => 1,
+            _ => 0,
+        };
+        assert_eq!((entry.status, entry.count), (status, expected));
+        let line = format!(
+            "octog_tasks_total{{status=\"{}\"}} {expected}",
+            status.as_str()
+        );
+        assert!(text.lines().any(|actual| actual == line), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn persistent_watchdog_drains_tied_pages_without_skipping_or_replaying() {
+    let (dir, composition) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 257)
+         INSERT INTO tasks(id, status, created_at, updated_at)
+         SELECT printf('stale-%03d', n), 'running', 1, 1 FROM seq",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks(id, status, updated_at) VALUES
+        ('future','running',9223372036854775807), ('queued','queued',1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let watchdog = composition.watchdog().unwrap();
+    let expired = watchdog.scan().await.unwrap();
+    assert_eq!(expired.len(), 257);
+    assert_eq!(expired[256].task_id.as_str(), "stale-257");
+    assert!(watchdog.scan().await.unwrap().is_empty());
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM tasks WHERE status='failed'),
+                (SELECT COUNT(*) FROM task_events WHERE kind='task.timeout'),
+                (SELECT COUNT(*) FROM outbox WHERE event_id LIKE 'task-timeout-%')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (257, 257, 257));
+}
+
+#[tokio::test]
+async fn persistent_storage_failure_is_sanitized_and_never_ready() {
+    let (dir, mut composition) = composition().await;
+    let router = router(&mut composition);
+    let ready = || Request::get("/readyz").body(Body::empty()).unwrap();
+    assert_eq!(
+        send(router.clone(), ready()).await,
+        (StatusCode::OK, json!({"ready":true}))
+    );
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    sqlx::query("ALTER TABLE tasks RENAME TO unavailable_tasks")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(router.clone(), ready()).await,
+        (StatusCode::SERVICE_UNAVAILABLE, json!({"ready":false}))
+    );
+    assert_eq!(
+        send(
+            router.clone(),
+            Request::get(STATUS_PATH).body(Body::empty()).unwrap()
+        )
+        .await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status":"unavailable"})
+        )
+    );
+    let response = router
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "metrics unavailable\n"
+    );
+}
+
+#[tokio::test]
+async fn startup_still_validates_tasks_beyond_the_first_row() {
+    let (dir, composition) = composition().await;
+    drop(composition);
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tasks(id,status,created_at,updated_at) VALUES
+         ('a','created',1,1), ('b','created',2,-1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert!(matches!(
+        build_persistent(&Config::new(dir.path())).await,
+        Err(octog::contracts::errors::StorageError::Corrupt { .. })
+    ));
+}

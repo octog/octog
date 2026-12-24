@@ -909,7 +909,11 @@ async fn build_persistent_with_registry(
     let notice_metrics = Arc::new(NoticeMetrics::default());
     notice_metrics.record_unknown(recovered_notices);
     let task_ledger = SqliteTaskLedger::new(pool.clone());
+    // Validate all persisted task groups once at startup. Subsequent readiness
+    // probes only check storage availability and the expected task columns.
+    task_ledger.task_summary().await?;
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
+    let watchdog_ledger = task_ledger.clone();
     let watchdog_feed = TaskWatchdogFeed::new(64);
     let watchdog = Arc::new(
         TaskWatchdog::new(
@@ -917,9 +921,17 @@ async fn build_persistent_with_registry(
             Duration::from_secs(5),
             Duration::from_secs(300),
         )
+        .with_stale_page(Box::new(move |cutoff, after, limit| {
+            let ledger = watchdog_ledger.clone();
+            Box::pin(async move { ledger.stale_page(cutoff, after.as_ref(), limit).await })
+        }))
         .with_timeout_sink(Arc::new(FeedSink(watchdog_feed.clone()))),
     );
-    let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
+    let health_ledger = task_ledger.clone();
+    let health = Arc::new(StorageReadiness::from_probe(move || {
+        let ledger = health_ledger.clone();
+        async move { ledger.probe().await }
+    }));
     let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
     let operation_review_host =
         Arc::new(OperationReviewHostService::new(operation_review_repository));
@@ -1010,6 +1022,7 @@ async fn build_persistent_with_registry(
             .map(str::to_string)
             .collect(),
     )
+    .with_task_summary(|ledger| Box::pin(ledger.task_summary()))
     .with_clock(Arc::new(system_epoch_millis));
     composition.watchdog = Some(watchdog.clone());
     composition.watchdog_feed = Some(watchdog_feed.clone());
