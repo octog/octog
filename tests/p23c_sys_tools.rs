@@ -853,3 +853,38 @@ async fn distinct_titles_create_distinct_slots() {
             .unwrap();
     assert_eq!(slots, 4);
 }
+
+#[tokio::test]
+async fn new_slot_does_not_collide_with_a_legacy_normalized_title() {
+    let (rt, _agents) = runtime_with_agents(&[tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    // Before the ID fix, "Review" and "review" both mapped to parent-review.
+    rt.tasks
+        .create(CreateTaskRequest {
+            task_id: TaskId::new("parent-review"),
+            status: TaskStatus::Queued,
+            created_at_millis: 1,
+        })
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO subtasks (task_id, parent_task_id, parent_attempt_id, root_task_id,
+         title, agent, purpose, snapshot_hash, prompt, created_at_millis)
+         VALUES ('parent-review','parent','a1','parent','Review','worker','implement','snap','m',1)")
+        .execute(&rt.pool).await.unwrap();
+    let mut ids = Vec::new();
+    for title in ["Review", "review", "review"] {
+        let outcome = call(
+            &rt,
+            "parent",
+            "a1",
+            tool_names::SESSION_SEND,
+            serde_json::json!({"agent":"worker","title":title,"message":"m"}),
+        )
+        .await;
+        assert!(outcome.ok, "{title} refused: {}", outcome.output_json);
+        ids.push(body(&outcome)["child_task_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids[0], "parent-review");
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[1], ids[2]);
+}

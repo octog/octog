@@ -364,6 +364,35 @@ where
     W: ParentWaitRepository,
     T: TaskRepository,
 {
+    // Preserve simple names when the last separator unambiguously identifies the
+    // title. For all other slots hash the unmodified pair, including non-ASCII titles.
+    // A digest ID has no dash, so it cannot alias a simple parent-title pair.
+    async fn child_task_id(&self, parent: &TaskId, title: &str) -> Result<TaskId, StorageError> {
+        if title.len() < TaskId::MAX_BYTES
+            && parent.as_str().len() < TaskId::MAX_BYTES - title.len()
+            && title
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            let id = TaskId::new(format!("{parent}-{title}"));
+            if id.is_valid() {
+                // Older versions normalized different titles into this key. A
+                // pre-existing key is reserved. The atomic (parent, title) lookup
+                // in create_child still wins for retries, regardless of this hint.
+                match self.tasks.get(&id).await {
+                    Err(StorageError::NotFound { .. }) => return Ok(id),
+                    Err(error) => return Err(error),
+                    Ok(_) => {}
+                }
+            }
+        }
+        let digest = crate::kernel::json_digest::canonical_sha256(&serde_json::json!([
+            parent.as_str(),
+            title
+        ]));
+        Ok(TaskId::new(format!("child.{digest}")))
+    }
+
     /// Creates (or re-enters) the `(parent, title)` slot. Quota and creation commit together.
     pub async fn session_send(
         &self,
@@ -389,7 +418,7 @@ where
             .authorized_purpose(parent, &request.agent, tool_names::SESSION_SEND)
             .await?;
         let lineage = SubTaskLineage {
-            task_id: child_task_id(&parent.task_id, &title),
+            task_id: self.child_task_id(&parent.task_id, &title).await?,
             parent_task_id: parent.task_id.clone(),
             parent_attempt_id: parent.attempt_id.clone(),
             root_task_id: parent.root_task_id.clone(),
@@ -450,19 +479,20 @@ where
             }
             .into());
         }
+        let purpose = self
+            .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE)
+            .await?;
         let created = self
             .subtasks
             .create_child(CreateChildRequest {
                 lineage: SubTaskLineage {
-                    task_id: child_task_id(&parent.task_id, &title),
+                    task_id: self.child_task_id(&parent.task_id, &title).await?,
                     parent_task_id: parent.task_id.clone(),
                     parent_attempt_id: parent.attempt_id.clone(),
                     root_task_id: parent.root_task_id.clone(),
                     title,
                     agent: agent.name.clone(),
-                    purpose: self
-                        .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE)
-                        .await?,
+                    purpose,
                     snapshot_hash: parent.snapshot_hash.clone(),
                     prompt: request.message.clone(),
                 },
@@ -1148,26 +1178,6 @@ async fn has_pending_children<T: TaskRepository>(
     }
     // Every child is terminal: nothing is pending.
     Ok(false)
-}
-
-// Preserve simple names when the last separator unambiguously identifies the
-// title. For all other slots hash the unmodified pair, including non-ASCII titles.
-// A digest ID has no dash, so it cannot alias a simple parent-title pair.
-fn child_task_id(parent: &TaskId, title: &str) -> TaskId {
-    if title.len() < TaskId::MAX_BYTES
-        && parent.as_str().len() < TaskId::MAX_BYTES - title.len()
-        && title
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        let id = TaskId::new(format!("{parent}-{title}"));
-        if id.is_valid() {
-            return id;
-        }
-    }
-    let digest =
-        crate::kernel::json_digest::canonical_sha256(&serde_json::json!([parent.as_str(), title]));
-    TaskId::new(format!("child.{digest}"))
 }
 
 /// Routes `sys_*` calls to the orchestrator and every other tool to the next executor.

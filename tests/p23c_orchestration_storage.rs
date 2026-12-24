@@ -18,7 +18,7 @@ use octog::contracts::orchestration::{
     ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict, StopVerdictReason,
     SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
 };
-use octog::contracts::ports::{CreateTaskRequest, StartupReconciliation, TaskRepository};
+use octog::contracts::ports::{CreateTaskRequest, TaskRepository};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::pin::Pin;
