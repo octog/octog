@@ -433,8 +433,8 @@ impl ToolValidator {
             }
         };
         let entry_command_path = match relative_path(&directory, &checked_entry) {
-            Some(relative) => relative,
-            None => {
+            Ok(relative) => relative,
+            Err(_) => {
                 return self
                     .finish(
                         request_id,
@@ -1039,7 +1039,7 @@ fn walk(directory: &Path) -> Result<Vec<(String, PathBuf)>, ToolError> {
             } else {
                 // A file the manifest cannot name must not be skipped: Docker would still
                 // mount it, so the submission is refused instead.
-                let relative = relative_path(root, &path).ok_or(ToolError::UnrepresentablePath)?;
+                let relative = relative_path(root, &path)?;
                 files.push((relative, path));
             }
         }
@@ -1103,15 +1103,20 @@ fn interpreter_for(entry_point: &str) -> Result<(String, &'static str), ToolErro
         })
 }
 
-fn relative_path(root: &Path, path: &Path) -> Option<String> {
+fn relative_path(root: &Path, path: &Path) -> Result<String, ToolError> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| ToolError::UnrepresentablePath)?;
     let mut parts = Vec::new();
-    for component in path.strip_prefix(root).ok()?.components() {
+    for component in relative.components() {
         match component {
-            Component::Normal(part) => parts.push(part.to_str()?),
-            _ => return None,
+            Component::Normal(part) => {
+                parts.push(part.to_str().ok_or(ToolError::UnrepresentablePath)?)
+            }
+            _ => return Err(ToolError::UnrepresentablePath),
         }
     }
-    Some(parts.join("/"))
+    Ok(parts.join("/"))
 }
 
 fn disallowed(relative: &str) -> ToolError {
@@ -1256,6 +1261,26 @@ fn write_registry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the exact manifest conversion even on filesystems that reject raw bytes.
+    #[cfg(unix)]
+    #[test]
+    fn manifest_rejects_unrepresentable_components_without_lossy_conversion() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("tools");
+        for bytes in [b"sub/\xff.py".as_slice(), b"\xff/run.py"] {
+            let path = root.join(OsStr::from_bytes(bytes));
+            assert!(matches!(
+                relative_path(root, &path),
+                Err(ToolError::UnrepresentablePath)
+            ));
+        }
+        assert_eq!(
+            relative_path(root, &root.join("sub/café.py")).unwrap(),
+            "sub/café.py"
+        );
+    }
 
     #[test]
     fn entry_point_traversal_and_absolute_paths_are_rejected() {
