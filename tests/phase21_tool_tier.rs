@@ -1604,8 +1604,10 @@ async fn tool_unrepresentable_file_name_is_rejected_not_skipped() {
     let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
     let name = std::ffi::OsStr::from_bytes(b"\xff.py");
     let created = std::fs::write(tool_dir.join(name), "print(1)\n");
-    // APFS can reject the fixture before the validator sees it. The in-memory
-    // manifest test covers this byte sequence independently of filesystem support.
+    // Only byte-preserving filesystems exercise the validator and audit below.
+    // On macOS the direct Unix dependency rustix maps Errno::ILSEQ to libc's
+    // EILSEQ. Accept only that exact OS error from APFS fixture creation.
+    // The in-memory manifest test covers the same raw bytes on every Unix host.
     #[cfg(target_os = "macos")]
     if let Err(error) = &created
         && error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error())

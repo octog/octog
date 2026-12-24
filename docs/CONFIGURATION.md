@@ -79,6 +79,12 @@ HTTP entry point.
 Unknown fields are not treated as extension points; using fields from the wrong kind also rejects
 startup.
 
+When a directory scan skips a candidate, it advances past that path without adding a
+manifest entry or sending a signal. A file that fits a fresh poll but exceeds the remaining
+budget stays pending. After a continuation completes, the next full scan revisits skipped
+paths. Check skip counters for recurring problems such as files exceeding the per-file limit.
+A cancelled poll or unreliable read leaves the last successful counters and checkpoint intact.
+
 ### `[notification_policy]`
 
 All fields are optional, but once present they are validated per RFC 0246: `threshold`,

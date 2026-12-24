@@ -1282,6 +1282,35 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn manifest_rejects_unpaired_surrogates_without_lossy_conversion() {
+        use std::os::windows::ffi::OsStringExt;
+        let root = Path::new("tools");
+        let name = std::ffi::OsString::from_wide(&[0xd800]);
+        for path in [root.join(&name), root.join(&name).join("run.py")] {
+            assert!(matches!(
+                relative_path(root, &path),
+                Err(ToolError::UnrepresentablePath)
+            ));
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_paths_outside_the_root_and_parent_components() {
+        let root = Path::new("tools");
+        for path in [
+            Path::new("/run.py"),
+            Path::new("other/run.py"),
+            Path::new("tools/../run.py"),
+        ] {
+            assert!(matches!(
+                relative_path(root, path),
+                Err(ToolError::UnrepresentablePath)
+            ));
+        }
+    }
+
     #[test]
     fn entry_point_traversal_and_absolute_paths_are_rejected() {
         let directory = Path::new("/nonexistent");

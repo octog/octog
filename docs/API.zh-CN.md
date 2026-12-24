@@ -25,6 +25,10 @@ HTTP 契约。它只回答“现在从主服务能调用什么”；库级契约
 `commit` 来自编译期 `OCTOG_COMMIT`；无效或缺失时为 `unknown`。`boot_id` 每次启动生成；Supervisor 可
 通过 `OCTOG_BOOT_ID` 注入。旧探针不得继续检查纯文本 `ok`。启动退出码与数据目录 lease 见部署文档。
 
+启动时，服务按组校验所有已存任务的字段并解析每种状态。校验失败会阻止启动。启动后，
+`/readyz` 检查所需列且最多读取一条任务，空表也可就绪。探测成功不能证明其余历史记录均有效。
+旧数据或内部记录的存储时间戳可以为零。
+
 ## Task API
 
 Task API 是持久生命周期管理 API，不是模型对话 API。创建 Task 只写入初始 `Created` 记录，不接收
@@ -45,11 +49,21 @@ Prompt，不注册工作，不启动 Engine 调用。
 `schema` 对象为根，解析 `#/$defs/create_request` 或 `#/$defs/cancel_request`。
 协议类型和错误码定义在 `src/adapters/http/protocol.rs`。
 
+**API v1 Schema 兼容性。** 发布的 JSON Schema 收紧了约束，拒绝包含 `__` 的 ID 和超过
+`9223372036854775807` 的时间戳。创建与取消请求的定义此前仅列出必填字段，现在通过本地引用
+应用相应的字段类型与取值范围。刷新缓存的 Schema 或重新生成校验器后，客户端可能在本地拒绝
+这些输入。HTTP 校验规则、响应状态码和 API 版本保持不变。
+
 ## Runtime status
 
 `GET /api/status` 返回脱敏快照：Task 状态计数、资源键、Engine 标识和最近错误分类。它不包含 Prompt、
 模型输出、凭据或完整路径。快照失败返回不带原因的 `503`。当前 Background Track 队列块是占位：容量是配置
 常量，计数恒为 `0`。
+
+按 `(created_at, id)` 升序排列时，`current_task_id` 取最后一个运行中的任务。
+在 `updated_at` 最大的失败任务中，`recent_failed_task_id` 取同一排序下的第一个。
+各自没有匹配任务时，对应 ID 为 `null`。存储不可用或任一组校验失败时，`/api/status`
+和 `/metrics` 均返回 `503`，不暴露具体记录或底层错误。
 
 ## 指标
 

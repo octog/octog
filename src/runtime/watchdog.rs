@@ -27,6 +27,8 @@ type StalePage = dyn Fn(u64, Option<TaskRecord>, usize) -> BoxFuture<'static, Re
 /// It receives only the Task identity, so a transport subscriber never sees persistence payloads.
 pub trait TaskTimeoutSink: Send + Sync {
     /// Reports one Task that the Watchdog has just moved to `Failed`.
+    /// Return promptly. This synchronous callback runs after commit and the
+    /// watchdog checks cancellation before starting the next transition.
     fn timed_out(&self, task_id: &str);
 }
 
@@ -93,7 +95,12 @@ impl TaskWatchdog {
         }
     }
 
-    /// Times out every eligible stale Task once.
+    /// Times out every eligible stale Task once and returns all pre-transition records.
+    ///
+    /// The returned vector has no size cap and uses O(number of timed-out tasks)
+    /// memory. The persistent background service uses [`Self::run`] to process
+    /// one page at a time without collecting results. Repositories without a
+    /// paged reader still supply the entire list of tasks to either entry point.
     pub async fn scan(&self) -> Result<Vec<TaskRecord>, StorageError> {
         let mut timed_out = Vec::new();
         self.scan_until_cancelled(&CancellationToken::new(), |task| timed_out.push(task))

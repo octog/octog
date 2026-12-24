@@ -98,7 +98,7 @@ Invoke-RestMethod http://127.0.0.1:8080/readyz
 不再是纯文本 `ok`——只按文本 `ok` 判断的旧探针需要迁移。`commit` 来自编译期 `OCTOG_COMMIT`，
 未提供或不是 40 位小写十六进制时为 `unknown`；`boot_id` 每次启动随机生成（Supervisor 通过
 `OCTOG_BOOT_ID` 指定时采用该值），用于区分「本次启动的进程」与「同端口上的旧进程」。
-`/readyz` 不变，额外验证存储可用。返回 503 时不要转发流量。
+`/readyz` 通过最多读取一条任务来检查存储可用性。返回 503 时不要转发流量。
 
 启动失败时的退出码是 Supervisor 的契约（RFC 0269 §4a），脚本应按退出码而不是 stderr 判断：
 
@@ -283,6 +283,13 @@ D-01…D-11 用脚本化的假子进程与临时 Git 仓库覆盖（`cargo test 
    cargo test --locked --workspace
    cargo run --locked --quiet -p octog-archcheck
    ```
+
+## 大型任务数据库升级
+
+首次启动并应用迁移 `0021` 时，SQLite 在 `tasks` 上建立两个索引。建索引期间迁移持有写事务，
+其他写入可能等待或收到 `SQLITE_BUSY`，服务就绪也可能变慢。升级前备份数据目录，为索引和临时
+文件留出空间，并用规模相近的副本测量升级耗时。安排低峰时段升级，把测得的时间计入启动探测
+预算。等 `/readyz` 成功后再恢复流量。
 
 ## 回滚
 

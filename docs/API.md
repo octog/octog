@@ -31,6 +31,11 @@ is generated on every boot; the Supervisor may inject it via `OCTOG_BOOT_ID`. Ol
 keep checking for plain-text `ok`. Startup exit codes and the data directory lease are documented in
 the deployment guide.
 
+At startup the service checks the shape of all stored task rows in groups and parses each
+status. A failed check prevents startup. After startup, `/readyz` checks the expected columns
+and reads at most one task. An empty table is ready. A successful probe gives no assurance
+about the rest of the history. Stored timestamps may be zero for legacy or internal records.
+
 ## Task API
 
 The Task API is a persistent lifecycle management API, not a model chat API. Creating a Task writes
@@ -52,12 +57,24 @@ The states are `created`, `queued`, `running`, `waiting_approval`, `waiting_chil
 or `#/$defs/cancel_request` against the `schema` object returned by `/api/schema/tasks`.
 Protocol types and error codes are defined in `src/adapters/http/protocol.rs`.
 
+**API v1 schema compatibility.** The published JSON Schema now rejects IDs containing
+`__` and timestamps above `9223372036854775807`. The create and cancel definitions previously
+listed only required fields. They now apply the relevant field types and bounds via local
+references. Clients that refresh cached schemas or regenerate validators may reject these inputs
+locally. The HTTP validation rules, response codes and API version are unchanged.
+
 ## Runtime status
 
 `GET /api/status` returns a sanitized snapshot: Task state counts, resource keys, Engine
 identifiers, and recent error classes. It contains no prompts, model output, credentials, or full
 paths. A failed snapshot returns a `503` without a reason. The Background Track queue block is
 currently a placeholder: its capacity is a configuration constant and its counts are always `0`.
+
+In ascending `(created_at, id)` order, `current_task_id` is the last running task.
+Among failed tasks with the greatest `updated_at`, `recent_failed_task_id` is the first
+in that same order. Each ID is `null` if there is no matching task. If storage is
+unavailable or any group fails validation, both `/api/status` and `/metrics` return
+`503` without exposing the row or storage error.
 
 ## Metrics
 

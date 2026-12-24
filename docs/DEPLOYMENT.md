@@ -117,7 +117,7 @@ plain-text `ok` — old probes that only check for literal `ok` must migrate. `c
 compile-time `OCTOG_COMMIT` and is `unknown` when absent or not 40 lowercase hexadecimal characters;
 `boot_id` is randomly generated on each startup (or uses the value when the Supervisor specifies
 `OCTOG_BOOT_ID`) to distinguish "the process from this boot" from "an old process on the same
-port". `/readyz` is unchanged and additionally verifies storage availability. Do not forward
+port". `/readyz` checks storage availability with a bounded task query. Do not forward
 traffic when it returns 503.
 
 Startup failure exit codes are part of the Supervisor contract (RFC 0269 §4a); scripts should decide
@@ -340,6 +340,15 @@ D-01…D-11 are covered by scripted fake child processes and temporary Git repos
    cargo test --locked --workspace
    cargo run --locked --quiet -p octog-archcheck
    ```
+
+## Upgrading a large task database
+
+On the first startup that applies migration `0021`, SQLite builds two indexes on `tasks`.
+The migration holds a write transaction while building the indexes. Other writers may wait
+or receive `SQLITE_BUSY`, and the service can take longer to become ready. Before upgrading,
+back up the data directory, allow space for the indexes and temporary files, and measure the
+upgrade on a representative copy. Schedule a quiet window and account for that duration in
+the startup probe budget. Wait for `/readyz` before resuming traffic.
 
 ## Rollback
 
