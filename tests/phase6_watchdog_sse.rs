@@ -13,6 +13,7 @@ use octog::contracts::errors::StorageError;
 use octog::contracts::models::{TaskId, TaskStatus};
 use octog::contracts::ports::{
     CommittedTaskTransition, CreateTaskRequest, TaskRecord, TaskRepository, TaskTransition,
+    WatchdogRepository,
 };
 use octog::runtime::watchdog::TaskWatchdog;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +41,30 @@ impl MemoryTasks {
             created_at_millis: 1,
             updated_at_millis,
         });
+    }
+}
+
+#[async_trait]
+impl WatchdogRepository for MemoryTasks {
+    async fn try_timeout(
+        &self,
+        transition: TaskTransition,
+        observed_updated_at: u64,
+        cutoff: u64,
+    ) -> Result<bool, StorageError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let Some(task) = tasks.iter_mut().find(|task| {
+            task.task_id == transition.task_id
+                && task.status == TaskStatus::Running
+                && task.updated_at_millis == observed_updated_at
+                && observed_updated_at <= cutoff
+        }) else {
+            return Ok(false);
+        };
+        task.status = transition.to;
+        task.updated_at_millis = transition.timestamp_millis;
+        self.transitions.lock().unwrap().push(transition);
+        Ok(true)
     }
 }
 

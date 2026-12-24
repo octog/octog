@@ -360,6 +360,20 @@ pub struct CommittedTaskTransition {
     pub event_seq: u64,
 }
 
+/// Conditional timeout writes for task stores used by the Watchdog.
+#[async_trait]
+pub trait WatchdogRepository: TaskRepository {
+    /// Atomically verify the observed Running row still matches the scan and is
+    /// eligible to fail. Return false for a changed, missing or protected task.
+    /// Storage and event/outbox write failures must still propagate.
+    async fn try_timeout(
+        &self,
+        transition: TaskTransition,
+        observed_updated_at: u64,
+        cutoff: u64,
+    ) -> Result<bool, StorageError>;
+}
+
 /// Phase 4 Task persistence contract.
 #[async_trait::async_trait]
 pub trait TaskRepository: Send + Sync {

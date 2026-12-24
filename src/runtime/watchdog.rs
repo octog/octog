@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
-use crate::contracts::ports::{TaskRecord, TaskRepository, TaskTransition};
+use crate::contracts::ports::{TaskRecord, TaskTransition, WatchdogRepository};
 use crate::domain::task_fsm::is_allowed;
 
 const PAGE_SIZE: usize = 128;
@@ -34,7 +34,7 @@ pub trait TaskTimeoutSink: Send + Sync {
 
 /// Periodically times out eligible Tasks through the Task state machine.
 pub struct TaskWatchdog {
-    repository: Arc<dyn TaskRepository>,
+    repository: Arc<dyn WatchdogRepository>,
     stale_page: Option<Box<StalePage>>,
     interval: Duration,
     timeout: Duration,
@@ -53,7 +53,11 @@ impl std::fmt::Debug for TaskWatchdog {
 
 impl TaskWatchdog {
     /// Creates a Watchdog with a fixed scan interval and task timeout.
-    pub fn new(repository: Arc<dyn TaskRepository>, interval: Duration, timeout: Duration) -> Self {
+    pub fn new(
+        repository: Arc<dyn WatchdogRepository>,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Self {
         Self {
             repository,
             stale_page: None,
@@ -147,18 +151,26 @@ impl TaskWatchdog {
                 {
                     continue;
                 }
-                self.repository
-                    .commit_transition(TaskTransition {
-                        task_id: task.task_id.clone(),
-                        from: task.status,
-                        to: TaskStatus::Failed,
-                        event_kind: "task.timeout".to_string(),
-                        event_payload: json!({ "task_id": task.task_id.as_str() }).to_string(),
-                        outbox_event_id: format!("task-timeout-{}", task.task_id.as_str()),
-                        outbox_topic: "task.lifecycle".to_string(),
-                        timestamp_millis: now_millis,
-                    })
+                let committed = self
+                    .repository
+                    .try_timeout(
+                        TaskTransition {
+                            task_id: task.task_id.clone(),
+                            from: task.status,
+                            to: TaskStatus::Failed,
+                            event_kind: "task.timeout".to_string(),
+                            event_payload: json!({ "task_id": task.task_id.as_str() }).to_string(),
+                            outbox_event_id: format!("task-timeout-{}", task.task_id.as_str()),
+                            outbox_topic: "task.lifecycle".to_string(),
+                            timestamp_millis: now_millis,
+                        },
+                        task.updated_at_millis,
+                        cutoff,
+                    )
                     .await?;
+                if !committed {
+                    continue;
+                }
                 if let Some(sink) = &self.timeout_sink {
                     sink.timed_out(task.task_id.as_str());
                 }
