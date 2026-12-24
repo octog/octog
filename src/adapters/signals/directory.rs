@@ -110,6 +110,9 @@ pub struct ScanCounters {
     pub skipped_too_large: usize,
 }
 
+#[cfg(any(unix, windows))]
+mod scan;
+
 #[cfg(unix)]
 mod unix;
 

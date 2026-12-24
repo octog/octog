@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use super::*;
+use crate::contracts::signals::{ExternalSignal, SignalFileState};
 
 fn write(root: &Path, rel: &str, content: &[u8]) {
     let path = root.join(rel);
