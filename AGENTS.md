@@ -148,6 +148,12 @@ cargo test --locked --workspace
 cargo run --locked --quiet -p octog-archcheck
 ```
 
+Also check the product binary separately. An all-target build can enable features through dev-dependencies that are missing in the production graph.
+
+```
+cargo check --locked -p octog --bin octog
+```
+
 Test-isolation check (spec §3.3 TI-1 / TI-2 rules, run by the CI `test-isolation` job):
 
 ```

@@ -122,6 +122,10 @@ jobs:
         if: matrix.check == 'fmt'
         run: cargo fmt --all -- --check
 
+      - name: Check product binary without dev-dependencies
+        if: matrix.check == 'clippy'
+        run: cargo check --locked -p octog --bin octog
+
       - name: Run clippy
         if: matrix.check == 'clippy'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
