@@ -72,7 +72,9 @@ currently a placeholder: its capacity is a configuration constant and its counts
 
 In ascending `(created_at, id)` order, `current_task_id` is the last running task.
 Among failed tasks with the greatest `updated_at`, `recent_failed_task_id` is the first
-in that same order. Each ID is `null` if there is no matching task. If storage is
+in that same order. An ID is `null` when no task matches or the selected legacy ID
+exceeds 255 bytes. Counts and the most recent failure time still include these tasks.
+The stored IDs and references are preserved across upgrades. If storage is
 unavailable or any group fails validation, both `/api/status` and `/metrics` return
 `503` without exposing the row or storage error.
 

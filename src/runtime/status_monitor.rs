@@ -121,19 +121,14 @@ where
             summary.counts[index].count += 1;
             let task_id = task.task_id.as_str();
             if task.status == TaskStatus::Running {
-                summary.current_task_id = Some(task_id.to_string());
-            }
-            if task_id.len() > 255 {
-                return Err(RuntimeSnapshotError::Corrupt {
-                    reason: "task identity exceeds the monitoring safety limit".to_string(),
-                });
+                summary.current_task_id = TaskStatusSummary::visible_id(task_id);
             }
             if (self.recent_error_source)(task.status)
                 && summary
                     .recent_failed_at_millis
                     .is_none_or(|seen| task.updated_at_millis > seen)
             {
-                summary.recent_failed_task_id = Some(task_id.to_string());
+                summary.recent_failed_task_id = TaskStatusSummary::visible_id(task_id);
                 summary.recent_failed_at_millis = Some(task.updated_at_millis);
             }
         }

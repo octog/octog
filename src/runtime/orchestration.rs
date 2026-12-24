@@ -389,7 +389,7 @@ where
             .authorized_purpose(parent, &request.agent, tool_names::SESSION_SEND)
             .await?;
         let lineage = SubTaskLineage {
-            task_id: TaskId::new(format!("{}-{}", parent.task_id.as_str(), slug(&title))),
+            task_id: child_task_id(&parent.task_id, &title),
             parent_task_id: parent.task_id.clone(),
             parent_attempt_id: parent.attempt_id.clone(),
             root_task_id: parent.root_task_id.clone(),
@@ -454,7 +454,7 @@ where
             .subtasks
             .create_child(CreateChildRequest {
                 lineage: SubTaskLineage {
-                    task_id: TaskId::new(format!("{}-{}", parent.task_id.as_str(), slug(&title))),
+                    task_id: child_task_id(&parent.task_id, &title),
                     parent_task_id: parent.task_id.clone(),
                     parent_attempt_id: parent.attempt_id.clone(),
                     root_task_id: parent.root_task_id.clone(),
@@ -1150,16 +1150,24 @@ async fn has_pending_children<T: TaskRepository>(
     Ok(false)
 }
 
-fn slug(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for character in value.chars() {
-        if character.is_ascii_alphanumeric() {
-            out.push(character.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
+// Preserve simple names when the last separator unambiguously identifies the
+// title. For all other slots hash the unmodified pair, including non-ASCII titles.
+// A digest ID has no dash, so it cannot alias a simple parent-title pair.
+fn child_task_id(parent: &TaskId, title: &str) -> TaskId {
+    if title.len() < TaskId::MAX_BYTES
+        && parent.as_str().len() < TaskId::MAX_BYTES - title.len()
+        && title
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        let id = TaskId::new(format!("{parent}-{title}"));
+        if id.is_valid() {
+            return id;
         }
     }
-    out.trim_matches('-').to_string()
+    let digest =
+        crate::kernel::json_digest::canonical_sha256(&serde_json::json!([parent.as_str(), title]));
+    TaskId::new(format!("child.{digest}"))
 }
 
 /// Routes `sys_*` calls to the orchestrator and every other tool to the next executor.

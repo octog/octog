@@ -781,3 +781,75 @@ async fn c11_no_operator_grant_means_no_dispatch() {
     assert_eq!((grants, children, used), (0, 0, 0));
     drop(agent_dir_guard);
 }
+
+async fn check_child_reopen(parent_length: usize, title: &str, tool: &str) {
+    let (rt, _agents) = runtime_with_agents(&[tool]).await;
+    let parent = "p".repeat(parent_length);
+    seed(&rt, &parent, TaskStatus::Running, "a1").await;
+    let outcome = call(
+        &rt,
+        &parent,
+        "a1",
+        tool,
+        serde_json::json!({ "agent": "worker", "title": title, "message": "m" }),
+    )
+    .await;
+    assert!(outcome.ok);
+    let child = body(&outcome)["child_task_id"].as_str().unwrap().to_owned();
+    assert!(TaskId::new(&child).is_valid());
+    if parent_length + 1 + title.len() == 255 {
+        assert_eq!(child, format!("{parent}-{title}"));
+    }
+    assert_eq!(status(&rt, &child).await, TaskStatus::Queued);
+    let dir = rt._temp;
+    rt.pool.close().await;
+    drop(rt.tools);
+    drop(rt.tasks);
+    octog::bootstrap::build_persistent(&Config::new(dir.path()))
+        .await
+        .expect("reopen after creating a child");
+}
+
+#[tokio::test]
+async fn child_at_limit_can_reopen() {
+    check_child_reopen(248, "worker", tool_names::SESSION_SEND).await;
+}
+
+#[tokio::test]
+async fn send_with_long_title_survives_reopen() {
+    check_child_reopen(6, &"x".repeat(249), tool_names::SESSION_SEND).await;
+}
+
+#[tokio::test]
+async fn create_with_long_parent_survives_reopen() {
+    check_child_reopen(249, "worker", tool_names::SESSION_CREATE).await;
+}
+
+#[tokio::test]
+async fn distinct_titles_create_distinct_slots() {
+    let (rt, _agents) = runtime_with_agents(&[tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    for title in [
+        "review api",
+        "review-api",
+        "\u{4f60}\u{597d}",
+        "\u{4e16}\u{754c}",
+        "review api",
+    ] {
+        let outcome = call(
+            &rt,
+            "parent",
+            "a1",
+            tool_names::SESSION_SEND,
+            serde_json::json!({ "agent": "worker", "title": title, "message": "m" }),
+        )
+        .await;
+        assert!(outcome.ok, "{title} refused: {}", outcome.output_json);
+    }
+    let slots: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM subtasks WHERE parent_task_id='parent'")
+            .fetch_one(&rt.pool)
+            .await
+            .unwrap();
+    assert_eq!(slots, 4);
+}

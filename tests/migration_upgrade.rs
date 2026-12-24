@@ -259,3 +259,49 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .await
     .expect_err("legacy tier is rejected");
 }
+
+// Model the persisted task shape written by the old orchestrator without
+// relying on the new runtime to remain able to write an oversized ID.
+#[tokio::test]
+async fn legacy_child_survives_upgrade_and_reopen() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let old = tempfile::TempDir::new().unwrap();
+    for entry in std::fs::read_dir("migrations").unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".sql") && name.to_string_lossy().as_ref() < "0021" {
+            std::fs::copy(entry.path(), old.path().join(&name)).unwrap();
+        }
+    }
+    let db = dir.path().join("octog.db");
+    let pool = open(&db).await.unwrap();
+    sqlx::migrate::Migrator::new(old.path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        20
+    );
+    let child = format!("parent-{}", "x".repeat(249));
+    sqlx::query("INSERT INTO tasks(id,status,created_at,updated_at) VALUES ('parent','running',1,1),(?,'queued',1,1)").bind(&child).execute(&pool).await.unwrap();
+    pool.close().await;
+    let config = octog::bootstrap::Config::new(dir.path());
+    for _ in 0..2 {
+        octog::bootstrap::build_persistent(&config)
+            .await
+            .expect("legacy database reopens");
+        let pool = open(&db).await.unwrap();
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, ["parent", child.as_str()]);
+        pool.close().await;
+    }
+}

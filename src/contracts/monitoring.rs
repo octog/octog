@@ -33,6 +33,11 @@ pub struct TaskStatusSummary {
 }
 
 impl TaskStatusSummary {
+    /// Count legacy tasks without publishing an oversized or truncated identity.
+    pub(crate) fn visible_id(id: &str) -> Option<String> {
+        (id.len() <= super::models::TaskId::MAX_BYTES).then(|| id.to_owned())
+    }
+
     /// Keep zero-count states and their order identical for every monitoring source.
     pub(crate) fn empty() -> Self {
         Self {

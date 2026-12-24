@@ -54,7 +54,8 @@ impl SqliteTaskLedger {
                 .ok_or_else(invalid)?;
             entry.count = u64::try_from(count).map_err(|_| invalid())?;
             if candidate.status == TaskStatus::Running {
-                summary.current_task_id = Some(current_id.ok_or_else(invalid)?);
+                summary.current_task_id =
+                    TaskStatusSummary::visible_id(&current_id.ok_or_else(invalid)?);
             }
             if error_statuses.contains(&candidate.status)
                 && recent
@@ -66,7 +67,7 @@ impl SqliteTaskLedger {
         }
         if let Some(task) = recent {
             summary.recent_failed_at_millis = Some(task.updated_at_millis);
-            summary.recent_failed_task_id = Some(task.task_id.to_string());
+            summary.recent_failed_task_id = TaskStatusSummary::visible_id(task.task_id.as_str());
         }
         Ok(summary)
     }
@@ -201,17 +202,45 @@ mod tests {
                 Err(StorageError::Corrupt { .. })
             ));
         }
+    }
 
-        // Monitoring also bounds the byte length of every ID, even unselected ones.
-        sqlx::query("UPDATE tasks SET updated_at=1, id=printf('%0256d',1) WHERE id='b'")
+    #[tokio::test]
+    async fn legacy_ids_count_without_leaking_a_truncated_identity() {
+        let (_dir, ledger) = fixture().await;
+        let prefix = "a".repeat(255);
+        for (id, status) in [
+            (format!("{prefix}-b"), "failed"),
+            (format!("{prefix}-c"), "running"),
+        ] {
+            sqlx::query("INSERT INTO tasks(id,status,created_at,updated_at) VALUES (?,?,1,50)")
+                .bind(id)
+                .bind(status)
+                .execute(&ledger.pool)
+                .await
+                .unwrap();
+        }
+        let summary = ledger.task_summary(&[TaskStatus::Failed]).await.unwrap();
+        assert_eq!(
+            summary.counts.iter().map(|entry| entry.count).sum::<u64>(),
+            2
+        );
+        assert_eq!(summary.current_task_id, None);
+        assert_eq!(summary.recent_failed_task_id, None);
+        assert_eq!(summary.recent_failed_at_millis, Some(50));
+        // A reportable prefix precedes its longer counterpart in a cross-group tie.
+        sqlx::query("INSERT INTO tasks(id,status,created_at,updated_at) VALUES (?,'queued',1,50)")
+            .bind(&prefix)
             .execute(&ledger.pool)
             .await
             .unwrap();
-        assert!(ledger.list().await.is_ok());
-        assert!(matches!(
-            ledger.task_summary(&[]).await,
-            Err(StorageError::Corrupt { .. })
-        ));
+        let summary = ledger
+            .task_summary(&[TaskStatus::Failed, TaskStatus::Queued])
+            .await
+            .unwrap();
+        assert_eq!(
+            summary.recent_failed_task_id.as_deref(),
+            Some(prefix.as_str())
+        );
     }
 
     #[tokio::test]

@@ -62,7 +62,8 @@ Prompt，不注册工作，不启动 Engine 调用。
 
 按 `(created_at, id)` 升序排列时，`current_task_id` 取最后一个运行中的任务。
 在 `updated_at` 最大的失败任务中，`recent_failed_task_id` 取同一排序下的第一个。
-各自没有匹配任务时，对应 ID 为 `null`。存储不可用或任一组校验失败时，`/api/status`
+没有匹配任务或选中的历史 ID 超过 255 字节时，对应 ID 为 `null`。计数和最近失败时间仍包含这些任务。
+升级保留原有 ID 和引用。存储不可用或任一组校验失败时，`/api/status`
 和 `/metrics` 均返回 `503`，不暴露具体记录或底层错误。
 
 ## 指标
