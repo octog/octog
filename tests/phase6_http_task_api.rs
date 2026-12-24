@@ -243,3 +243,87 @@ async fn a05_task_api_schema_is_versioned_and_machine_readable() {
         "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$"
     );
 }
+
+#[tokio::test]
+async fn request_definitions_apply_the_same_field_constraints_as_the_root() {
+    let (app, _temp) = app().await;
+    let (_, body) = send(
+        app,
+        Request::get("/api/schema/tasks")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let schema = &body["schema"];
+    for (name, fields) in [
+        ("create_request", &["task_id", "created_at_millis"][..]),
+        ("cancel_request", &["cancelled_at_millis"][..]),
+    ] {
+        let request = &schema["$defs"][name];
+        assert_eq!(request["type"], "object");
+        assert_eq!(request["required"], json!(fields));
+        for field in fields {
+            let reference = request["properties"][field]["$ref"].as_str().unwrap();
+            assert_eq!(reference, format!("#/properties/{field}"));
+            let property = schema
+                .pointer(reference.strip_prefix('#').unwrap())
+                .unwrap();
+            if *field == "task_id" {
+                assert_eq!(property["type"], "string");
+                assert_eq!(property["not"]["pattern"], "__");
+            } else {
+                assert_eq!(property["type"], "integer");
+                assert_eq!(property["minimum"], 1);
+                assert_eq!(property["maximum"], i64::MAX);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_requests_enforce_id_and_timestamp_boundaries() {
+    let (app, _temp) = app().await;
+    let overflow = i64::MAX as u64 + 1;
+    for (id, time) in [("job_1".to_owned(), 1), ("x".repeat(255), i64::MAX)] {
+        let create = json!({"task_id": id, "created_at_millis": time});
+        let result = send(app.clone(), json_request("POST", "/api/tasks", create)).await;
+        assert_eq!(result.0, StatusCode::CREATED);
+        let cancel = json!({"cancelled_at_millis": time});
+        let uri = format!("/api/tasks/{id}/cancel");
+        let result = send(app.clone(), json_request("POST", &uri, cancel)).await;
+        assert_eq!(result.0, StatusCode::OK);
+        assert_eq!(result.1["updated_at_millis"], time);
+    }
+    for id in ["job__1".to_owned(), "x".repeat(256)] {
+        let create = json!({"task_id": id, "created_at_millis": 1});
+        let result = send(app.clone(), json_request("POST", "/api/tasks", create)).await;
+        assert_eq!(
+            result,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "invalid_task_request"})
+            )
+        );
+    }
+    for (uri, field, base) in [
+        ("/api/tasks", "created_at_millis", json!({"task_id": "job"})),
+        ("/api/tasks/job/cancel", "cancelled_at_millis", json!({})),
+    ] {
+        for (time, error) in [
+            (None, "invalid_json"),
+            (Some(json!("1")), "invalid_json"),
+            (Some(json!(0)), "invalid_task_request"),
+            (Some(json!(overflow)), "invalid_task_request"),
+        ] {
+            let mut body = base.clone();
+            if let Some(time) = time {
+                body[field] = time;
+            }
+            let result = send(app.clone(), json_request("POST", uri, body)).await;
+            assert_eq!(
+                result,
+                (StatusCode::UNPROCESSABLE_ENTITY, json!({"error": error}))
+            );
+        }
+    }
+}
