@@ -306,7 +306,14 @@ impl std::fmt::Debug for StorageReadiness {
 }
 
 impl StorageReadiness {
-    /// Builds a readiness check over the task management boundary.
+    /// Compatibility fallback for callers with only a task manager.
+    ///
+    /// Each check loads the entire task history through [`TaskManagement::list_tasks`].
+    /// Its memory and latency grow with the number of tasks. Production services
+    /// must use [`Self::from_probe`] with a bounded storage query.
+    #[deprecated(
+        note = "loads every task on each check, use StorageReadiness::from_probe with a bounded query"
+    )]
     pub fn new(task_manager: Arc<dyn TaskManagement>) -> Self {
         Self::from_probe(move || {
             let manager = task_manager.clone();
@@ -325,8 +332,10 @@ impl StorageReadiness {
         })
     }
 
-    /// The persistent service has a bounded probe for the same storage boundary.
-    pub(crate) fn from_probe<F, Fut>(probe: F) -> Self
+    /// Builds a readiness check that runs the supplied probe on each request.
+    /// The caller must bound the query independently of history size. The persistent
+    /// service checks the task columns and decodes at most one row per request.
+    pub fn from_probe<F, Fut>(probe: F) -> Self
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), StorageError>> + Send + 'static,

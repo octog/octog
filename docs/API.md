@@ -33,8 +33,9 @@ the deployment guide.
 
 At startup the service checks the shape of all stored task rows in groups and parses each
 status. A failed check prevents startup. After startup, `/readyz` checks the expected columns
-and reads at most one task. An empty table is ready. A successful probe gives no assurance
-about the rest of the history. Stored timestamps may be zero for legacy or internal records.
+and reads at most one task, the first in primary key order. An empty table is ready.
+A successful probe gives no assurance about the rest of the history. Stored timestamps
+may be zero for legacy or internal records.
 
 ## Task API
 

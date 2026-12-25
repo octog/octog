@@ -11,10 +11,11 @@ use crate::contracts::ports::TaskRecord;
 
 impl SqliteTaskLedger {
     /// Check storage availability and the expected columns. An empty table is ready.
-    /// Decode at most one row. Startup and snapshot reads validate the whole history.
+    /// Sample the first primary key consistently without sorting the history.
+    /// Startup and snapshot reads validate the whole history.
     pub(crate) async fn probe(&self) -> Result<(), StorageError> {
         sqlx::query_as::<_, (String, String, i64, i64)>(
-            "SELECT id, status, created_at, updated_at FROM tasks LIMIT 1",
+            "SELECT id, status, created_at, updated_at FROM tasks ORDER BY id LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await
