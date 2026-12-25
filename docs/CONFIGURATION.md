@@ -79,6 +79,11 @@ HTTP entry point.
 Unknown fields are not treated as extension points; using fields from the wrong kind also rejects
 startup.
 
+For directory sources, `max_files_per_poll` counts files successfully hashed, including
+empty files (RFC 0229 §2). Skipped files leave that limit untouched. They count toward
+`max_dir_entries_per_poll`, and any bytes read before a skip count toward `max_total_bytes`.
+Exceeding the enumeration limit fails the poll with `TooLarge` and commits no state.
+
 When a directory scan skips a candidate, it advances past that path without adding a
 manifest entry or sending a signal. A file that fits a fresh poll but exceeds the remaining
 budget stays pending. After a continuation completes, the next full scan revisits skipped

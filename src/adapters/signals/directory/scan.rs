@@ -79,6 +79,8 @@ pub(super) fn scan_candidates<T: AsRef<str>>(
         if resume_after.is_some_and(|point| path <= point) {
             continue;
         }
+        // RFC 0229 §2 counts completed hashes. Both adapters cap all candidates,
+        // including skips, at max_dir_entries_per_poll during enumeration.
         if counters.files_read >= limits.max_files_per_poll || total_bytes >= limits.max_total_bytes
         {
             budget_exhausted = true;
@@ -170,7 +172,50 @@ fn epoch_millis() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DirectorySourceConfig;
     use super::*;
+
+    #[test]
+    fn skipped_files_count_toward_enumeration_but_leave_hash_slots_available() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(root.path().join(name), b"oversized").unwrap();
+        }
+        for name in ["c", "d"] {
+            std::fs::write(root.path().join(name), b"x").unwrap();
+        }
+        let source = DirectorySourceConfig::new(
+            "inbox",
+            root.path().to_str().unwrap(),
+            DirectoryLimits {
+                max_file_bytes: 1,
+                max_files_per_poll: 1,
+                max_dir_entries_per_poll: 4,
+                ..DirectoryLimits::default()
+            },
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+        let first = source.scan(None).unwrap();
+        assert_eq!(source.counters().skipped_too_large, 2);
+        assert_eq!(source.counters().files_read, 1);
+        assert_eq!(first.files().len(), 1);
+        assert_eq!(first.files()[0].rel_path, "c");
+        assert_eq!(first.cursor().resume_after.as_deref(), Some("c"));
+        let second = source.scan(Some(first.cursor())).unwrap();
+        assert_eq!(second.files().len(), 1);
+        assert_eq!(second.files()[0].rel_path, "d");
+        assert_eq!(second.cursor().resume_after, None);
+        assert_eq!(source.counters().skipped_too_large, 0);
+
+        std::fs::write(root.path().join("e"), b"oversized").unwrap();
+        assert!(matches!(
+            source.scan(None),
+            Err(SignalSourceError::TooLarge { .. })
+        ));
+    }
 
     #[test]
     fn resume_after_a_charged_skip_without_losing_the_next_file() {
@@ -317,7 +362,6 @@ mod tests {
 
     #[test]
     fn native_source_preserves_previous_poll_counters_on_cancellation() {
-        use super::super::DirectorySourceConfig;
         use crate::contracts::signals::BlockingSignalSourcePort;
 
         let root = tempfile::tempdir().unwrap();
