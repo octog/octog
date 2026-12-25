@@ -72,16 +72,16 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
         request: ResourceLeaseRequest,
     ) -> Result<Vec<ResourceLease>, LockError> {
         let keys = normalize(&request.keys)?;
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let keys_json = serde_json::to_string(&keys).expect("serialize resource keys");
+        let error_key = keys
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "all locks".to_string());
         let task_id = request.task_id.as_str();
         let attempt_id = request.attempt_id.as_str();
         let now = request.now_millis;
         let mut tx = begin_immediate(&self.pool)
             .await
-            .map_err(|error| storage_to_lock(error, keys[0].clone()))?;
+            .map_err(|error| storage_to_lock(error, error_key.clone()))?;
 
         let active_attempt = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM attempts \
@@ -91,16 +91,23 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
         .bind(task_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| busy_as_conflict(error).into_lock(keys[0].clone()))?;
+        .map_err(|error| busy_as_conflict(error).into_lock(error_key.clone()))?;
         if active_attempt != 1 {
             tx.rollback()
                 .await
-                .map_err(|error| busy_as_conflict(error).into_lock(keys[0].clone()))?;
+                .map_err(|error| busy_as_conflict(error).into_lock(error_key.clone()))?;
             return Err(LockError::AttemptNotActive {
                 task_id: task_id.to_string(),
                 attempt_id: attempt_id.to_string(),
             });
         }
+        if keys.is_empty() {
+            tx.commit()
+                .await
+                .map_err(|error| busy_as_conflict(error).into_lock(error_key))?;
+            return Ok(Vec::new());
+        }
+        let keys_json = serde_json::to_string(&keys).expect("serialize resource keys");
 
         sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
             .bind(now as i64)
@@ -500,6 +507,51 @@ mod tests {
             expiry(&repository, "resource").await,
             100,
             "a rejected Attempt must not clean up or replace leases"
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_attempt_cannot_acquire_empty_keys() {
+        let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt-a", Some(50)).await;
+
+        let result = repository
+            .acquire_all(request_for("task", "attempt-a", &[], 200, 300))
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::AttemptNotActive { .. })),
+            "an ended Attempt must not acquire an empty key set, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_task_attempt_cannot_acquire_empty_keys() {
+        let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task-a", "attempt-a", None).await;
+
+        let result = repository
+            .acquire_all(request_for("task-b", "attempt-a", &[], 0, 300))
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::AttemptNotActive { .. })),
+            "a cross-Task Attempt must not acquire an empty key set, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nonexistent_attempt_cannot_acquire_empty_keys() {
+        let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "other-attempt", None).await;
+
+        let result = repository
+            .acquire_all(request_for("task", "attempt", &[], 0, 300))
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::AttemptNotActive { .. })),
+            "a nonexistent Attempt must not acquire an empty key set, got {result:?}"
         );
     }
 

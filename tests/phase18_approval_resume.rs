@@ -1362,6 +1362,33 @@ async fn a06_expired_leases_are_not_held_and_do_not_block_the_resume() {
 }
 
 #[tokio::test]
+async fn a06_zero_resource_resume_rejects_an_ended_attempt() {
+    let (pool, _temp) = pool().await;
+    seed_resumable(&pool).await;
+    sqlx::query("UPDATE attempts SET ended_at = 1 WHERE id = 'attempt'")
+        .execute(&pool)
+        .await
+        .expect("end the bound Attempt");
+    let mut request = resume_request(execution_request("ticket", NOW), CancellationToken::new());
+    request.resource_keys.clear();
+
+    let result = stack(&pool, Some(snapshot()), false).resume(request).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(ApprovalError::Lock(LockError::AttemptNotActive {
+                ref task_id,
+                ref attempt_id,
+            })) if task_id == "task" && attempt_id == "attempt"
+        ),
+        "zero-resource resume must reject an ended Attempt, got {result:?}"
+    );
+    assert_eq!(ticket_row(&pool, "ticket").await, None);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM operations").await, 0);
+}
+
+#[tokio::test]
 async fn a04_one_approval_authorizes_exactly_one_execution() {
     let (pool, _temp) = pool().await;
     seed_resumable(&pool).await;
