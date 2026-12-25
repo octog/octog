@@ -94,14 +94,44 @@ fn key_name(key: &yaml_serde::Value) -> Result<String, ConfigError> {
 /// The text of a scalar value; a mapping, a sequence, a tag or an absent value is rejected
 /// without echoing anything.
 fn scalar_text(key: &str, value: &yaml_serde::Value) -> Result<String, ConfigError> {
+    let string_key = matches!(
+        key,
+        "managed_root" | "checkout" | "child_command" | "child_env" | "bind" | "rebuild_command"
+    );
+    let integer_key = matches!(
+        key,
+        "rebuild_timeout_millis"
+            | "probe.deadline_millis"
+            | "probe.interval_millis"
+            | "probe.request_timeout_millis"
+    );
     match value {
-        yaml_serde::Value::String(text) => Ok(text.clone()),
-        yaml_serde::Value::Number(number) => Ok(number.to_string()),
-        yaml_serde::Value::Bool(flag) => Ok(flag.to_string()),
+        yaml_serde::Value::String(text) if !integer_key => Ok(text.clone()),
+        yaml_serde::Value::Number(number)
+            if integer_key && number.to_string().parse::<u64>().is_ok() =>
+        {
+            Ok(number.to_string())
+        }
+        yaml_serde::Value::Number(number) if !string_key && !integer_key => Ok(number.to_string()),
+        yaml_serde::Value::Bool(flag) if !string_key && !integer_key => Ok(flag.to_string()),
         yaml_serde::Value::Null => Err(ConfigError::Invalid {
             key: key.to_owned(),
             reason: "must have a value",
         }),
+        yaml_serde::Value::String(_)
+        | yaml_serde::Value::Number(_)
+        | yaml_serde::Value::Bool(_)
+            if string_key || integer_key =>
+        {
+            Err(ConfigError::Invalid {
+                key: key.to_owned(),
+                reason: if string_key {
+                    "must be a string"
+                } else {
+                    "must be an integer"
+                },
+            })
+        }
         _ => Err(ConfigError::Invalid {
             key: key.to_owned(),
             reason: "must be a scalar value",
@@ -258,6 +288,28 @@ mod tests {
             assert!(!error.to_string().contains("secret"), "{error}");
             assert!(!error.to_string().contains("first"), "{error}");
             assert!(!error.to_string().contains("second"), "{error}");
+        }
+    }
+
+    #[test]
+    fn scalar_values_use_the_type_required_by_their_key() {
+        for value in ["true", "123"] {
+            assert_eq!(
+                parse_config_yaml(&format!("supervisor:\n  child_command: {value}\n")),
+                Err(ConfigError::Invalid {
+                    key: "child_command".to_owned(),
+                    reason: "must be a string",
+                })
+            );
+        }
+        for value in ["'1800000'", "true", "1.5"] {
+            assert_eq!(
+                parse_config_yaml(&format!("supervisor:\n  rebuild_timeout_millis: {value}\n")),
+                Err(ConfigError::Invalid {
+                    key: "rebuild_timeout_millis".to_owned(),
+                    reason: "must be an integer",
+                })
+            );
         }
     }
 }
