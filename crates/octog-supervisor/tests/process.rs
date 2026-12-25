@@ -5,9 +5,10 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Duration;
 
+use common::wait_for_file;
 use octog_supervisor::adapters::process::TokioProcessRunner;
 use octog_supervisor::contracts::{Child, ProcessRunner, SpawnRequest};
 
@@ -38,17 +39,6 @@ fn spawn(scenario: &str, argument: &str, extra: &[&str]) -> (Box<dyn Child>, Pat
         })
         .expect("spawn");
     (child, pidfile)
-}
-
-async fn wait_for_file(path: &Path) -> Vec<u8> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match std::fs::read(path) {
-            Ok(bytes) if !bytes.is_empty() => return bytes,
-            _ if Instant::now() >= deadline => panic!("{} was never written", path.display()),
-            _ => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
 }
 
 /// An already exited leader cannot expose a taskkill helper that fails at startup.
