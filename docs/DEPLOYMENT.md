@@ -176,32 +176,34 @@ $env:OCTOG_SERVICE_BIND = "127.0.0.1:8080"           # must equal bind in superv
 .\target\release\octog-supervisor.exe run --config .\supervisor.conf
 ```
 
-`supervisor.conf` is a strict `key = value` table (RFC 0269 §4b); unknown keys, missing required
-keys, and type mismatches all end with exit code 2 before spawning, and diagnostics contain only key
-names. Comments can only be **whole-line** `#` / `;`: inline comments become part of the value.
+`supervisor.conf` is one strict YAML document (RFC 0269 §4b); unknown keys, missing required keys,
+duplicate keys, and type mismatches all end with exit code 2 before spawning, and diagnostics contain
+only key or section names. YAML `#` comments are supported. No TOML compatibility layer exists.
+Use single quotes for Windows paths and command lines: double-quoted YAML strings interpret
+backslash escapes.
 
-```ini
-[supervisor]
-# Managed root; must not be a filesystem root or the home directory
-managed_root = "D:\octog"
-# Managed Git checkout; must be exactly the repository root
-checkout = "D:\octog\src"
-# Program + arguments, split on whitespace (paths must not contain spaces); points to a binary built with OCTOG_COMMIT
-child_command = "D:\octog\target-<first 12 chars of C>\release\octog.exe"
-# Must equal the OCTOG_SERVICE_BIND forwarded to the child (if forwarded); mismatch exits 2
-bind = "127.0.0.1:8080"
-# Default; runs once inside the managed checkout with OCTOG_COMMIT=<anchor.commit>
-rebuild_command = "cargo build --locked --release --target-dir D:\octog\target-<first 12 chars of C> -p octog"
-rebuild_timeout_millis = 1800000
-# Default = RFC §4b full table (including OCTOG_DATA_DIR, OCTOG_SERVICE_BIND, OCTOG_BOOT_ID, PATH, etc.).
-# List these only when they are set in the Supervisor environment: selectors and the key variables
-# they name must be forwarded together; model provider settings (OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL)
-# likewise reach the child only when listed — omit them and the child registers no model engine.
-child_env = "OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL"
-[supervisor.probe]
-deadline_millis = 60000
-interval_millis = 500
-request_timeout_millis = 2000
+```yaml
+supervisor:
+  # Managed root; must not be a filesystem root or the home directory
+  managed_root: 'D:\octog'
+  # Managed Git checkout; must be exactly the repository root
+  checkout: 'D:\octog\src'
+  # Program + arguments, split on whitespace (paths must not contain spaces); points to a binary built with OCTOG_COMMIT
+  child_command: 'D:\octog\target-<first 12 chars of C>\release\octog.exe'
+  # Must equal the OCTOG_SERVICE_BIND forwarded to the child (if forwarded); mismatch exits 2
+  bind: '127.0.0.1:8080'
+  # Default; runs once inside the managed checkout with OCTOG_COMMIT=<anchor.commit>
+  rebuild_command: 'cargo build --locked --release --target-dir D:\octog\target-<first 12 chars of C> -p octog'
+  rebuild_timeout_millis: 1800000
+  # Default = RFC §4b full table (including OCTOG_DATA_DIR, OCTOG_SERVICE_BIND, OCTOG_BOOT_ID, PATH, etc.).
+  # List these only when they are set in the Supervisor environment: selectors and the key variables
+  # they name must be forwarded together; model provider settings (OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL)
+  # likewise reach the child only when listed — omit them and the child registers no model engine.
+  child_env: 'OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL'
+  probe:
+    deadline_millis: 60000
+    interval_millis: 500
+    request_timeout_millis: 2000
 ```
 
 - The child starts with `env_clear()` and receives only the variables listed in `child_env` (values
@@ -209,6 +211,10 @@ request_timeout_millis = 2000
   `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` must be explicitly listed in `child_env`.
   `OCTOG_SUPERVISOR_*` is never forwarded. The Windows default table additionally contains
   `SystemRoot` (required by Winsock; see the RFC revision).
+- Keep `SystemRoot` available to the Supervisor on Windows. Its `taskkill /T /F` helper
+  receives only `PATH` and `SystemRoot` from the Supervisor, independently of `child_env`.
+  Without `SystemRoot`, the helper can fail to load a system module and leave the child running.
+  If termination cannot be confirmed, rollback stops before reset with `ChildNotStopped` (exit 21).
 - Startup preflight: the checkout must be under the managed root and
   `git rev-parse --show-toplevel` must equal the checkout; otherwise exit code 2. When `bind` does
   not equal the `OCTOG_SERVICE_BIND` forwarded to the child, the exit code is also 2 (RFC 0269 §4b).

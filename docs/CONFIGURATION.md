@@ -13,7 +13,7 @@ semantics follow [PROJECT_SPEC.md](PROJECT_SPEC.md), and production HTTP behavio
 | --- | --- | --- |
 | Main service environment variables | `OCTOG_*` | Loaded by `Config::from_env` in `src/bootstrap/config.rs` |
 | Signal / Notification Policy / Evolution | YAML file pointed to by `OCTOG_SIGNAL_SOURCES_FILE` | Parsed as one strict YAML document; unknown keys, missing keys, or type errors are rejected before startup |
-| Supervisor | `octog-supervisor run|anchor --config <file>` | Strict `key = value` table; only whole-line `#` / `;` comments are allowed |
+| Supervisor | `octog-supervisor run|anchor --config <file>` | One strict YAML document with a top-level `supervisor` mapping and optional `probe` sub-mapping; no TOML compatibility layer |
 
 See [config/octog.example.env](../config/octog.example.env) for a template. The repository ships no
 complete production configuration; there is no authentication or TLS, so do not expose the service
