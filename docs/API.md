@@ -34,7 +34,7 @@ the deployment guide.
 At startup the service checks the shape of all stored task rows in groups and parses each
 status. A failed check prevents startup. After startup, `/readyz` checks the expected columns
 and reads at most one task, the first in primary key order. An empty table is ready.
-A successful probe gives no assurance about the rest of the history. Stored timestamps
+The probe does not check the remaining history, other tables or indexes. Stored timestamps
 may be zero for legacy or internal records.
 
 ## Task API
@@ -51,7 +51,8 @@ call.
 | `POST` | `/api/tasks/{task_id}/cancel` | Cancel through the Task FSM | `{"cancelled_at_millis": 1766000000000}` | `200` + Task response | `422/404/409/503` |
 | `GET` | `/api/schema/tasks` | Versioned JSON Schema | — | `200` + `{"api_version":"1","schema":...}` | — |
 
-`task_id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$` and must not contain `__`.
+For creation, lookup and cancellation, `task_id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`.
+It cannot contain `__` or whitespace, including a trailing newline.
 Supply integer epoch milliseconds from `1` through `9223372036854775807` inclusive.
 The states are `created`, `queued`, `running`, `waiting_approval`, `waiting_children`,
 `needs_human_check`, `completed`, `failed` and `cancelled`. Resolve `#/$defs/create_request`
@@ -60,9 +61,9 @@ Protocol types and error codes are defined in `src/adapters/http/protocol.rs`.
 
 **API v1 schema compatibility.** The published JSON Schema now rejects IDs containing
 `__` and timestamps above `9223372036854775807`. The create and cancel definitions previously
-listed only required fields. They now apply the relevant field types and bounds via local
-references. Clients that refresh cached schemas or regenerate validators may reject these inputs
-locally. The HTTP validation rules, response codes and API version are unchanged.
+listed only required fields. Both definitions reference the same root properties so their
+constraints stay in sync. Clients that refresh cached schemas or regenerate validators may
+reject these inputs locally. The HTTP validation rules, response codes and API version are unchanged.
 
 ## Runtime status
 
@@ -75,9 +76,10 @@ In ascending `(created_at, id)` order, `current_task_id` is the last running tas
 Among failed tasks with the greatest `updated_at`, `recent_failed_task_id` is the first
 in that same order. An ID is `null` when no task matches or the selected legacy ID
 exceeds 255 bytes. Counts and the most recent failure time still include these tasks.
-The stored IDs and references are preserved across upgrades. If storage is
-unavailable or any group fails validation, both `/api/status` and `/metrics` return
-`503` without exposing the row or storage error.
+Stored IDs must be nonempty printable ASCII. Legacy IDs such as `legacy__child`
+can appear in lists and monitoring even though new requests reject them. Upgrades
+preserve those IDs and their references. If storage is unavailable or any group fails
+validation, both `/api/status` and `/metrics` return `503` without exposing the row or storage error.
 
 ## Metrics
 

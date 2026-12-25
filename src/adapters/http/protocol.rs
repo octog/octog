@@ -13,13 +13,15 @@ use serde_json::json;
 pub const API_VERSION: &str = "1";
 
 /// Machine-readable JSON Schema describing the Task API payload contract.
+/// Both request definitions reference the root properties so their bounds stay in sync.
+/// Exclude whitespace explicitly because some validators match '$' before a final newline.
 pub const TASK_API_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Octog Task API",
   "type": "object",
   "properties": {
     "api_version": {"const": "1"},
-    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$", "not": {"pattern": "__"}},
+    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$", "not": {"pattern": "__|\\s"}},
     "created_at_millis": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
     "cancelled_at_millis": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
     "status": {"enum": ["created", "queued", "running", "waiting_approval", "waiting_children", "needs_human_check", "completed", "failed", "cancelled"]},

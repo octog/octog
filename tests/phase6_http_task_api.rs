@@ -262,7 +262,8 @@ async fn request_definitions_apply_the_same_field_constraints_as_the_root() {
                 .unwrap();
             if *field == "task_id" {
                 assert_eq!(property["type"], "string");
-                assert_eq!(property["not"]["pattern"], "__");
+                // Some JSON Schema regex engines match '$' before a final newline.
+                assert_eq!(property["not"]["pattern"], r"__|\s");
             } else {
                 assert_eq!(property["type"], "integer");
                 assert_eq!(property["minimum"], 1);
@@ -286,7 +287,12 @@ async fn task_requests_enforce_id_and_timestamp_boundaries() {
         assert_eq!(result.0, StatusCode::OK);
         assert_eq!(result.1["updated_at_millis"], time);
     }
-    for id in ["job__1".to_owned(), "x".repeat(256)] {
+    for id in [
+        "job__1".to_owned(),
+        "x".repeat(256),
+        "job\n".to_owned(),
+        format!("{}\n", "x".repeat(255)),
+    ] {
         let create = json!({"task_id": id, "created_at_millis": 1});
         let result = send(app.clone(), json_request("POST", "/api/tasks", create)).await;
         assert_eq!(

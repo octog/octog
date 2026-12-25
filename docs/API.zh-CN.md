@@ -27,7 +27,7 @@ HTTP 契约。它只回答“现在从主服务能调用什么”；库级契约
 
 启动时，服务按组校验所有已存任务的字段并解析每种状态。校验失败会阻止启动。启动后，
 `/readyz` 检查所需列，按主键顺序最多读取第一条任务，空表也可就绪。
-探测成功不能证明其余历史记录均有效。旧数据或内部记录的存储时间戳可以为零。
+探测不检查其余历史记录、其他表或索引。旧数据或内部记录的存储时间戳可以为零。
 
 ## Task API
 
@@ -42,7 +42,8 @@ Prompt，不注册工作，不启动 Engine 调用。
 | `POST` | `/api/tasks/{task_id}/cancel` | Cancel through the Task FSM | `{"cancelled_at_millis": 1766000000000}` | `200` + Task response | `422/404/409/503` |
 | `GET` | `/api/schema/tasks` | Versioned JSON Schema | — | `200` + `{"api_version":"1","schema":...}` | — |
 
-`task_id` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`，且不得包含 `__`。
+创建、查询和取消任务时，`task_id` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`，
+不得包含 `__` 或任何空白字符，包括末尾的换行符。
 时间戳为自 Unix 纪元起的整数毫秒数，取值范围为 `1` 到 `9223372036854775807`，含两端。
 状态包括 `created`、`queued`、`running`、`waiting_approval`、`waiting_children`、
 `needs_human_check`、`completed`、`failed`、`cancelled`。以 `/api/schema/tasks` 返回的
@@ -50,8 +51,8 @@ Prompt，不注册工作，不启动 Engine 调用。
 协议类型和错误码定义在 `src/adapters/http/protocol.rs`。
 
 **API v1 Schema 兼容性。** 发布的 JSON Schema 收紧了约束，拒绝包含 `__` 的 ID 和超过
-`9223372036854775807` 的时间戳。创建与取消请求的定义此前仅列出必填字段，现在通过本地引用
-应用相应的字段类型与取值范围。刷新缓存的 Schema 或重新生成校验器后，客户端可能在本地拒绝
+`9223372036854775807` 的时间戳。创建与取消请求的定义此前仅列出必填字段，现在共同引用根对象的
+属性，以保持字段约束一致。刷新缓存的 Schema 或重新生成校验器后，客户端可能在本地拒绝
 这些输入。HTTP 校验规则、响应状态码和 API 版本保持不变。
 
 ## Runtime status
@@ -63,7 +64,8 @@ Prompt，不注册工作，不启动 Engine 调用。
 按 `(created_at, id)` 升序排列时，`current_task_id` 取最后一个运行中的任务。
 在 `updated_at` 最大的失败任务中，`recent_failed_task_id` 取同一排序下的第一个。
 没有匹配任务或选中的历史 ID 超过 255 字节时，对应 ID 为 `null`。计数和最近失败时间仍包含这些任务。
-升级保留原有 ID 和引用。存储不可用或任一组校验失败时，`/api/status`
+存储的 ID 必须非空且只含可打印的 ASCII 字符。列表和监控可能返回新请求不接受的历史 ID，
+例如 `legacy__child`。升级保留这些 ID 和引用。存储不可用或任一组校验失败时，`/api/status`
 和 `/metrics` 均返回 `503`，不暴露具体记录或底层错误。
 
 ## 指标

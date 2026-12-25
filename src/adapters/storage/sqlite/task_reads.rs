@@ -10,9 +10,9 @@ use crate::contracts::monitoring::TaskStatusSummary;
 use crate::contracts::ports::TaskRecord;
 
 impl SqliteTaskLedger {
-    /// Check storage availability and the expected columns. An empty table is ready.
-    /// Sample the first primary key consistently without sorting the history.
-    /// Startup and snapshot reads validate the whole history.
+    /// Check the tasks table and decode its first row in primary key order.
+    /// An empty table is ready. Other tables and indexes are outside this probe.
+    /// Startup and snapshot reads validate the whole task history.
     pub(crate) async fn probe(&self) -> Result<(), StorageError> {
         sqlx::query_as::<_, (String, String, i64, i64)>(
             "SELECT id, status, created_at, updated_at FROM tasks ORDER BY id LIMIT 1",
@@ -25,7 +25,8 @@ impl SqliteTaskLedger {
         Ok(())
     }
 
-    /// Read at most one candidate per status and one extra group to detect corruption.
+    /// Any invalid row or unknown status invalidates the entire summary. The extra
+    /// group bounds the result without trying to enumerate every corrupt status.
     /// Decode each candidate with the same status parser and checked timestamps as list().
     pub(crate) async fn task_summary(
         &self,
@@ -42,6 +43,10 @@ impl SqliteTaskLedger {
         let invalid = || StorageError::Corrupt {
             reason: "invalid task in monitoring summary".to_string(),
         };
+        // A valid store can omit any status, but can never fill the extra group.
+        if groups.len() > TaskStatus::ALL.len() {
+            return Err(invalid());
+        }
         let mut recent: Option<TaskRecord> = None;
         for (id, status, created_at, updated_at, count, valid, current_id) in groups {
             if !valid {
@@ -119,11 +124,18 @@ mod tests {
     #[tokio::test]
     async fn task_summary_uses_covering_indexes_without_sorting_history() {
         let (_dir, ledger) = fixture().await;
+        // Pin both plans on bundled SQLite. The time index orders updates before
+        // creation, so it cannot also supply the current task in creation order.
+        assert_eq!(
+            TaskStatus::Running.as_str(),
+            "running",
+            "migration 0021 predicate"
+        );
         let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(concat!(
             "EXPLAIN QUERY PLAN ",
             include_str!("task_summary.sql")
         ))
-        .bind(10_i64)
+        .bind(TaskStatus::ALL.len() as i64 + 1)
         .fetch_all(&ledger.pool)
         .await
         .unwrap();
@@ -263,20 +275,77 @@ mod tests {
             ledger.task_summary(&[]).await,
             Err(StorageError::Corrupt { .. })
         ));
+        // More invalid groups than the entire result bound, sorting before valid ones.
+        for n in 0..=TaskStatus::ALL.len() {
+            sqlx::query("INSERT INTO tasks (id,status,updated_at) VALUES (?1,?1,0)")
+                .bind(format!("bad-{n}"))
+                .execute(&ledger.pool)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            ledger.task_summary(&[]).await,
+            Err(StorageError::Corrupt { .. })
+        ));
     }
 
     #[tokio::test]
-    async fn aggregate_rejects_a_malformed_text_id_rejected_by_list() {
+    async fn list_and_summary_reject_malformed_ids_even_outside_the_selected_row() {
         let (_dir, ledger) = fixture().await;
         sqlx::query(
-            "INSERT INTO tasks(id, status, created_at, updated_at) VALUES
-             (CAST(X'80' AS TEXT),'created',1,1), ('ok','created',2,2)",
+            "INSERT INTO tasks(id,status,created_at,updated_at) VALUES ('ok','failed',2,2)",
+        )
+        .execute(&ledger.pool)
+        .await
+        .unwrap();
+        // The latest failure is valid. Group validation must still see the older row.
+        for id in ["", "a\0b", "a\nb", "a\u{7f}", "caf\u{e9}"] {
+            sqlx::query(
+                "INSERT INTO tasks(id,status,created_at,updated_at) VALUES (?,'failed',1,1)",
+            )
+            .bind(id)
+            .execute(&ledger.pool)
+            .await
+            .unwrap();
+            let summary = ledger.task_summary(&[TaskStatus::Failed]).await;
+            assert!(
+                matches!(summary, Err(StorageError::Corrupt { .. })),
+                "{id:?}"
+            );
+            assert!(
+                matches!(ledger.list().await, Err(StorageError::Corrupt { .. })),
+                "{id:?}"
+            );
+            sqlx::query("DELETE FROM tasks WHERE created_at=1")
+                .execute(&ledger.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO tasks(id,status,created_at,updated_at)
+             VALUES (CAST(X'80' AS TEXT),'failed',1,1)",
         )
         .execute(&ledger.pool)
         .await
         .unwrap();
         assert!(ledger.list().await.is_err());
         assert!(ledger.task_summary(&[TaskStatus::Failed]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_printable_ids_remain_readable_without_applying_create_rules() {
+        let (_dir, ledger) = fixture().await;
+        sqlx::query("INSERT INTO tasks(id,status,updated_at) VALUES ('legacy__child','running',0)")
+            .execute(&ledger.pool)
+            .await
+            .unwrap();
+        let rows = ledger.list().await.unwrap();
+        assert!(!rows[0].task_id.is_valid());
+        let summary = ledger.task_summary(&[]).await.unwrap();
+        assert_eq!(
+            summary.current_task_id.as_deref(),
+            Some(rows[0].task_id.as_str())
+        );
     }
 
     #[tokio::test]

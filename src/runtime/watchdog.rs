@@ -55,6 +55,9 @@ impl std::fmt::Debug for TaskWatchdog {
 
 impl TaskWatchdog {
     /// Creates a Watchdog with a fixed scan interval and task timeout.
+    ///
+    /// By default each sweep loads the repository's entire task list. The persistent
+    /// service installs a paged reader before starting the background loop.
     pub fn new(
         repository: Arc<dyn WatchdogRepository>,
         interval: Duration,
@@ -114,7 +117,7 @@ impl TaskWatchdog {
         Ok(timed_out)
     }
 
-    // Only explicit scan callers collect results. A background sweep retains one page.
+    // Only explicit scan callers collect results. With a paged reader a sweep retains one page.
     async fn scan_until_cancelled(
         &self,
         shutdown: &CancellationToken,

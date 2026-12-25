@@ -462,6 +462,12 @@ impl TaskRepository for SqliteTaskLedger {
 fn task_record(
     (id, status, created_at, updated_at): (String, String, i64, i64),
 ) -> Result<TaskRecord, StorageError> {
+    // Match task_summary.sql without applying new-request syntax to legacy IDs.
+    if id.is_empty() || !id.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return Err(StorageError::Corrupt {
+            reason: "task identifier is empty or contains non-printable or non-ASCII data".into(),
+        });
+    }
     let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
         reason: "task has an unknown status".to_string(),
     })?;

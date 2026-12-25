@@ -350,11 +350,16 @@ D-01…D-11 are covered by scripted fake child processes and temporary Git repos
 ## Upgrading a large task database
 
 On the first startup that applies migration `0021`, SQLite builds two indexes on `tasks`.
+The migration owns `idx_tasks_status_time` and `idx_tasks_running_creation`. A manually
+created index with either name blocks the upgrade. Check for name conflicts on a copy
+before upgrading. The first index orders tasks within each status by update time.
+The second orders running tasks by creation time.
+
 The migration holds a write transaction while building the indexes. Other writers may wait
 or receive `SQLITE_BUSY`, and the service can take longer to become ready. Before upgrading,
 back up the data directory, allow space for the indexes and temporary files, and measure the
-upgrade on a representative copy. Schedule a quiet window and account for that duration in
-the startup probe budget. Wait for `/readyz` before resuming traffic.
+upgrade on a representative copy. Stop other writers during the upgrade and account for
+that duration in the startup probe budget. Wait for `/readyz` before resuming traffic.
 
 ## Rollback
 

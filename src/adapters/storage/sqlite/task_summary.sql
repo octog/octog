@@ -1,8 +1,8 @@
 -- Copyright (c) 2026 octog Authors.
 -- SPDX-License-Identifier: Apache-2.0
 
--- Validate every row, including those not selected as representatives. Task IDs
--- use printable ASCII (spec §8.0). SQLite TEXT alone does not guarantee UTF-8.
+-- Validate every row, including those not selected as representatives. As in
+-- task_record, require nonempty printable ASCII. SQLite TEXT alone does not guarantee UTF-8.
 -- Legacy child IDs may exceed the response limit. TaskManager owns
 -- request syntax, including the first character and reserved separators.
 -- Storage permits epoch zero for legacy rows (0005) and internal transitions.
@@ -13,7 +13,7 @@
 -- The bound detects corruption independently of SQLite's group order.
 WITH totals AS (
     SELECT status, COUNT(*) AS n, MAX(updated_at) AS latest,
-           MIN(typeof(id) = 'text'
+           MIN(typeof(id) = 'text' AND id <> ''
                AND id NOT GLOB '*[^ -~]*' AND instr(id, char(0)) = 0
                AND typeof(created_at) = 'integer' AND created_at >= 0
                AND typeof(updated_at) = 'integer' AND updated_at >= 0) AS valid
