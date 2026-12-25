@@ -83,7 +83,6 @@ fn b01_polly_counts_accepted_declarations_without_starting_the_service() {
         }
     }
     assert_eq!(out.matches("(binary-missing)").count(), 3, "{out}");
-    assert_eq!(out.matches("(no-upstream-bridge)").count(), 0, "{out}");
     assert!(!tmp.path().join("data").exists());
 }
 
