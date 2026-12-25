@@ -38,7 +38,7 @@ pub fn parse_config_yaml(text: &str) -> Result<Vec<(String, String)>, ConfigErro
 
     let mut pairs = Vec::new();
     for (name, section) in root {
-        let Some(name) = name.as_str() else {
+        let yaml_serde::Value::String(name) = name else {
             return Err(ConfigError::UnknownKey {
                 key: "Redacted".to_owned(),
             });
@@ -47,7 +47,7 @@ pub fn parse_config_yaml(text: &str) -> Result<Vec<(String, String)>, ConfigErro
             // A section name is free text: only a key-shaped name is echoed, anything else (a
             // path, an assignment) is reported as redacted (RFC 0269 §9).
             return Err(ConfigError::UnknownKey {
-                key: key_or_redacted(name),
+                key: key_or_redacted(&name),
             });
         }
         let yaml_serde::Value::Mapping(section) = section else {
@@ -80,12 +80,12 @@ pub fn parse_config_yaml(text: &str) -> Result<Vec<(String, String)>, ConfigErro
 
 /// The key of a mapping entry, or a `ConfigError` that never echoes a non-key-shaped name.
 fn key_name(key: &yaml_serde::Value) -> Result<String, ConfigError> {
-    match key.as_str() {
-        Some(name) if is_key_name(name) => Ok(name.to_owned()),
-        Some(name) => Err(ConfigError::UnknownKey {
+    match key {
+        yaml_serde::Value::String(name) if is_key_name(name) => Ok(name.to_owned()),
+        yaml_serde::Value::String(name) => Err(ConfigError::UnknownKey {
             key: key_or_redacted(name),
         }),
-        None => Err(ConfigError::UnknownKey {
+        _ => Err(ConfigError::UnknownKey {
             key: "Redacted".to_owned(),
         }),
     }
@@ -236,5 +236,28 @@ mod tests {
                 key: "Redacted".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn tagged_mapping_keys_are_rejected_without_echoing_the_tag() {
+        for text in [
+            "!secret supervisor:\n  managed_root: D:/octog\n",
+            "supervisor:\n  !secret managed_root: D:/octog\n",
+            concat!(
+                "!first supervisor:\n  managed_root: D:/octog\n",
+                "!second supervisor:\n  checkout: D:/octog/src\n",
+            ),
+        ] {
+            let error = parse_config_yaml(text).expect_err("tagged keys must be rejected");
+            assert_eq!(
+                error,
+                ConfigError::UnknownKey {
+                    key: "Redacted".to_owned()
+                }
+            );
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert!(!error.to_string().contains("first"), "{error}");
+            assert!(!error.to_string().contains("second"), "{error}");
+        }
     }
 }
