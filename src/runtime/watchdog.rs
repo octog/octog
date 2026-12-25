@@ -14,7 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
-use crate::contracts::ports::{TaskRecord, TaskTransition, WatchdogRepository};
+use crate::contracts::ports::{
+    TaskRecord, TaskTransition, TaskTransitionOutcome, WatchdogRepository,
+};
 use crate::domain::task_fsm::is_allowed;
 
 const PAGE_SIZE: usize = 128;
@@ -131,7 +133,9 @@ impl TaskWatchdog {
             },
         };
         let mut after = None;
-        while !shutdown.is_cancelled() {
+        let mut blocked_executing = 0_u64;
+        let mut blocked_unreviewed = 0_u64;
+        'pages: while !shutdown.is_cancelled() {
             let page = match &self.stale_page {
                 Some(read) => read(cutoff, after.take(), PAGE_SIZE).await?,
                 None => self.repository.list().await?,
@@ -143,7 +147,7 @@ impl TaskWatchdog {
             for task in page {
                 // Never interrupt the transition between its commit and notification.
                 if shutdown.is_cancelled() {
-                    return Ok(());
+                    break 'pages;
                 }
                 if task.status != TaskStatus::Running
                     || task.updated_at_millis > cutoff
@@ -151,7 +155,7 @@ impl TaskWatchdog {
                 {
                     continue;
                 }
-                let committed = self
+                let outcome = self
                     .repository
                     .try_timeout(
                         TaskTransition {
@@ -168,17 +172,30 @@ impl TaskWatchdog {
                         cutoff,
                     )
                     .await?;
-                if !committed {
-                    continue;
+                match outcome {
+                    TaskTransitionOutcome::Committed(_) => {
+                        if let Some(sink) = &self.timeout_sink {
+                            sink.timed_out(task.task_id.as_str());
+                        }
+                        on_timeout(task);
+                    }
+                    TaskTransitionOutcome::Stale => {}
+                    TaskTransitionOutcome::BlockedByExecuting => blocked_executing += 1,
+                    TaskTransitionOutcome::BlockedByUnreviewedUnknown => blocked_unreviewed += 1,
                 }
-                if let Some(sink) = &self.timeout_sink {
-                    sink.timed_out(task.task_id.as_str());
-                }
-                on_timeout(task);
             }
             if !has_more {
                 break;
             }
+        }
+        // Report persistent guards without logging identifiers or flooding the
+        // subscriber with a warning for every protected row on every page.
+        if blocked_executing != 0 || blocked_unreviewed != 0 {
+            tracing::warn!(
+                blocked_executing,
+                blocked_unreviewed,
+                "operation guards blocked task timeouts"
+            );
         }
         Ok(())
     }

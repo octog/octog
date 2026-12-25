@@ -6,7 +6,10 @@
 use octog::adapters::storage::sqlite::{ledger::SqliteTaskLedger, open};
 use octog::bootstrap::{Composition, Config, build_persistent};
 use octog::contracts::models::{TaskId, TaskStatus};
-use octog::contracts::ports::{TaskRepository, TaskTransition};
+use octog::contracts::ports::{
+    CommittedTaskTransition, TaskRepository, TaskTransition, TaskTransitionOutcome,
+    WatchdogRepository,
+};
 use octog::runtime::watchdog::{TaskTimeoutSink, TaskWatchdog};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -38,27 +41,82 @@ async fn seed_page(pool: &SqlitePool) {
     .await;
 }
 
+async fn protect_rows(pool: &SqlitePool, blocked: i64) {
+    exec(pool, "INSERT INTO sessions(id,created_at) VALUES ('s',1)").await;
+    sqlx::query(
+        "INSERT INTO attempts(id,task_id,session_id,reason,started_at)
+         SELECT id,id,'s','initial',1 FROM tasks ORDER BY id LIMIT ?",
+    )
+    .bind(blocked)
+    .execute(pool)
+    .await
+    .unwrap();
+    exec(
+        pool,
+        "INSERT INTO operations(id,task_id,attempt_id,status,args_hash,tool_name,created_at)
+         SELECT id,task_id,id,CASE WHEN id='t000' THEN 'Executing' ELSE 'Unknown' END,
+                'args','tool',1 FROM attempts",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn timeout_guards_are_distinct_from_stale_observations() {
+    let (_dir, _composition, pool) = fixture().await;
+    seed_page(&pool).await;
+    protect_rows(&pool, 2).await;
+    let ledger = SqliteTaskLedger::new(pool.clone());
+    let transition = |id: &str| TaskTransition {
+        task_id: TaskId::new(id),
+        from: TaskStatus::Running,
+        to: TaskStatus::Failed,
+        event_kind: "task.timeout".into(),
+        event_payload: "{}".into(),
+        outbox_event_id: format!("task-timeout-{id}"),
+        outbox_topic: "task.lifecycle".into(),
+        timestamp_millis: 3,
+    };
+    use TaskTransitionOutcome::{BlockedByExecuting, BlockedByUnreviewedUnknown, Committed, Stale};
+    for (id, observed, cutoff, expected) in [
+        ("missing", 1, 2, Stale),
+        ("t000", 2, 2, Stale),
+        ("t000", 1, 0, Stale),
+        ("t000", 1, 1, BlockedByExecuting),
+        ("t001", 1, 1, BlockedByUnreviewedUnknown),
+    ] {
+        assert_eq!(
+            ledger
+                .try_timeout(transition(id), observed, cutoff)
+                .await
+                .unwrap(),
+            expected,
+            "task {id}, observation {observed}, cutoff {cutoff}"
+        );
+    }
+    let mut invalid = transition("t002");
+    invalid.to = TaskStatus::Completed;
+    assert!(matches!(
+        ledger.try_timeout(invalid, 1, 2).await,
+        Err(octog::contracts::errors::StorageError::PreconditionFailed { .. })
+    ));
+    assert_eq!(number(&pool, "SELECT COUNT(*) FROM task_events").await, 0);
+    assert_eq!(number(&pool, "SELECT COUNT(*) FROM outbox").await, 0);
+    assert_eq!(
+        ledger.try_timeout(transition("t002"), 1, 1).await.unwrap(),
+        Committed(CommittedTaskTransition { event_seq: 1 })
+    );
+    assert_eq!(
+        ledger.try_timeout(transition("t002"), 3, 3).await.unwrap(),
+        Stale
+    );
+}
+
 #[tokio::test]
 async fn protected_rows_do_not_block_later_pages_or_publish_events() {
     for blocked in [0_i64, 1, 128] {
         let (_dir, composition, pool) = fixture().await;
         seed_page(&pool).await;
-        exec(&pool, "INSERT INTO sessions(id,created_at) VALUES ('s',1)").await;
-        sqlx::query(
-            "INSERT INTO attempts(id,task_id,session_id,reason,started_at)
-             SELECT id,id,'s','initial',1 FROM tasks ORDER BY id LIMIT ?",
-        )
-        .bind(blocked)
-        .execute(&pool)
-        .await
-        .unwrap();
-        exec(
-            &pool,
-            "INSERT INTO operations(id,task_id,attempt_id,status,args_hash,tool_name,created_at)
-             SELECT id,task_id,id,CASE WHEN id='t000' THEN 'Executing' ELSE 'Unknown' END,
-                    'args','tool',1 FROM attempts",
-        )
-        .await;
+        protect_rows(&pool, blocked).await;
         let watchdog = composition.watchdog().unwrap();
         let expired = watchdog.scan().await.unwrap();
         assert_eq!(expired.len() as i64, 129 - blocked);
@@ -68,7 +126,15 @@ async fn protected_rows_do_not_block_later_pages_or_publish_events() {
             number(&pool, "SELECT COUNT(*) FROM tasks WHERE status='running'").await,
             blocked
         );
-        assert_eq!(number(&pool, "SELECT COUNT(*) FROM tasks JOIN attempts ON tasks.id=attempts.task_id WHERE status='running'").await,blocked);
+        assert_eq!(
+            number(
+                &pool,
+                "SELECT COUNT(*) FROM tasks JOIN attempts ON tasks.id=attempts.task_id
+                 WHERE status='running'"
+            )
+            .await,
+            blocked
+        );
         assert_eq!(
             number(
                 &pool,

@@ -13,7 +13,7 @@ use octog::contracts::errors::StorageError;
 use octog::contracts::models::{TaskId, TaskStatus};
 use octog::contracts::ports::{
     CommittedTaskTransition, CreateTaskRequest, TaskRecord, TaskRepository, TaskTransition,
-    WatchdogRepository,
+    TaskTransitionOutcome, WatchdogRepository,
 };
 use octog::runtime::watchdog::TaskWatchdog;
 use tokio_util::sync::CancellationToken;
@@ -51,7 +51,7 @@ impl WatchdogRepository for MemoryTasks {
         transition: TaskTransition,
         observed_updated_at: u64,
         cutoff: u64,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<TaskTransitionOutcome, StorageError> {
         let mut tasks = self.tasks.lock().unwrap();
         let Some(task) = tasks.iter_mut().find(|task| {
             task.task_id == transition.task_id
@@ -59,12 +59,14 @@ impl WatchdogRepository for MemoryTasks {
                 && task.updated_at_millis == observed_updated_at
                 && observed_updated_at <= cutoff
         }) else {
-            return Ok(false);
+            return Ok(TaskTransitionOutcome::Stale);
         };
         task.status = transition.to;
         task.updated_at_millis = transition.timestamp_millis;
         self.transitions.lock().unwrap().push(transition);
-        Ok(true)
+        Ok(TaskTransitionOutcome::Committed(CommittedTaskTransition {
+            event_seq: 1,
+        }))
     }
 }
 

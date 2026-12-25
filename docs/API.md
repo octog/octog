@@ -94,6 +94,11 @@ only the Task id. Each subscriber has a bounded buffer; slow consumers skip miss
 events are neither reordered nor replayed. Clients that need exact state must call the Task API to
 resynchronize. Graceful shutdown actively ends all streams.
 
+The watchdog publishes only committed timeouts. If a task has changed or disappeared since
+the scan, the watchdog skips it silently. An operation still executing or an unknown outcome
+awaiting review also prevents a timeout. The watchdog continues through later tasks and emits
+one tracing warning per affected sweep with separate counts for the two operation guards.
+
 ## Inbox
 
 | Method | Path | Purpose | Success | Errors |

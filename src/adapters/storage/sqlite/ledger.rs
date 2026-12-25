@@ -13,8 +13,8 @@ use crate::contracts::ports::{
     CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
     OperationOutcome, OperationRecord, OperationRepository, OutboxMessage, OutboxRepository,
     ReconciliationReport, StartupReconciliation, StoredTaskEvent, TICKET_TTL_MILLIS, TaskRecord,
-    TaskRepository, TaskTransition, ToolOperationFinish, ToolOperationLedger, ToolOperationStart,
-    WatchdogRepository,
+    TaskRepository, TaskTransition, TaskTransitionOutcome, ToolOperationFinish,
+    ToolOperationLedger, ToolOperationStart, WatchdogRepository,
 };
 use crate::domain::task_fsm::is_allowed;
 
@@ -135,13 +135,13 @@ impl SqliteTaskLedger {
         Self { pool }
     }
 
-    // A timeout uses the same FSM, operation guards and atomic event writes as
-    // ordinary transitions, but a stale observation is a per-row no-op.
+    // Timeouts use the ordinary FSM and atomic ledger writes. Recheck the
+    // observation before reporting either operation guard for the current row.
     async fn transition(
         &self,
         transition: TaskTransition,
         timeout_observation: Option<u64>,
-    ) -> Result<Option<CommittedTaskTransition>, StorageError> {
+    ) -> Result<TaskTransitionOutcome, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let timestamp_millis = i64::try_from(transition.timestamp_millis).map_err(|_| {
             StorageError::PreconditionFailed {
@@ -165,7 +165,7 @@ impl SqliteTaskLedger {
             .map_err(map_row)?;
             let Some(status) = status else {
                 tx.rollback().await.map_err(unavailable)?;
-                return Ok(None);
+                return Ok(TaskTransitionOutcome::Stale);
             };
             status
         } else {
@@ -191,7 +191,7 @@ impl SqliteTaskLedger {
             })?;
         if timeout_observation.is_some() && stored_status != transition.from {
             tx.rollback().await.map_err(unavailable)?;
-            return Ok(None);
+            return Ok(TaskTransitionOutcome::Stale);
         }
         if !is_allowed(stored_status, transition.to) {
             tx.rollback().await.map_err(unavailable)?;
@@ -223,7 +223,7 @@ impl SqliteTaskLedger {
             if unreviewed == 1 {
                 tx.rollback().await.map_err(unavailable)?;
                 if timeout_observation.is_some() {
-                    return Ok(None);
+                    return Ok(TaskTransitionOutcome::BlockedByUnreviewedUnknown);
                 }
                 return Err(StorageError::PreconditionFailed {
                     reason: format!(
@@ -263,7 +263,7 @@ impl SqliteTaskLedger {
             if executing == 1 {
                 tx.rollback().await.map_err(unavailable)?;
                 if timeout_observation.is_some() {
-                    return Ok(None);
+                    return Ok(TaskTransitionOutcome::BlockedByExecuting);
                 }
                 return Err(StorageError::PreconditionFailed {
                     reason: format!(
@@ -309,7 +309,7 @@ impl SqliteTaskLedger {
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(Some(CommittedTaskTransition {
+        Ok(TaskTransitionOutcome::Committed(CommittedTaskTransition {
             event_seq: event_seq as u64,
         }))
     }
@@ -322,17 +322,16 @@ impl WatchdogRepository for SqliteTaskLedger {
         transition: TaskTransition,
         observed_updated_at: u64,
         cutoff: u64,
-    ) -> Result<bool, StorageError> {
-        if transition.from != TaskStatus::Running
-            || transition.to != TaskStatus::Failed
-            || observed_updated_at > cutoff
-        {
-            return Ok(false);
+    ) -> Result<TaskTransitionOutcome, StorageError> {
+        if transition.from != TaskStatus::Running || transition.to != TaskStatus::Failed {
+            return Err(StorageError::PreconditionFailed {
+                reason: "a timeout must transition from Running to Failed".into(),
+            });
         }
-        Ok(self
-            .transition(transition, Some(observed_updated_at))
-            .await?
-            .is_some())
+        if observed_updated_at > cutoff {
+            return Ok(TaskTransitionOutcome::Stale);
+        }
+        self.transition(transition, Some(observed_updated_at)).await
     }
 }
 
@@ -342,11 +341,12 @@ impl TaskRepository for SqliteTaskLedger {
         &self,
         transition: TaskTransition,
     ) -> Result<CommittedTaskTransition, StorageError> {
-        self.transition(transition, None)
-            .await?
-            .ok_or_else(|| StorageError::Corrupt {
+        match self.transition(transition, None).await? {
+            TaskTransitionOutcome::Committed(committed) => Ok(committed),
+            _ => Err(StorageError::Corrupt {
                 reason: "unconditional task transition produced no result".into(),
-            })
+            }),
+        }
     }
 
     async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
