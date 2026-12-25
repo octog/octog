@@ -83,6 +83,25 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
             .await
             .map_err(|error| storage_to_lock(error, keys[0].clone()))?;
 
+        let active_attempt = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM attempts \
+             WHERE id = ? AND task_id = ? AND ended_at IS NULL)",
+        )
+        .bind(attempt_id)
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| busy_as_conflict(error).into_lock(keys[0].clone()))?;
+        if active_attempt != 1 {
+            tx.rollback()
+                .await
+                .map_err(|error| busy_as_conflict(error).into_lock(keys[0].clone()))?;
+            return Err(LockError::AttemptNotActive {
+                task_id: task_id.to_string(),
+                attempt_id: attempt_id.to_string(),
+            });
+        }
+
         sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
             .bind(now as i64)
             .execute(&mut *tx)
@@ -158,6 +177,24 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
         let mut tx = begin_immediate(&self.pool)
             .await
             .map_err(|error| storage_to_lock(error, task_id.to_string()))?;
+        let active_attempt = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM attempts \
+             WHERE id = ? AND task_id = ? AND ended_at IS NULL)",
+        )
+        .bind(attempt_id.as_str())
+        .bind(task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| busy_as_conflict(error).into_lock(task_id.to_string()))?;
+        if active_attempt != 1 {
+            tx.rollback()
+                .await
+                .map_err(|error| busy_as_conflict(error).into_lock(task_id.to_string()))?;
+            return Err(LockError::AttemptNotActive {
+                task_id: task_id.to_string(),
+                attempt_id: attempt_id.to_string(),
+            });
+        }
         let conflicting = sqlx::query_scalar::<_, String>(
             "SELECT key FROM resource_locks \
              WHERE expires_at > ? AND (owner_task_id <> ? OR owner_attempt_id <> ?) \
@@ -403,9 +440,127 @@ mod tests {
             .expect("lease expiry")
     }
 
+    async fn seed_attempt(
+        repository: &SqliteResourceLockRepository,
+        task: &str,
+        attempt: &str,
+        ended_at: Option<i64>,
+    ) {
+        sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
+            .execute(&repository.pool)
+            .await
+            .expect("seed session");
+        sqlx::query(
+            "INSERT OR IGNORE INTO tasks (id, status, updated_at) VALUES (?, 'running', 1)",
+        )
+        .bind(task)
+        .execute(&repository.pool)
+        .await
+        .expect("seed task");
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, session_id, reason, started_at, ended_at) \
+             VALUES (?, ?, 'session', 'initial', 1, ?)",
+        )
+        .bind(attempt)
+        .bind(task)
+        .bind(ended_at)
+        .execute(&repository.pool)
+        .await
+        .expect("seed attempt");
+    }
+
+    #[tokio::test]
+    async fn ended_attempt_cannot_reacquire_after_expiry() {
+        let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt-a", Some(50)).await;
+        sqlx::query(
+            "INSERT INTO resource_locks \
+             (key, owner_task_id, owner_attempt_id, expires_at) \
+             VALUES ('resource', 'task', 'attempt-a', 100)",
+        )
+        .execute(&repository.pool)
+        .await
+        .expect("seed expired lease");
+
+        let result = repository
+            .acquire_all(request_for("task", "attempt-a", &["resource"], 200, 300))
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(LockError::AttemptNotActive {
+                    ref task_id,
+                    ref attempt_id
+                }) if task_id == "task" && attempt_id == "attempt-a"
+            ),
+            "an ended Attempt must not acquire locks, got {result:?}"
+        );
+        assert_eq!(
+            expiry(&repository, "resource").await,
+            100,
+            "a rejected Attempt must not clean up or replace leases"
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_attempt_cannot_renew_an_active_lease() {
+        let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt-a", Some(50)).await;
+        sqlx::query(
+            "INSERT INTO resource_locks \
+             (key, owner_task_id, owner_attempt_id, expires_at) \
+             VALUES ('resource', 'task', 'attempt-a', 500)",
+        )
+        .execute(&repository.pool)
+        .await
+        .expect("seed active lease");
+
+        let result = repository
+            .renew_all(request_for("task", "attempt-a", &["resource"], 100, 600))
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::AttemptNotActive { .. })),
+            "an ended Attempt must not renew locks, got {result:?}"
+        );
+        assert_eq!(expiry(&repository, "resource").await, 500);
+    }
+
+    #[tokio::test]
+    async fn cross_task_attempt_cannot_acquire() {
+        let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task-a", "attempt-a", None).await;
+
+        let result = repository
+            .acquire_all(request_for("task-b", "attempt-a", &["resource"], 0, 300))
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::AttemptNotActive { .. })),
+            "an Attempt owned by another Task must not acquire locks, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nonexistent_attempt_cannot_acquire() {
+        let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "other-attempt", None).await;
+
+        let result = repository
+            .acquire_all(request("task", &["resource"], 300))
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::AttemptNotActive { .. })),
+            "a nonexistent Attempt must not acquire locks, got {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn acquires_sorted_keys_atomically_and_is_idempotent() {
         let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt", None).await;
         let leases = repository
             .acquire_all(request("task", &["b", "a"], 1_000))
             .await
@@ -425,12 +580,16 @@ mod tests {
     #[tokio::test]
     async fn rejects_conflicting_and_invalid_requests() {
         let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "owner", "attempt-owner", None).await;
+        seed_attempt(&repository, "other", "attempt-other", None).await;
         repository
-            .acquire_all(request("owner", &["a"], 1_000))
+            .acquire_all(request_for("owner", "attempt-owner", &["a"], 0, 1_000))
             .await
             .expect("acquire lock");
         assert!(matches!(
-            repository.acquire_all(request("other", &["a"], 1_001)).await,
+            repository
+                .acquire_all(request_for("other", "attempt-other", &["a"], 0, 1_001))
+                .await,
             Err(LockError::Conflict { ref owner, .. }) if owner == "owner"
         ));
         assert!(
@@ -444,6 +603,7 @@ mod tests {
     #[tokio::test]
     async fn renews_and_releases_only_owned_locks() {
         let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt", None).await;
         repository
             .acquire_all(request("task", &["a", "b"], 1_000))
             .await
@@ -473,6 +633,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_lease_cannot_be_renewed() {
         let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt", None).await;
         repository
             .acquire_all(request("task", &["a"], 1))
             .await
@@ -488,6 +649,8 @@ mod tests {
     #[tokio::test]
     async fn a_stale_attempt_cannot_renew_or_release_its_replacements_lock() {
         let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt-a", None).await;
+        seed_attempt(&repository, "task", "attempt-b", None).await;
         repository
             .acquire_all(request_for("task", "attempt-a", &["resource"], 0, 100))
             .await
@@ -503,10 +666,6 @@ mod tests {
             Err(LockError::NotOwner { ref key, .. }) if key == "resource"
         ));
         assert_eq!(expiry(&repository, "resource").await, 200);
-        sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES ('task', 'running', 100)")
-            .execute(&repository.pool)
-            .await
-            .expect("running task");
         assert_eq!(
             repository
                 .release_all_if_status(
@@ -532,6 +691,8 @@ mod tests {
     #[tokio::test]
     async fn renewal_rejects_partial_loss_without_changing_surviving_leases() {
         let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt-a", None).await;
+        seed_attempt(&repository, "task", "attempt-b", None).await;
         repository
             .acquire_all(request_for("task", "attempt-a", &["r1"], 0, 100))
             .await
@@ -557,6 +718,7 @@ mod tests {
     #[tokio::test]
     async fn renewal_updates_the_complete_owned_set() {
         let (repository, _temp) = repository().await;
+        seed_attempt(&repository, "task", "attempt-a", None).await;
         repository
             .acquire_all(request_for("task", "attempt-a", &["r1", "r2"], 0, 100))
             .await
@@ -574,6 +736,8 @@ mod tests {
     async fn renewal_and_takeover_are_serialized_without_a_stale_success() {
         for _ in 0..8 {
             let (repository, _temp) = repository().await;
+            seed_attempt(&repository, "task", "attempt-a", None).await;
+            seed_attempt(&repository, "task", "attempt-b", None).await;
             repository
                 .acquire_all(request_for("task", "attempt-a", &["resource"], 0, 100))
                 .await

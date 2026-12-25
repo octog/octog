@@ -57,6 +57,14 @@ async fn pool() -> (SqlitePool, TempDir) {
     (pool, temp)
 }
 
+fn attempt_for_task(task: &str) -> String {
+    if task == "task" {
+        "attempt".to_string()
+    } else {
+        format!("attempt-{task}")
+    }
+}
+
 async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
     sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
         .execute(pool)
@@ -68,17 +76,11 @@ async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
         .execute(pool)
         .await
         .expect("seed task");
-    // `task` owns the fixed id the canonical binding uses; other tasks get their own.
-    let attempt_id = if task == "task" {
-        "attempt".to_string()
-    } else {
-        format!("attempt-{task}")
-    };
     sqlx::query(
         "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
          VALUES (?, ?, 'session', 'initial', 1)",
     )
-    .bind(attempt_id)
+    .bind(attempt_for_task(task))
     .bind(task)
     .execute(pool)
     .await
@@ -112,7 +114,7 @@ async fn seed_resumable(pool: &SqlitePool) {
 }
 
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
-    lock_request_for_attempt(task, "attempt", keys, expires_at)
+    lock_request_for_attempt(task, &attempt_for_task(task), keys, expires_at)
 }
 
 fn lock_request_for_attempt(

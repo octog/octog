@@ -106,7 +106,12 @@ fn monitor(
     .with_injected_error(error)
 }
 
-async fn repository() -> (SqliteTaskLedger, SqliteResourceLockRepository, TempDir) {
+async fn repository() -> (
+    SqliteTaskLedger,
+    SqliteResourceLockRepository,
+    sqlx::SqlitePool,
+    TempDir,
+) {
     let temp = TempDir::new().expect("temporary directory");
     let pool = open(&temp.path().join("octog.db"))
         .await
@@ -116,9 +121,26 @@ async fn repository() -> (SqliteTaskLedger, SqliteResourceLockRepository, TempDi
         .expect("run migrations");
     (
         SqliteTaskLedger::new(pool.clone()),
-        SqliteResourceLockRepository::new(pool),
+        SqliteResourceLockRepository::new(pool.clone()),
+        pool,
         temp,
     )
+}
+
+async fn seed_attempt(pool: &sqlx::SqlitePool, task: &str, attempt: &str) {
+    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
+        .execute(pool)
+        .await
+        .expect("seed session");
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES (?, ?, 'session', 'initial', 1)",
+    )
+    .bind(attempt)
+    .bind(task)
+    .execute(pool)
+    .await
+    .expect("seed attempt");
 }
 
 fn sensitive_error() -> RuntimeRecentError {
@@ -132,7 +154,7 @@ fn sensitive_error() -> RuntimeRecentError {
 
 #[tokio::test]
 async fn a01_normal_snapshot_is_stable_and_complete() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     let _task = tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("current"),
@@ -178,7 +200,7 @@ async fn a01_normal_snapshot_is_stable_and_complete() {
 
 #[tokio::test]
 async fn a02_error_snapshot_contains_sanitized_recent_error() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     let mut failed = tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("failed-task"),
@@ -221,7 +243,7 @@ async fn a02_error_snapshot_contains_sanitized_recent_error() {
 
 #[tokio::test]
 async fn a03_snapshot_excludes_sensitive_fields() {
-    let (tasks, locks, _temp) = repository().await;
+    let (tasks, locks, pool, _temp) = repository().await;
     tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("task-with-path"),
@@ -230,6 +252,7 @@ async fn a03_snapshot_excludes_sensitive_fields() {
         })
         .await
         .expect("create task");
+    seed_attempt(&pool, "task-with-path", "attempt").await;
     locks
         .acquire_all(ResourceLeaseRequest {
             task_id: TaskId::new("task-with-path"),
@@ -275,7 +298,7 @@ async fn a03_snapshot_excludes_sensitive_fields() {
 
 #[tokio::test]
 async fn a05_snapshot_excludes_expired_leases() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("expired-task"),
@@ -321,7 +344,7 @@ async fn a05_snapshot_excludes_expired_leases() {
 
 #[tokio::test]
 async fn a06_snapshot_selects_only_running_task() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     for (task_id, status) in [
         ("created", TaskStatus::Created),
         ("running", TaskStatus::Running),
@@ -363,7 +386,7 @@ fn a07_storage_corruption_is_not_unavailable() {
 
 #[tokio::test]
 async fn a04_empty_state_is_a_valid_snapshot() {
-    let (tasks, locks, _temp) = repository().await;
+    let (tasks, locks, _pool, _temp) = repository().await;
     let monitor = RuntimeStatusMonitor::new(
         tasks,
         locks,

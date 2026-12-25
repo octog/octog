@@ -2513,7 +2513,7 @@ async fn core_lock_conflict_is_resumable() {
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
             task_id: TaskId::new("other"),
-            attempt_id: AttemptId::new("other-attempt"),
+            attempt_id: AttemptId::new("attempt-other"),
             keys: vec![LOCK_KEY.to_string()],
             now_millis: 9_880_000,
             expires_at_millis: 10_000_000,
@@ -2537,7 +2537,7 @@ async fn core_lock_conflict_is_resumable() {
         "no ticket without the locks"
     );
     SqliteResourceLockRepository::new(harness.pool.clone())
-        .release_all(&TaskId::new("other"), &AttemptId::new("other-attempt"))
+        .release_all(&TaskId::new("other"), &AttemptId::new("attempt-other"))
         .await
         .expect("release");
     SqliteResourceLockRepository::new(harness.pool.clone())
