@@ -72,7 +72,7 @@ fn b01_polly_counts_accepted_declarations_without_starting_the_service() {
         "cross-review",
         "fanout",
         "investigate",
-        "8 YAML files, 3 SKILL.md files",
+        "3 YAML files, 3 SKILL.md files",
     ] {
         assert!(out.contains(expected), "{expected} missing from {out}");
     }
@@ -83,7 +83,7 @@ fn b01_polly_counts_accepted_declarations_without_starting_the_service() {
         }
     }
     assert_eq!(out.matches("(binary-missing)").count(), 3, "{out}");
-    assert_eq!(out.matches("(no-upstream-bridge)").count(), 5, "{out}");
+    assert_eq!(out.matches("(no-upstream-bridge)").count(), 0, "{out}");
     assert!(!tmp.path().join("data").exists());
 }
 

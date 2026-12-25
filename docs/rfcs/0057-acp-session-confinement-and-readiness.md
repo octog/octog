@@ -54,7 +54,7 @@ shell）。在 P23-C head 上 adapter 三件都没做：`SessionOptions` 没有�
 
 第 3 步被拒、或桥不通告该方法，就绪为 `false`，类别 `mode-unsupported`。桥无法应用第 1–2 步的隔离，
 类别为 `isolation-unsupported`。若该 harness 是 brain 候选且"参考级说明 → brain 约束探针"尚未通过，
-类别为 `attestation-failed`。brain 自身的 harness 不在 7 个 `configured_harnesses` 键里；brain 不就绪时
+类别为 `attestation-failed`。brain 自身的 harness 不在 2 个 `configured_harnesses` 键里；brain 不就绪时
 `octog run` 立即失败，并给出桥 id 与类别。worker harness 失败则不可选；仅当 brain 就绪且至少一个 worker
 harness 仍可选时 run 继续。
 

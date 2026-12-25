@@ -162,8 +162,6 @@ pub(super) fn validate_agent_directory(
                 };
                 (Some(harness.id), status)
             }
-            // Conditional aliases are valid declarations even without a local bridge.
-            Resolution::Unresolved(UnresolvedReason::NoUpstreamBridge) => (None, missing),
             Resolution::Unresolved(UnresolvedReason::UnknownName) => {
                 errors.push(format!(
                     "{}: executor.config.harness: unknown harness {key:?}",
