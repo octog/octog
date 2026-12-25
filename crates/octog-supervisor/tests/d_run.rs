@@ -296,12 +296,14 @@ async fn d06_cancel_kills_child_tree_within_bound() {
     let env = repo.environment();
     drop(port);
     let cancel = CancellationToken::new();
-    let started = Instant::now();
-    let (outcome, ()) = tokio::join!(supervise_with(&config, &env, &cancel), async {
+    // Startup has its own bound. Measure cancellation from the signal itself.
+    let (outcome, cancelled_at) = tokio::join!(supervise_with(&config, &env, &cancel), async {
         common::wait_for_file(&pidfile).await;
+        let now = Instant::now();
         cancel.cancel();
+        now
     });
-    let elapsed = started.elapsed();
+    let elapsed = cancelled_at.elapsed();
     assert_eq!(reason(&outcome), StopReason::Cancelled);
     assert_eq!(outcome.exit_code, run::EXIT_CANCELLED);
     assert!(elapsed < Duration::from_secs(10), "bounded: {elapsed:?}");
