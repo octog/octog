@@ -5,12 +5,8 @@
 
 mod common;
 
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use octog_supervisor::adapters::process::TokioProcessRunner;
 use octog_supervisor::contracts::{Child, ProcessRunner, SpawnRequest};
@@ -44,7 +40,6 @@ fn spawn(scenario: &str, argument: &str, extra: &[&str]) -> (Box<dyn Child>, Pat
     (child, pidfile)
 }
 
-#[cfg(unix)]
 async fn wait_for_file(path: &Path) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -54,6 +49,24 @@ async fn wait_for_file(path: &Path) -> Vec<u8> {
             _ => tokio::time::sleep(Duration::from_millis(20)).await,
         }
     }
+}
+
+/// An already exited leader cannot expose a taskkill helper that fails at startup.
+#[cfg(windows)]
+#[tokio::test]
+async fn kill_tree_reaps_a_live_windows_child() {
+    let (mut child, pidfile) = spawn("hang", "", &[]);
+    let pid = child.id();
+    let started = wait_for_file(&pidfile).await;
+    let _ = std::fs::remove_file(pidfile);
+    assert_eq!(started, pid.to_string().as_bytes());
+    assert!(common::process_alive(pid));
+
+    child
+        .kill_tree(Duration::from_secs(10))
+        .await
+        .expect("taskkill must stop the running child within the bound");
+    assert!(!common::process_alive(pid));
 }
 
 /// The reaped leader is not the tree: a descendant that ignores `TERM` must be killed too.
