@@ -112,9 +112,20 @@ async fn seed_resumable(pool: &SqlitePool) {
 }
 
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
+    lock_request_for_attempt(task, "attempt", keys, expires_at)
+}
+
+fn lock_request_for_attempt(
+    task: &str,
+    attempt: &str,
+    keys: &[&str],
+    expires_at: u64,
+) -> ResourceLeaseRequest {
     ResourceLeaseRequest {
         task_id: TaskId::new(task),
+        attempt_id: AttemptId::new(attempt),
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
+        now_millis: expires_at.saturating_sub(120_000),
         expires_at_millis: expires_at,
     }
 }
@@ -456,7 +467,12 @@ async fn a01_running_task_enters_waiting_with_approval_revocation_locks_event_an
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", TaskStatus::Running).await;
     SqliteResourceLockRepository::new(pool.clone())
-        .acquire_all(lock_request("task", &["a", "b"], 120_000))
+        .acquire_all(lock_request_for_attempt(
+            "task",
+            "attempt",
+            &["a", "b"],
+            120_000,
+        ))
         .await
         .expect("acquire locks");
     let gate = ApprovalControl::new(
@@ -1703,15 +1719,18 @@ impl ResourceLockRepository for ParkingLocks {
 
     async fn renew_all(
         &self,
-        task_id: &TaskId,
-        expires_at_millis: u64,
+        request: ResourceLeaseRequest,
     ) -> Result<Vec<ResourceLease>, LockError> {
         SqliteResourceLockRepository::new(self.pool.clone())
-            .renew_all(task_id, expires_at_millis)
+            .renew_all(request)
             .await
     }
 
-    async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError> {
+    async fn release_all(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+    ) -> Result<usize, LockError> {
         if self.fail_release.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(LockError::NotOwner {
                 task_id: task_id.to_string(),
@@ -1719,13 +1738,14 @@ impl ResourceLockRepository for ParkingLocks {
             });
         }
         SqliteResourceLockRepository::new(self.pool.clone())
-            .release_all(task_id)
+            .release_all(task_id, attempt_id)
             .await
     }
 
     async fn release_all_if_status(
         &self,
         task_id: &TaskId,
+        attempt_id: &AttemptId,
         statuses: &[TaskStatus],
     ) -> Result<usize, LockError> {
         // Same injection as `release_all`; the fence itself is the real repository's.
@@ -1736,7 +1756,7 @@ impl ResourceLockRepository for ParkingLocks {
             });
         }
         SqliteResourceLockRepository::new(self.pool.clone())
-            .release_all_if_status(task_id, statuses)
+            .release_all_if_status(task_id, attempt_id, statuses)
             .await
     }
     async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
@@ -1863,6 +1883,7 @@ async fn a06_cancelled_lock_wait_leaves_leases_the_task_already_held_untouched()
     let result = ResourceArbiter::new(locks, ResourceLockPolicy::default())
         .acquire_with_wait(
             TaskId::new("task"),
+            AttemptId::new("attempt"),
             vec!["wanted".to_string()],
             NOW,
             60_000,

@@ -374,11 +374,13 @@ async fn a04_runtime_status_is_a_sanitized_snapshot() {
     SqliteResourceLockRepository::new(pool.clone())
         .acquire_all(ResourceLeaseRequest {
             task_id: octog::contracts::models::TaskId::new(task_id),
+            attempt_id: octog::contracts::models::AttemptId::new("attempt"),
             keys: vec![
                 private_path.to_string(),
                 credential_like.to_string(),
                 prompt_like.to_string(),
             ],
+            now_millis: 4_102_444_680_000,
             expires_at_millis: 4_102_444_800_000,
         })
         .await
@@ -438,7 +440,8 @@ async fn a04b_expired_leases_are_not_reported_as_held() {
         .await
         .expect("open SQLite");
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES (?1, 'task-expired', ?2)",
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) \
+         VALUES (?1, 'task-expired', 'attempt', ?2)",
     )
     .bind("D:/expired/worktree")
     .bind(1_i64)

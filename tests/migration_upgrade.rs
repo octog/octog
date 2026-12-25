@@ -152,6 +152,13 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .execute(&pool)
     .await
     .expect("legacy evolution rows");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, expires_at)
+         VALUES ('shared', 'legacy-a', 999999), ('shared', 'legacy-b', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect("ambiguous legacy lock owners");
 
     assert_eq!(
         migration_delta_after_second_run(&pool)
@@ -197,6 +204,25 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
             .await
             .expect("preserved audit row");
     assert_eq!(audit, (41, "skill".to_string()));
+    let legacy_locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_locks")
+        .fetch_one(&pool)
+        .await
+        .expect("legacy locks are invalidated");
+    assert_eq!(legacy_locks, 0);
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
+         VALUES ('shared', 'task', 'attempt-a', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect("first Attempt owner");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
+         VALUES ('shared', 'task', 'attempt-b', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("one resource has only one owner row");
     let foreign_key_violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await

@@ -13,7 +13,7 @@ use octog::adapters::storage::sqlite::{
 };
 use octog::contracts::errors::LockError;
 use octog::contracts::errors::StorageError;
-use octog::contracts::models::{TaskId, TaskStatus};
+use octog::contracts::models::{AttemptId, TaskId, TaskStatus};
 use octog::contracts::monitoring::{
     ResourceLeaseStatus, RuntimeQueueSummary, RuntimeRecentError, RuntimeSnapshotError,
 };
@@ -41,24 +41,28 @@ impl ResourceLockRepository for MemoryLocks {
 
     async fn renew_all(
         &self,
-        _task_id: &TaskId,
-        _expires_at_millis: u64,
+        _request: ResourceLeaseRequest,
     ) -> Result<Vec<ResourceLease>, LockError> {
         Ok(Vec::new())
     }
 
-    async fn release_all(&self, _task_id: &TaskId) -> Result<usize, LockError> {
+    async fn release_all(
+        &self,
+        _task_id: &TaskId,
+        _attempt_id: &AttemptId,
+    ) -> Result<usize, LockError> {
         Ok(0)
     }
 
     async fn release_all_if_status(
         &self,
         task_id: &TaskId,
+        attempt_id: &AttemptId,
         _statuses: &[TaskStatus],
     ) -> Result<usize, LockError> {
         // This double keeps no Task state, so there is nothing to fence: the
         // unconditional release is the whole behaviour it models.
-        self.release_all(task_id).await
+        self.release_all(task_id, attempt_id).await
     }
     async fn active_leases(
         &self,
@@ -229,7 +233,9 @@ async fn a03_snapshot_excludes_sensitive_fields() {
     locks
         .acquire_all(ResourceLeaseRequest {
             task_id: TaskId::new("task-with-path"),
+            attempt_id: AttemptId::new("attempt"),
             keys: vec!["D:/private/worktree".to_string()],
+            now_millis: 0,
             expires_at_millis: 10,
         })
         .await
@@ -241,6 +247,7 @@ async fn a03_snapshot_excludes_sensitive_fields() {
             leases: vec![ResourceLeaseStatus {
                 key: "D:/private/worktree".to_string(),
                 owner_task_id: "task-with-path".to_string(),
+                owner_attempt_id: "attempt".to_string(),
                 expires_at_millis: 10,
             }],
         },
@@ -285,11 +292,13 @@ async fn a05_snapshot_excludes_expired_leases() {
                 ResourceLeaseStatus {
                     key: "expired".to_string(),
                     owner_task_id: "expired-task".to_string(),
+                    owner_attempt_id: "attempt".to_string(),
                     expires_at_millis: 9,
                 },
                 ResourceLeaseStatus {
                     key: "active".to_string(),
                     owner_task_id: "expired-task".to_string(),
+                    owner_attempt_id: "attempt".to_string(),
                     expires_at_millis: 11,
                 },
             ],

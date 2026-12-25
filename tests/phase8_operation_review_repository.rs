@@ -11,7 +11,7 @@ use octog::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRe
 use octog::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use octog::contracts::errors::{OperationReviewError, StorageError};
 use octog::contracts::models::{
-    OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
+    AttemptId, OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
     OperationReviewStatus, TaskId, TaskStatus,
 };
 use octog::contracts::ports::{
@@ -235,8 +235,8 @@ async fn seed_resources(pool: &SqlitePool) {
     .await
     .expect("seed sandbox ticket");
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) \
-                 VALUES ('resource', ?, 40_000)",
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) \
+                 VALUES ('resource', ?, 'attempt', 40_000)",
     )
     .bind(TASK_ID)
     .execute(pool)
@@ -419,7 +419,9 @@ async fn c02_confirmed_success_allows_scheduler_resource_reacquisition() {
     let lease = SqliteResourceLockRepository::new(pool.clone())
         .acquire_all(ResourceLeaseRequest {
             task_id: TaskId::new(TASK_ID),
+            attempt_id: AttemptId::new("attempt"),
             keys: vec!["resource".to_string()],
+            now_millis: 0,
             expires_at_millis: 50_000,
         })
         .await

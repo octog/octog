@@ -1046,9 +1046,9 @@ SQLite 表：
 
 ```sql
 CREATE TABLE resource_locks (
-    resource_key TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    acquired_at INTEGER NOT NULL,
+    key TEXT PRIMARY KEY,
+    owner_task_id TEXT NOT NULL,
+    owner_attempt_id TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 );
 ```
@@ -1058,8 +1058,11 @@ CREATE TABLE resource_locks (
 - TTL。
 - 续期。
 - 主动释放。
-- `release_all(task_id)`。
+- `release_all(task_id, attempt_id)`。
 - 过期锁清理。
+
+锁所有权属于 Task 的一次 Attempt，而不是整个 Task。`AttemptId` 就是所有权代次；同一 Task 的新
+Attempt 与旧 Attempt 是不同所有者。只有同一 Attempt 重复获取才是幂等操作。
 
 默认参数：
 
@@ -1087,9 +1090,9 @@ CREATE TABLE resource_locks (
 
 1. 清理过期锁。
 2. 检查所有目标资源键。
-3. 任意资源已被其他 Task 持有时，整体返回冲突，不得留下部分锁。
+3. 任意资源已被其他 Attempt 持有时，整体返回冲突，不得留下部分锁。
 4. 全部可用时，一次性插入所有锁。
-5. 对同一 Task 重复获取时，定义幂等语义。
+5. 对同一 Attempt 重复获取时，定义幂等语义。
 6. 对已有锁的续期或重新获取，必须验证锁所有权。
 
 SQLite WAL 不代表多写者并发。仍需考虑 SQLite 单写者特征、`busy_timeout` 和事务竞争。
@@ -1097,7 +1100,7 @@ SQLite WAL 不代表多写者并发。仍需考虑 SQLite 单写者特征、`bus
 锁表索引：
 
 ```sql
-CREATE INDEX idx_resource_locks_task ON resource_locks(task_id);
+CREATE INDEX idx_resource_locks_owner ON resource_locks(owner_task_id, owner_attempt_id);
 CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
 ```
 
@@ -1115,32 +1118,33 @@ sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
     .await?;
 
 // 2. 查询已存在的持有者。
-let rows = sqlx::query_as::<_, (String, String)>(
-    "SELECT resource_key, task_id
+let rows = sqlx::query_as::<_, (String, String, String)>(
+    "SELECT key, owner_task_id, owner_attempt_id
      FROM resource_locks
-     WHERE resource_key IN (SELECT value FROM json_each(?))",
+     WHERE key IN (SELECT value FROM json_each(?))",
 )
 .bind(serde_json::to_string(&keys)?)
 .fetch_all(&mut *tx)
 .await?;
 
-// 3. 任一目标键被其他 Task 占用，整体回滚。
-if rows.iter().any(|(_, owner)| owner != task_id) {
+// 3. 任一目标键被其他 Attempt 占用，整体回滚。
+if rows.iter().any(|(_, owner, attempt)| owner != task_id || attempt != attempt_id) {
     tx.rollback().await?;
     return Err(LockError::Conflict { /* 被占用的键 */ });
 }
 
-// 4. 全部可用：新增键归属当前 Task，已有键只刷新租约。
+// 4. 全部可用：新增键归属当前 Attempt，已有键只刷新租约。
 for key in keys {
     sqlx::query(
-        "INSERT INTO resource_locks (resource_key, task_id, acquired_at, expires_at)
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
          VALUES (?, ?, ?, ?)
-         ON CONFLICT(resource_key) DO UPDATE SET expires_at = excluded.expires_at
-         WHERE resource_locks.task_id = excluded.task_id",
+         ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at
+         WHERE resource_locks.owner_task_id = excluded.owner_task_id
+           AND resource_locks.owner_attempt_id = excluded.owner_attempt_id",
     )
     .bind(key.as_str())
     .bind(task_id.as_str())
-    .bind(now)
+    .bind(attempt_id.as_str())
     .bind(expires_at)
     .execute(&mut *tx)
     .await?;
@@ -1151,14 +1155,16 @@ tx.commit().await?;
 
 要点：
 
-- `ON CONFLICT ... WHERE resource_locks.task_id = excluded.task_id` 是关键：所有权不匹配时不更新任何行，而前一步已经拦下这种情况；即使判断有遗漏，这里也不会静默抢走别人的锁。
-- 释放锁与续期必须带 `AND task_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
+- `ON CONFLICT ... WHERE` 同时匹配 Task 与 Attempt 是关键：所有权不匹配时不更新任何行，而前一步已经拦下这种情况；即使判断有遗漏，这里也不会静默抢走别人的锁。
+- 释放锁与续期必须带 `AND owner_task_id = ? AND owner_attempt_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
 - 不要在 `SELECT` 之后依赖 `busy_timeout` 兜住写锁升级；`IMMEDIATE` 才是正确做法。
 
 ### 9.4 租约续期
 
 - 任务执行期间定期续期。
-- 续期必须验证 Task 对锁的所有权。
+- 续期必须验证 Attempt 对完整预期资源集合的所有权；部分丢失、被其他 Attempt 接管或缺失任一键都使整个续期失败，不得只续期剩余子集。
+- 续期只在原租约仍有效时允许。租约已过期但尚未被接管时返回 `LeaseExpired`；已被接管或所有权缺失时返回 `NotOwner`。过期后不得由旧 Attempt 续期复活，只能由后续符合条件的执行重新获取。
+- 所有权检查与完整集合续期必须在同一个 `BEGIN IMMEDIATE` 事务内完成。
 - 续期失败后，Task 不得继续发起新的副作用操作。
 - 必须取消或停止当前可安全停止的执行流程。
 - 不得仅依靠 TTL 过期后自动恢复任务。

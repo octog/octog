@@ -122,8 +122,9 @@ impl ApprovalRepository for SqliteApprovalRepository {
                 .await
                 .map_err(busy_as_conflict)?;
         }
-        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ? AND owner_attempt_id = ?")
             .bind(task_id)
+            .bind(approval.attempt_id.as_str())
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;

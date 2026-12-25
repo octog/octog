@@ -59,7 +59,9 @@ async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
     ResourceLeaseRequest {
         task_id: TaskId::new(task),
+        attempt_id: AttemptId::new("attempt"),
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
+        now_millis: expires_at.saturating_sub(120_000),
         expires_at_millis: expires_at,
     }
 }
@@ -118,11 +120,11 @@ async fn a05_renewal_failure_reports_lost_ownership() {
         .await
         .expect("acquire lock");
     locks
-        .release_all(&TaskId::new("task"))
+        .release_all(&TaskId::new("task"), &AttemptId::new("attempt"))
         .await
         .expect("release");
     assert!(matches!(
-        locks.renew_all(&TaskId::new("task"), 120_001).await,
+        locks.renew_all(lock_request("task", &["a"], 120_001)).await,
         Err(LockError::NotOwner { .. })
     ));
 }
@@ -426,6 +428,7 @@ async fn a11_cancelled_wait_releases_nothing_and_returns_a_cancellation_marker()
     let result = manager
         .acquire_with_wait(
             TaskId::new("task"),
+            AttemptId::new("attempt"),
             vec!["resource".to_string()],
             0,
             60_000,
@@ -523,7 +526,10 @@ async fn a16_100_tasks_compete_for_10_resources_without_partial_leases() {
                     .await
                     .is_ok()
                 {
-                    let held = locks.release_all(&task_id).await.expect("release locks");
+                    let held = locks
+                        .release_all(&task_id, &AttemptId::new("attempt"))
+                        .await
+                        .expect("release locks");
                     assert_eq!(held, 1);
                     return;
                 }
