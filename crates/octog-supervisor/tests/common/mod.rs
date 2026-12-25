@@ -250,6 +250,20 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// Wait for the child to publish its pid before signalling it.
+pub async fn wait_for_file(path: &Path) -> Vec<u8> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => return bytes,
+            _ if Instant::now() >= deadline => panic!("{} was never written", path.display()),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
 /// The pid a fake child wrote to its pid file.
 pub fn pid_from(path: &Path) -> u32 {
     std::fs::read_to_string(path)

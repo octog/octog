@@ -211,6 +211,10 @@ supervisor:
   `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` must be explicitly listed in `child_env`.
   `OCTOG_SUPERVISOR_*` is never forwarded. The Windows default table additionally contains
   `SystemRoot` (required by Winsock; see the RFC revision).
+- Keep `SystemRoot` available to the Supervisor on Windows. Its `taskkill /T /F` helper
+  receives only `PATH` and `SystemRoot` from the Supervisor, independently of `child_env`.
+  Without `SystemRoot`, the helper can fail to load a system module and leave the child running.
+  If termination cannot be confirmed, rollback stops before reset with `ChildNotStopped` (exit 21).
 - Startup preflight: the checkout must be under the managed root and
   `git rev-parse --show-toplevel` must equal the checkout; otherwise exit code 2. When `bind` does
   not equal the `OCTOG_SERVICE_BIND` forwarded to the child, the exit code is also 2 (RFC 0269 §4b).

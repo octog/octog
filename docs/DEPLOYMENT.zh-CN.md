@@ -177,6 +177,10 @@ supervisor:
 - 子进程以 `env_clear()` 启动，只收到 `child_env` 列出的变量（值取自 Supervisor 自己的环境）与
   `OCTOG_BOOT_ID`；被 `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` 命名的变量必须显式列入
   `child_env`。`OCTOG_SUPERVISOR_*` 永不转发。Windows 默认表额外含 `SystemRoot`（Winsock 需要，见 RFC 修订）。
+- 在 Windows 上，请为 Supervisor 保留 `SystemRoot`。它启动的 `taskkill /T /F` 只从 Supervisor
+  继承 `PATH` 和 `SystemRoot`，与 `child_env` 的配置无关。缺少 `SystemRoot` 时，辅助进程可能无法
+  加载系统模块，导致子进程继续运行。若无法确认进程已终止，回退会在 reset 之前停止，
+  原因为 `ChildNotStopped`（退出码 21）。
 - 启动预检：检出必须位于受管根之下且 `git rev-parse --show-toplevel` 等于检出，否则退出码 2；
   `bind` 不等于转发给子进程的 `OCTOG_SERVICE_BIND` 时同样退出码 2（RFC 0269 §4b）。
   `run` 进行中**不支持并发编辑受管检出**。
