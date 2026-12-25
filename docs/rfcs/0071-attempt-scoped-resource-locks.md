@@ -1,8 +1,16 @@
-# RFC 0070：Attempt 级资源锁所有权
+---
+title: "RFC 0071：Attempt 级资源锁所有权"
+description: "RFC 定义资源锁按 Attempt 隔离的所有权、续期、释放、迁移与升级契约。"
+---
 
-- Issue：[octog/octog#70](https://github.com/octog/octog/issues/70)
-- 状态：随本次改动实现
-- 批准：用户于 2026-12-25 指示“ok. just do it now.”，接受所提出的过期租约与 Attempt 所有权契约
+简体中文 | [English](0071-attempt-scoped-resource-locks.en.md)
+
+- Proposal Name: `attempt_scoped_resource_locks`
+- Start Date: 2026-12-25
+- RFC PR: [octog/octog#71](https://github.com/octog/octog/pull/71)
+- Tracking Issue: [octog/octog#70](https://github.com/octog/octog/issues/70)
+
+# RFC 0071：Attempt 级资源锁所有权
 
 ## 问题
 
@@ -15,6 +23,9 @@ Attempt 无法区分。续期可以复活过期行，旧 Attempt 也可以续期
 `AttemptId` 就是所有权代次，不引入独立计数器。获取、续期、释放、带状态栅栏的释放和持有键查询
 都携带 Task 与 Attempt 身份。只有同一 Attempt 的重复获取是幂等操作；只要前一个租约仍有效，
 不同 Attempt 就会冲突，即使它们属于同一 Task。
+
+获取与续期必须在同一个写事务中确认 Attempt 存在、属于请求中的 Task 且 `ended_at IS NULL`。
+已结束、跨 Task 或不存在的 Attempt 以 `AttemptNotActive` 拒绝，且不得清理或替换现有租约。
 
 `ResourceLeaseRequest` 显式携带 `now_millis`。同一个请求为 `renew_all` 提供完整的预期键集合。
 续期在一个 `BEGIN IMMEDIATE` 事务中执行：
@@ -42,6 +53,7 @@ Attempt 无法区分。续期可以复活过期行，旧 Attempt 也可以续期
 
 ## 验证
 
-回归覆盖过期但未接管的续期、同 Task 接管、旧 Attempt 续期与释放、部分所有权丢失且不发生部分续期、
-完整集合续期，以及续期与获取竞争后只有一个最终所有者。迁移测试构造含义不明的旧所有者，验证其
-被清除以及新的单资源约束。现有审批、Operation-review、父任务等待、监控和恢复套件保护生命周期行为。
+回归覆盖已结束、跨 Task 和不存在 Attempt 的获取拒绝、已结束 Attempt 的续期拒绝、过期但未接管的续期、
+同 Task 接管、旧 Attempt 续期与释放、部分所有权丢失且不发生部分续期、完整集合续期，以及续期与获取
+竞争后只有一个最终所有者。迁移测试构造含义不明的旧所有者，验证其被清除以及新的单资源约束。现有
+审批、Operation-review、父任务等待、监控和恢复套件保护生命周期行为。

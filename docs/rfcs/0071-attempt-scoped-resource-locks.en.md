@@ -1,9 +1,16 @@
-# RFC 0070: Attempt-scoped Resource Lock Ownership
+---
+title: "RFC 0071: Attempt-scoped Resource Lock Ownership"
+description: "RFC defining Attempt-scoped resource-lock ownership, renewal, release, migration and upgrade contracts."
+---
 
-- Issue: [octog/octog#70](https://github.com/octog/octog/issues/70)
-- Status: Implemented with this change
-- Approval: User instruction “ok. just do it now.” on 2026-12-25, accepting the proposed
-  expired-lease and Attempt-ownership contract
+English | [简体中文](0071-attempt-scoped-resource-locks.md)
+
+- Proposal Name: `attempt_scoped_resource_locks`
+- Start Date: 2026-12-25
+- RFC PR: [octog/octog#71](https://github.com/octog/octog/pull/71)
+- Tracking Issue: [octog/octog#70](https://github.com/octog/octog/issues/70)
+
+# RFC 0071: Attempt-scoped Resource Lock Ownership
 
 ## Problem
 
@@ -18,6 +25,10 @@ expected resource set and current time, so full-set ownership and expiration cou
 release, fenced release and held-key checks carry both Task and Attempt identities. Reacquisition
 is idempotent only for the same Attempt. A different Attempt conflicts while its predecessor's
 lease remains active, including when both Attempts belong to one Task.
+
+Acquisition and renewal must confirm in the same write transaction that the Attempt exists,
+belongs to the requested Task, and has `ended_at IS NULL`. An ended, cross-Task or nonexistent
+Attempt is rejected with `AttemptNotActive` and must not clean up or replace existing leases.
 
 `ResourceLeaseRequest` carries `now_millis` explicitly. The same request supplies the complete
 expected key set to `renew_all`. In one `BEGIN IMMEDIATE` transaction, renewal:
@@ -51,8 +62,9 @@ scheduling must reacquire required locks. `DataDirLease`, `boot_id`, Dispatch fe
 
 ## Verification
 
-Regression coverage includes expired-without-takeover renewal, same-Task takeover, stale renewal
-and release, partial ownership loss without partial renewal, successful full-set renewal, and
+Regression coverage includes rejection of ended, cross-Task and nonexistent Attempts, rejection of
+ended-Attempt renewal, expired-without-takeover renewal, same-Task takeover, stale renewal and
+release, partial ownership loss without partial renewal, successful full-set renewal, and
 concurrent renewal/acquisition with one final owner. Migration coverage seeds ambiguous legacy
 owners, proves their removal and checks the new single-resource constraint. Existing approval,
 Operation-review, parent-wait, monitoring and recovery suites protect lifecycle behavior.
