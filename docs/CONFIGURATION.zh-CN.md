@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | 主服务环境变量 | `OCTOG_*` | 由 `src/bootstrap/config.rs` 的 `Config::from_env` 加载 |
 | Signal / Notification Policy / Evolution | `OCTOG_SIGNAL_SOURCES_FILE` 指向的 YAML | 按单个严格 YAML 文档解析；未知键、缺失键或类型错误在启动前拒绝 |
-| Supervisor | `octog-supervisor run|anchor --config <file>` | 严格的 `key = value` 表；只允许整行 `#` / `;` 注释 |
+| Supervisor | `octog-supervisor run|anchor --config <file>` | 一份严格 YAML 文档：顶层为 `supervisor` 映射，可选 `probe` 子映射；不提供 TOML 兼容层 |
 
 示例模板见 [config/octog.example.env](../config/octog.example.env)。仓库不提供完整生产配置；
 没有认证和 TLS，不要把服务暴露到公网。

@@ -1947,7 +1947,7 @@ Docker Sandbox Adapter；其他任何路径都不得装配或自动选择它。
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
 | Controlled Evolution | 现有 Worktree / Docker Sandbox / approval contracts | Phase 21（Skill/Tool/Core；不新增依赖；Tool 经既有 Docker `Sandbox` Port 验证；默认不允许 Core 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
-| Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（仅用于 Adapter 解析 Agent 声明目录；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC 0006） |
+| Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（统一配置解析器：用于 Adapter 解析 Agent 声明目录、操作者设置文件与 Supervisor `--config`；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC 0006 与 RFC 0269 §4b） |
 | Evaluation Harness | 现有 Tokio / serde / serde_json / sha2 能力 | Phase 24（仅 `tools/octog-eval` dev-only 工具 crate；不新增产品依赖、生产接口或运行模式；契约见 RFC 0015） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。

@@ -6,6 +6,12 @@
 
 ### Changed
 
+- **配置文件统一为严格 YAML**（RFC 0269 §4b 实施期修订）。破坏性变更：操作者设置文件与
+  `octog-supervisor run | anchor --config <file>` 都只接受 YAML；设置解析入口由 `*_from_toml`
+  改为 `*_from_yaml`，Supervisor 配置改为 `supervisor:` 映射与可选 `probe:` 子映射。不提供 TOML
+  兼容层；已有部署必须迁移文件内容。Supervisor 的 R1 依赖白名单仅增加与根包同一精确版本的
+  `yaml_serde =0.10.7`，并由 `v72_supervisor_yaml_serde_allowed` /
+  `v73_supervisor_unlisted_dep_denied` 固定边界。
 - 仓库与产品统一更名为 **octog**（RFC 0293）。破坏性变更：根包 / 库 / 二进制 `nature` → `octog`，crate 与二进制
   `nature-supervisor` → `octog-supervisor`，门禁二进制 `nature-archcheck` → `octog-archcheck`，环境变量前缀
   `NATURE_` → `OCTOG_`，默认数据目录 `~/.nature/workspace` → `~/.octog/workspace`，

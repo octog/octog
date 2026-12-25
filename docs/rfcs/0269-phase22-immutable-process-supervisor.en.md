@@ -104,7 +104,8 @@ Three open risks without this contract:
   database.
 - No automatic merge, no automatic anchor writing, no multi-step rollback (back to "the previous
   stable", not "any point in history").
-- No new dependencies; nothing beyond Phase 22.
+- No new dependencies beyond `yaml_serde`; nothing beyond Phase 22. The parser is the same exact
+  pin the root package uses (`=0.10.7`); see the §4b implementation-time amendment.
 
 # Detailed design
 
@@ -141,9 +142,9 @@ Three open risks without this contract:
 
 | Parameter | Key | Default | Meaning |
 |---|---|---|---|
-| Deadline | `[supervisor.probe] deadline_millis` | 60000 | Total budget from spawn to giving up |
-| Interval | `[supervisor.probe] interval_millis` | 500 | Wait between two probes |
-| Per-request timeout | `[supervisor.probe] request_timeout_millis` | 2000 | Upper bound of one HTTP request |
+| Deadline | `probe.deadline_millis` | 60000 | Total budget from spawn to giving up |
+| Interval | `probe.interval_millis` | 500 | Wait between two probes |
+| Per-request timeout | `probe.request_timeout_millis` | 2000 | Upper bound of one HTTP request |
 
 The probe URL is `http://<bind host:port>/healthz`; `bind` comes from the Supervisor's own
 configuration and must equal the `service.bind` the child is configured with (the Supervisor checks
@@ -224,11 +225,23 @@ pre-spawn port pre-check is a second, exit-code-independent trigger of `PortOccu
 **acquisition mechanism** is out of this RFC's scope; it is delivered by P22-B together with
 octog-core's startup pre-check.
 
-### 4b. `[supervisor]` configuration
+### 4b. `supervisor` configuration
 
-The configuration is a strict table (same policy as `[[evolution]]`): an unknown key, a missing
-required key or a type mismatch → the Supervisor fails at startup with `ConfigError` and never
-spawns the child.
+The configuration is one strict YAML document (the same format and policy as the operator settings
+file): an unknown key, a missing required key or a type mismatch → the Supervisor fails at startup
+with `ConfigError` and never spawns the child.
+
+> **Implementation-time amendment (2026-12-24, YAML unification)**: this section originally used a
+> hand-written `key = value` text parser. After octog unified configuration on YAML, the Supervisor's
+> `--config` also became strict YAML: keys under the `supervisor:` mapping are scalars, while keys
+> under its `probe:` sub-mapping are read as `probe.<key>`. The §11 R1 allow-list correspondingly
+> gains `yaml_serde` (the same exact version as the root package, `=0.10.7`), and the fixtures
+> `v72_supervisor_yaml_serde_allowed` / `v73_supervisor_unlisted_dep_denied` pin that the allow-list
+> gained only this crate. Parsing is pure text work and lives in `src/domain/config.rs` (`contracts/`
+> names no external crate). Diagnostic semantics are unchanged: only a key or section name appears,
+> never a configuration value; the YAML parser's own message is never surfaced because it can echo
+> document content. The Non-goals statement "no new dependencies" is therefore amended to "no new
+> dependencies beyond `yaml_serde`". No TOML compatibility layer is provided.
 
 | Key | Required | Default | Meaning |
 |---|---|---|---|
@@ -239,7 +252,20 @@ spawns the child.
 | `bind` | yes | — | Base of the health-probe URL, e.g. `127.0.0.1:8080`; must equal the `service.bind` the child is configured with |
 | `rebuild_command` | no | `cargo build --locked --release -p octog-core` | Rebuild command run inside the managed checkout after a rollback |
 | `rebuild_timeout_millis` | no | `1800000` | Rebuild timeout |
-| `[supervisor.probe] deadline_millis` / `interval_millis` / `request_timeout_millis` | no | `60000` / `500` / `2000` | Probe budget of §2 |
+| `probe.deadline_millis` / `interval_millis` / `request_timeout_millis` | no | `60000` / `500` / `2000` | Probe budget of §2 |
+
+```yaml
+supervisor:
+  managed_root: 'D:\octog'
+  checkout: 'D:\octog\src'
+  child_command: 'D:\octog\target\release\octog.exe'
+  bind: '127.0.0.1:8080'
+  rebuild_timeout_millis: 1800000
+  probe:
+    deadline_millis: 60000
+```
+
+Use single quotes for Windows paths: double-quoted strings interpret backslash escapes.
 
 The default `child_env` allow-list is exactly the set of variables octog-core's
 `Config::from_env()` (`crates/octog-core/src/bootstrap/config.rs`) reads, listed one by one:
@@ -347,7 +373,7 @@ Once eligibility holds, the following runs in a fixed order; any failure → `St
    runs**, and operators must not modify it during `run`. **Never** run `git clean`, and **never**
    run a Git write operation on any repository other than the managed checkout.
 3. Exactly one rebuild: run the build command inside the managed checkout with the environment
-   `OCTOG_COMMIT=<anchor.commit>` (`[supervisor] rebuild_command`, default
+   `OCTOG_COMMIT=<anchor.commit>` (`supervisor.rebuild_command`, default
    `cargo build --locked --release -p octog-core`), under a timeout (`rebuild_timeout_millis`,
    default 1800000). Failure → `Stop`. The rebuild process also runs with `env_clear()` and only
    the same platform allow-list as the child (Windows `USERPROFILE` / `APPDATA` / `LOCALAPPDATA` /
@@ -416,7 +442,7 @@ type level. TaskWatchdog keeps handling only Task timeout transitions; the two s
 
 | Rule | What is checked | Fixture (allow / deny) |
 |---|---|---|
-| R1 Dependency allow-list | The `[dependencies]` of `crates/octog-supervisor` may only contain `tokio`, `tokio-util`, `serde`, `serde_json`, `thiserror`, `anyhow`, `tracing`, `reqwest`, `getrandom` (`std` is not counted) | `v57_phase22_allowlist` (exit 0) |
+| R1 Dependency allow-list | The `[dependencies]` of `crates/octog-supervisor` may only contain `tokio`, `tokio-util`, `serde`, `serde_json`, `yaml_serde`, `thiserror`, `anyhow`, `tracing`, `reqwest`, `getrandom` (`std` is not counted) | `v57_phase22_allowlist` (exit 0), `v72_supervisor_yaml_serde_allowed` (exit 0) |
 | R2 No business dependency | `crates/octog-supervisor` must not depend on `octog-core`, `sqlx`, `rmcp`, `agent-client-protocol`, `axum`, or any engine/model SDK | `v58_supervisor_depends_on_core_denied` (exit 1) |
 | R3 No reverse dependency | No product crate under `crates/` other than `crates/octog-supervisor` itself may depend on `octog-supervisor` | `v59_core_depends_on_supervisor_denied` (exit 1) |
 | R4 Storage and SDKs | `crates/octog-supervisor` must not depend on storage drivers or protocol SDKs (the storage/SDK subset of R2) | `v60_supervisor_storage_dep_denied` (exit 1) |
@@ -444,6 +470,7 @@ crates/octog-supervisor/
   src/main.rs              # binary octog-supervisor: argument parsing, assembly, exit codes
   src/lib.rs               # pub mod contracts; pub mod domain; pub mod adapters;
   src/domain/decision.rs   # pure decision core: probe budget, classification, E0–E6, counters, sanitization
+  src/domain/config.rs     # configuration document parsing (strict YAML, §4b implementation-time amendment)
   src/adapters/process.rs  # spawn / env_clear / process-tree reaping
   src/adapters/probe.rs    # reqwest client with redirect::Policy::none()
   src/adapters/git.rs      # rev-parse / status / reset --hard, managed checkout as the only working directory
@@ -471,7 +498,7 @@ Rule-by-rule mapping to fixtures:
 
 | Rule | Allow fixture | Deny fixture |
 |---|---|---|
-| R1 Dependency allow-list | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied` (`sqlx`, outside the allow-list) |
+| R1 Dependency allow-list | `v57_phase22_allowlist`, `v72_supervisor_yaml_serde_allowed` | `v60_supervisor_storage_dep_denied` (`sqlx`, outside the allow-list), `v73_supervisor_unlisted_dep_denied` (`toml`, outside the allow-list) |
 | R2 No `octog-core` | `v57_phase22_allowlist` | `v58_supervisor_depends_on_core_denied` |
 | R3 No reverse dependency | `v57_phase22_allowlist` | `v59_core_depends_on_supervisor_denied` |
 | R4 No storage/SDK | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied` |
