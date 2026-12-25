@@ -15,6 +15,8 @@ pub struct ResourceLeaseStatus {
     pub key: String,
     /// Owning Task identity.
     pub owner_task_id: String,
+    /// Owning Attempt identity.
+    pub owner_attempt_id: String,
     /// Epoch-millisecond expiry.
     pub expires_at_millis: u64,
 }

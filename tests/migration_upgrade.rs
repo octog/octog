@@ -167,6 +167,13 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .execute(&pool)
     .await
     .expect("legacy evolution rows");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, expires_at)
+         VALUES ('shared', 'legacy-a', 999999), ('shared', 'legacy-b', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect("ambiguous legacy lock owners");
 
     assert_eq!(
         migration_delta_after_second_run(&pool)
@@ -218,6 +225,25 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
             .await
             .expect("preserved audit row");
     assert_eq!(audit, (41, "skill".to_string()));
+    let legacy_locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_locks")
+        .fetch_one(&pool)
+        .await
+        .expect("legacy locks are invalidated");
+    assert_eq!(legacy_locks, 0);
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
+         VALUES ('shared', 'task', 'attempt-a', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect("first Attempt owner");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
+         VALUES ('shared', 'task', 'attempt-b', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("one resource has only one owner row");
     let foreign_key_violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -260,21 +286,18 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .expect_err("legacy tier is rejected");
 }
 
-// Model the persisted task shape written by the old orchestrator without
-// relying on the new runtime to remain able to write an oversized ID.
-#[tokio::test]
-async fn legacy_child_survives_upgrade_and_reopen() {
-    let dir = tempfile::TempDir::new().unwrap();
+async fn database_at_version(dir: &std::path::Path, version: i64) -> sqlx::SqlitePool {
     let old = tempfile::TempDir::new().unwrap();
+    let upper_bound = format!("{:04}", version + 1);
     for entry in std::fs::read_dir("migrations").unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".sql") && name.to_string_lossy().as_ref() < "0021" {
+        let filename = name.to_str().unwrap();
+        if filename.ends_with(".sql") && filename < upper_bound.as_str() {
             std::fs::copy(entry.path(), old.path().join(&name)).unwrap();
         }
     }
-    let db = dir.path().join("octog.db");
-    let pool = open(&db).await.unwrap();
+    let pool = open(&dir.join("octog.db")).await.unwrap();
     sqlx::migrate::Migrator::new(old.path())
         .await
         .unwrap()
@@ -286,8 +309,47 @@ async fn legacy_child_survives_upgrade_and_reopen() {
             .fetch_one(&pool)
             .await
             .unwrap(),
-        20
+        version
     );
+    pool
+}
+
+#[tokio::test]
+async fn monitoring_indexes_preserve_attempt_ownership_on_a_v21_upgrade() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let pool = database_at_version(dir.path(), 21).await;
+    sqlx::query(
+        "INSERT INTO resource_locks (key,owner_task_id,owner_attempt_id,expires_at)
+         VALUES ('workspace','task','attempt',123456)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migration_delta_after_second_run(&pool).await.unwrap(), 0);
+    let lease: (String, String, i64) = sqlx::query_as(
+        "SELECT owner_task_id,owner_attempt_id,expires_at FROM resource_locks WHERE key='workspace'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lease, ("task".into(), "attempt".into(), 123456));
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='tasks'
+         AND name IN ('idx_tasks_status_time','idx_tasks_running_creation')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 2);
+}
+
+// Model the persisted task shape written by the old orchestrator without
+// relying on the new runtime to remain able to write an oversized ID.
+#[tokio::test]
+async fn legacy_child_survives_upgrade_and_reopen() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("octog.db");
+    let pool = database_at_version(dir.path(), 20).await;
     let child = format!("parent-{}", "x".repeat(249));
     sqlx::query("INSERT INTO tasks(id,status,created_at,updated_at) VALUES ('parent','running',1,1),(?,'queued',1,1)").bind(&child).execute(&pool).await.unwrap();
     pool.close().await;

@@ -926,8 +926,9 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
             tx.rollback().await.map_err(unavailable)?;
             return Ok(ParkOutcome::NotRunning);
         }
-        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ? AND owner_attempt_id = ?")
             .bind(wait.parent_task_id.as_str())
+            .bind(wait.parent_attempt_id.as_str())
             .execute(&mut *tx)
             .await
             .map_err(map_row)?;

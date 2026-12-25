@@ -349,11 +349,17 @@ D-01…D-11 are covered by scripted fake child processes and temporary Git repos
 
 ## Upgrading a large task database
 
-On the first startup that applies migration `0021`, SQLite builds two indexes on `tasks`.
+On the first startup that applies migration `0022`, SQLite builds two indexes on `tasks`.
 The migration owns `idx_tasks_status_time` and `idx_tasks_running_creation`. A manually
 created index with either name blocks the upgrade. Check for name conflicts on a copy
 before upgrading. The first index orders tasks within each status by update time.
 The second orders running tasks by creation time.
+
+Migration `0021` belongs to resource lock ownership. Earlier test builds of
+[octog/octog#55](https://github.com/octog/octog/pull/55) used that number for monitoring
+indexes. A database created by those builds fails the migration checksum check. For a
+disposable test, use a fresh data directory. To retain existing data, restore a backup
+from before the test upgrade. Keep the migration history and checksum checks intact.
 
 The migration holds a write transaction while building the indexes. Other writers may wait
 or receive `SQLITE_BUSY`, and the service can take longer to become ready. Before upgrading,

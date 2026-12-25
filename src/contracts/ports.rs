@@ -481,9 +481,11 @@ pub trait TaskManagement: Send + Sync {
 pub struct ResourceLeaseRequest {
     /// Calling Task.
     pub task_id: TaskId,
+    /// Attempt whose execution owns the leases.
+    pub attempt_id: AttemptId,
     /// Resource keys; duplicates are invalid and must be rejected.
     pub keys: Vec<String>,
-    /// Epoch milliseconds at this acquisition attempt, independent of the lease TTL.
+    /// Epoch milliseconds at acquisition or renewal, independent of the requested TTL.
     pub now_millis: u64,
     /// Epoch-millisecond expiry.
     pub expires_at_millis: u64,
@@ -586,18 +588,24 @@ pub trait ResourceLockRepository: Send + Sync {
         request: ResourceLeaseRequest,
     ) -> Result<Vec<ResourceLease>, LockError>;
 
-    /// Renews every lock owned by `task_id` to the new expiry.
+    /// Renews the complete expected key set owned by `request.attempt_id`.
+    ///
+    /// Expired leases cannot be renewed, even when no takeover occurred. Missing keys,
+    /// partial ownership loss and another Attempt's active ownership fail the whole renewal.
     async fn renew_all(
         &self,
-        task_id: &TaskId,
-        expires_at_millis: u64,
+        request: ResourceLeaseRequest,
     ) -> Result<Vec<ResourceLease>, LockError>;
 
-    /// Releases every lock owned by `task_id`.
-    async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError>;
+    /// Releases every lock owned by `attempt_id` of `task_id`.
+    async fn release_all(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+    ) -> Result<usize, LockError>;
 
-    /// Releases every lock owned by `task_id` only while the Task still has one of
-    /// `statuses`, decided inside the same write transaction as the delete.
+    /// Releases every lock owned by `attempt_id` of `task_id` only while the Task still has
+    /// one of `statuses`, decided inside the same write transaction as the delete.
     ///
     /// A requeue that lands after the caller observed the Task is refused by the
     /// transaction and keeps its leases. Fail-closed: a repository that does not
@@ -606,9 +614,10 @@ pub trait ResourceLockRepository: Send + Sync {
     async fn release_all_if_status(
         &self,
         task_id: &TaskId,
+        attempt_id: &AttemptId,
         statuses: &[TaskStatus],
     ) -> Result<usize, LockError> {
-        let _ = statuses;
+        let _ = (attempt_id, statuses);
         Err(LockError::Unfenced {
             task_id: task_id.to_string(),
         })
@@ -689,10 +698,15 @@ pub trait ApprovalRepository: Send + Sync {
 
     /// Expires every approval whose persisted deadline has passed (RFC 0006 §2.4, C-10).
     ///
-    /// One `BEGIN IMMEDIATE` transaction: each Task still `WaitingApproval` whose approval
-    /// carries `deadline_at <= now` moves to `NeedsHumanCheck`, the approval becomes
-    /// `expired`, and an `approval_expired` event is appended. A wait whose deadline has not
-    /// passed is untouched, including across a restart. Returns the expired approval ids.
+    /// In one `BEGIN IMMEDIATE` transaction, the adapter must move each Task still in
+    /// `WaitingApproval` with a `requested` approval and `deadline_at <= now_millis` to
+    /// `NeedsHumanCheck` and mark the approval `expired`. For each expiry, it must append
+    /// an `approval_expired` task event and insert one Outbox row in the same transaction.
+    /// The row uses event ID `approval-expired-<approval_id>`, topic `task.approval`, and
+    /// the same payload and timestamp as the task event. Any failure rolls back the entire batch.
+    ///
+    /// Waits with no deadline or a future deadline remain untouched across restarts.
+    /// Returns the expired approval IDs.
     async fn expire_overdue(&self, now_millis: u64) -> Result<Vec<ApprovalId>, StorageError>;
 }
 

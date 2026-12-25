@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(
             TaskStatus::Running.as_str(),
             "running",
-            "migration 0021 predicate"
+            "migration 0022 predicate"
         );
         let plan = sqlx::query_as::<_, (i64, i64, i64, String)>(concat!(
             "EXPLAIN QUERY PLAN ",

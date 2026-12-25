@@ -914,9 +914,10 @@ async fn scheduler_resumes(harness: &Harness) -> Result<(), String> {
     let resume = RESUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
-            now_millis: 0,
             task_id: TaskId::new("task"),
+            attempt_id: harness.binding.attempt_id.clone(),
             keys: vec![LOCK_KEY.to_string()],
+            now_millis: 9_880_000,
             expires_at_millis: 10_000_000,
         })
         .await
@@ -2511,9 +2512,10 @@ async fn core_lock_conflict_is_resumable() {
     ));
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
-            now_millis: 0,
             task_id: TaskId::new("other"),
+            attempt_id: AttemptId::new("attempt-other"),
             keys: vec![LOCK_KEY.to_string()],
+            now_millis: 9_880_000,
             expires_at_millis: 10_000_000,
         })
         .await
@@ -2535,14 +2537,15 @@ async fn core_lock_conflict_is_resumable() {
         "no ticket without the locks"
     );
     SqliteResourceLockRepository::new(harness.pool.clone())
-        .release_all(&TaskId::new("other"))
+        .release_all(&TaskId::new("other"), &AttemptId::new("attempt-other"))
         .await
         .expect("release");
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
-            now_millis: 0,
             task_id: TaskId::new("task"),
+            attempt_id: harness.binding.attempt_id.clone(),
             keys: vec![LOCK_KEY.to_string()],
+            now_millis: 9_880_000,
             expires_at_millis: 10_000_000,
         })
         .await
@@ -3340,9 +3343,10 @@ async fn core_applied_retry_after_a_lost_task_transition_completes_the_task() {
         .expect("simulate the lost transition");
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
-            now_millis: 0,
             task_id: TaskId::new("task"),
+            attempt_id: harness.binding.attempt_id.clone(),
             keys: vec![LOCK_KEY.to_string()],
+            now_millis: 9_880_000,
             expires_at_millis: 10_000_000,
         })
         .await
@@ -3415,9 +3419,10 @@ async fn core_applied_retry_releases_the_locks_of_a_completed_task() {
     // The release that failed after the completion: the leases are still held.
     SqliteResourceLockRepository::new(harness.pool.clone())
         .acquire_all(ResourceLeaseRequest {
-            now_millis: 0,
             task_id: TaskId::new("task"),
+            attempt_id: harness.binding.attempt_id.clone(),
             keys: vec![LOCK_KEY.to_string()],
+            now_millis: 9_880_000,
             expires_at_millis: 10_000_000,
         })
         .await
@@ -3465,9 +3470,10 @@ async fn core_fenced_release_keeps_the_leases_of_a_requeued_task() {
     set_status("needs_human_check").await;
     locks
         .acquire_all(ResourceLeaseRequest {
-            now_millis: 0,
             task_id: TaskId::new("task"),
+            attempt_id: harness.binding.attempt_id.clone(),
             keys: vec![LOCK_KEY.to_string()],
+            now_millis: 9_880_000,
             expires_at_millis: 10_000_000,
         })
         .await
@@ -3476,16 +3482,21 @@ async fn core_fenced_release_keeps_the_leases_of_a_requeued_task() {
     set_status("queued").await;
     locks
         .acquire_all(ResourceLeaseRequest {
-            now_millis: 0,
             task_id: TaskId::new("task"),
+            attempt_id: harness.binding.attempt_id.clone(),
             keys: vec![LOCK_KEY.to_string()],
+            now_millis: 19_880_000,
             expires_at_millis: 20_000_000,
         })
         .await
         .expect("renewed by the scheduler");
     assert_eq!(
         locks
-            .release_all_if_status(&TaskId::new("task"), &[TaskStatus::NeedsHumanCheck])
+            .release_all_if_status(
+                &TaskId::new("task"),
+                &harness.binding.attempt_id,
+                &[TaskStatus::NeedsHumanCheck],
+            )
             .await
             .expect("fenced release"),
         0
@@ -3497,7 +3508,11 @@ async fn core_fenced_release_keeps_the_leases_of_a_requeued_task() {
     );
     assert_eq!(
         locks
-            .release_all_if_status(&TaskId::new("task"), &[TaskStatus::Completed])
+            .release_all_if_status(
+                &TaskId::new("task"),
+                &harness.binding.attempt_id,
+                &[TaskStatus::Completed],
+            )
             .await
             .expect("completion fence"),
         0
@@ -3507,7 +3522,11 @@ async fn core_fenced_release_keeps_the_leases_of_a_requeued_task() {
     set_status("needs_human_check").await;
     assert_eq!(
         locks
-            .release_all_if_status(&TaskId::new("task"), &[TaskStatus::NeedsHumanCheck])
+            .release_all_if_status(
+                &TaskId::new("task"),
+                &harness.binding.attempt_id,
+                &[TaskStatus::NeedsHumanCheck],
+            )
             .await
             .expect("fenced release"),
         1

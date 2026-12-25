@@ -6,7 +6,7 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::LockError;
-use crate::contracts::models::{TaskId, TaskStatus};
+use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::ports::{ResourceLeaseRequest, ResourceLockRepository};
 
 /// Configured lease defaults (spec section 9.1).
@@ -58,6 +58,7 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
     pub async fn acquire(
         &self,
         task_id: TaskId,
+        attempt_id: AttemptId,
         keys: Vec<String>,
         now_millis: u64,
     ) -> Result<(), LockError> {
@@ -65,6 +66,7 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
         self.repository
             .acquire_all(ResourceLeaseRequest {
                 task_id,
+                attempt_id,
                 keys,
                 now_millis,
                 expires_at_millis: now_millis
@@ -86,6 +88,7 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
     pub async fn acquire_with_wait(
         &self,
         task_id: TaskId,
+        attempt_id: AttemptId,
         keys: Vec<String>,
         now_millis: u64,
         wait_timeout_millis: u64,
@@ -111,6 +114,7 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
             match self
                 .acquire(
                     task_id.clone(),
+                    attempt_id.clone(),
                     keys.clone(),
                     now_millis.saturating_add(elapsed),
                 )
@@ -152,24 +156,29 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
         }
     }
 
-    /// Releases every lock owned by the Task.
-    pub async fn release_all(&self, task_id: &TaskId) -> Result<usize, LockError> {
-        self.repository.release_all(task_id).await
+    /// Releases every lock owned by the Task's Attempt.
+    pub async fn release_all(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+    ) -> Result<usize, LockError> {
+        self.repository.release_all(task_id, attempt_id).await
     }
 
-    /// Releases every lock owned by the Task only while it still has one of `statuses`,
+    /// Releases every lock owned by the Task's Attempt only while it still has one of `statuses`,
     /// fenced inside the repository's write transaction.
     pub async fn release_all_if_status(
         &self,
         task_id: &TaskId,
+        attempt_id: &AttemptId,
         statuses: &[TaskStatus],
     ) -> Result<usize, LockError> {
         self.repository
-            .release_all_if_status(task_id, statuses)
+            .release_all_if_status(task_id, attempt_id, statuses)
             .await
     }
 
-    /// Returns the resource keys the Task currently holds and that have not expired at
+    /// Returns the resource keys the Task's Attempt currently holds and that have not expired at
     /// `now_millis`, in stable key order.
     ///
     /// Read-only: nothing is acquired or released. The Port leaves expiry to the caller, so
@@ -177,6 +186,7 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
     pub async fn held_keys(
         &self,
         task_id: &TaskId,
+        attempt_id: &AttemptId,
         now_millis: u64,
     ) -> Result<Vec<String>, crate::contracts::errors::StorageError> {
         let mut keys: Vec<String> = self
@@ -185,7 +195,9 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
             .await?
             .into_iter()
             .filter(|lease| {
-                lease.owner_task_id == task_id.as_str() && lease.expires_at_millis > now_millis
+                lease.owner_task_id == task_id.as_str()
+                    && lease.owner_attempt_id == attempt_id.as_str()
+                    && lease.expires_at_millis > now_millis
             })
             .map(|lease| lease.key)
             .collect();
@@ -204,7 +216,7 @@ mod tests {
 
     #[derive(Default)]
     struct MemoryLocks {
-        leases: Mutex<Vec<(String, String, u64)>>,
+        leases: Mutex<Vec<(String, String, String, u64)>>,
     }
 
     #[async_trait]
@@ -214,9 +226,10 @@ mod tests {
             request: ResourceLeaseRequest,
         ) -> Result<Vec<ResourceLease>, LockError> {
             let mut leases = self.leases.lock().expect("lock leases");
-            leases.retain(|&(_, _, expires_at)| expires_at > request.now_millis);
-            if leases.iter().any(|(key, owner, _)| {
-                request.keys.contains(key) && owner != request.task_id.as_str()
+            leases.retain(|&(_, _, _, expires_at)| expires_at > request.now_millis);
+            if leases.iter().any(|(key, owner, attempt, _)| {
+                request.keys.contains(key)
+                    && (owner != request.task_id.as_str() || attempt != request.attempt_id.as_str())
             }) {
                 return Err(LockError::Conflict {
                     key: "resource".to_string(),
@@ -224,31 +237,40 @@ mod tests {
                 });
             }
             for key in request.keys {
-                leases.push((key, request.task_id.to_string(), request.expires_at_millis));
+                leases.push((
+                    key,
+                    request.task_id.to_string(),
+                    request.attempt_id.to_string(),
+                    request.expires_at_millis,
+                ));
             }
             Ok(Vec::new())
         }
 
         async fn renew_all(
             &self,
-            _task_id: &TaskId,
-            _expires_at_millis: u64,
+            _request: ResourceLeaseRequest,
         ) -> Result<Vec<ResourceLease>, LockError> {
             Ok(Vec::new())
         }
 
-        async fn release_all(&self, _task_id: &TaskId) -> Result<usize, LockError> {
+        async fn release_all(
+            &self,
+            _task_id: &TaskId,
+            _attempt_id: &AttemptId,
+        ) -> Result<usize, LockError> {
             Ok(0)
         }
 
         async fn release_all_if_status(
             &self,
             task_id: &TaskId,
+            attempt_id: &AttemptId,
             _statuses: &[TaskStatus],
         ) -> Result<usize, LockError> {
             // This double keeps no Task state, so there is nothing to fence: the
             // unconditional release is the whole behaviour it models.
-            self.release_all(task_id).await
+            self.release_all(task_id, attempt_id).await
         }
 
         async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
@@ -266,12 +288,18 @@ mod tests {
             },
         );
         manager
-            .acquire(TaskId::new("first"), vec!["key".into()], 1000)
+            .acquire(
+                TaskId::new("task"),
+                AttemptId::new("first"),
+                vec!["key".into()],
+                1000,
+            )
             .await
             .unwrap();
         manager
             .acquire_with_wait(
-                TaskId::new("second"),
+                TaskId::new("task"),
+                AttemptId::new("second"),
                 vec!["key".into()],
                 1000,
                 500,
@@ -281,8 +309,8 @@ mod tests {
             .unwrap();
         let leases = manager.repository.leases.lock().unwrap();
         assert_eq!(leases.len(), 1);
-        assert_eq!(leases[0].1, "second");
-        assert_eq!(leases[0].2, 1200);
+        assert_eq!(leases[0].2, "second");
+        assert_eq!(leases[0].3, 1200);
     }
 
     /// Every acquisition conflicts, but only after outlasting the caller's wait budget.
@@ -308,24 +336,28 @@ mod tests {
 
         async fn renew_all(
             &self,
-            _task_id: &TaskId,
-            _expires_at_millis: u64,
+            _request: ResourceLeaseRequest,
         ) -> Result<Vec<ResourceLease>, LockError> {
             Ok(Vec::new())
         }
 
-        async fn release_all(&self, _task_id: &TaskId) -> Result<usize, LockError> {
+        async fn release_all(
+            &self,
+            _task_id: &TaskId,
+            _attempt_id: &AttemptId,
+        ) -> Result<usize, LockError> {
             Ok(0)
         }
 
         async fn release_all_if_status(
             &self,
             task_id: &TaskId,
+            attempt_id: &AttemptId,
             _statuses: &[TaskStatus],
         ) -> Result<usize, LockError> {
             // This double keeps no Task state, so there is nothing to fence: the
             // unconditional release is the whole behaviour it models.
-            self.release_all(task_id).await
+            self.release_all(task_id, attempt_id).await
         }
 
         async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
@@ -341,6 +373,7 @@ mod tests {
         let result = manager
             .acquire_with_wait(
                 TaskId::new("task"),
+                AttemptId::new("attempt"),
                 vec!["locked".to_string()],
                 0,
                 10,
@@ -372,6 +405,7 @@ mod tests {
         let result = manager
             .acquire_with_wait(
                 TaskId::new("task"),
+                AttemptId::new("attempt"),
                 vec!["locked".to_string()],
                 0,
                 60_000,
@@ -391,13 +425,19 @@ mod tests {
             },
         );
         manager
-            .acquire(TaskId::new("holder"), vec!["locked".to_string()], 0)
+            .acquire(
+                TaskId::new("holder"),
+                AttemptId::new("attempt"),
+                vec!["locked".to_string()],
+                0,
+            )
             .await
             .expect("holder acquires");
         let started = std::time::Instant::now();
         let result = manager
             .acquire_with_wait(
                 TaskId::new("task"),
+                AttemptId::new("attempt"),
                 vec!["locked".to_string()],
                 0,
                 50,
@@ -420,7 +460,12 @@ mod tests {
         );
         assert!(
             manager
-                .acquire(TaskId::new("holder"), vec!["locked".to_string()], 0)
+                .acquire(
+                    TaskId::new("holder"),
+                    AttemptId::new("attempt"),
+                    vec!["locked".to_string()],
+                    0,
+                )
                 .await
                 .is_ok(),
             "the holder keeps its lock"
@@ -438,7 +483,12 @@ mod tests {
         );
         assert!(
             manager
-                .acquire(TaskId::new("task"), Vec::new(), 0)
+                .acquire(
+                    TaskId::new("task"),
+                    AttemptId::new("attempt"),
+                    Vec::new(),
+                    0,
+                )
                 .await
                 .is_err()
         );

@@ -342,9 +342,9 @@ async fn a10_reconciliation_cleans_orphans_and_stays_idempotent() {
     seed_task(&pool, "task", "running").await;
     seed_task(&pool, "done", "completed").await;
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES
-         ('expired', 'done', 9000), ('boundary', 'task', 10000),
-         ('missing', 'gone', 130000), ('requeued', 'task', 130000)",
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) VALUES
+         ('expired', 'done', 'attempt-done', 9000), ('boundary', 'task', 'attempt', 10000),
+         ('missing', 'gone', 'attempt-gone', 130000), ('requeued', 'task', 'attempt', 130000)",
     )
     .execute(&pool)
     .await

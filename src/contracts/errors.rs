@@ -388,6 +388,23 @@ pub enum LockError {
         /// Resource key.
         key: String,
     },
+    /// Renewal found an expired lease before any takeover; the Attempt must stop and a later
+    /// eligible execution may acquire the resource again.
+    #[error("resource {key} lease for task {task_id} has expired")]
+    LeaseExpired {
+        /// The calling Task.
+        task_id: String,
+        /// Resource key.
+        key: String,
+    },
+    /// Acquisition or renewal requires an active Attempt owned by the calling Task.
+    #[error("task {task_id} has no active attempt {attempt_id}")]
+    AttemptNotActive {
+        /// The calling Task.
+        task_id: String,
+        /// Attempt that must exist, belong to the Task and not have ended.
+        attempt_id: String,
+    },
     /// The repository cannot fence a release on the Task status. Fail-closed: the
     /// locks stay held rather than being released without the fence.
     #[error("resource lock repository cannot fence the release for task {task_id}")]

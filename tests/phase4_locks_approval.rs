@@ -35,21 +35,30 @@ async fn pool() -> (SqlitePool, TempDir) {
     (pool, temp)
 }
 
+fn attempt_for_task(task: &str) -> String {
+    if task == "task" {
+        "attempt".to_string()
+    } else {
+        format!("attempt-{task}")
+    }
+}
+
 async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
-    sqlx::query("INSERT INTO sessions (id, created_at) VALUES ('session', 1)")
+    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
         .execute(pool)
         .await
         .expect("seed session");
-    sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?, ?, 1)")
+    sqlx::query("INSERT OR IGNORE INTO tasks (id, status, updated_at) VALUES (?, ?, 1)")
         .bind(task)
         .bind(status.as_str())
         .execute(pool)
         .await
         .expect("seed task");
     sqlx::query(
-        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
-         VALUES ('attempt', ?, 'session', 'initial', 1)",
+        "INSERT OR IGNORE INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES (?, ?, 'session', 'initial', 1)",
     )
+    .bind(attempt_for_task(task))
     .bind(task)
     .execute(pool)
     .await
@@ -58,9 +67,10 @@ async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
 
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
     ResourceLeaseRequest {
-        now_millis: 0,
         task_id: TaskId::new(task),
+        attempt_id: AttemptId::new(attempt_for_task(task)),
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
+        now_millis: expires_at.saturating_sub(120_000),
         expires_at_millis: expires_at,
     }
 }
@@ -68,6 +78,8 @@ fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequ
 #[tokio::test]
 async fn a01_conflicting_locks_return_a_domain_conflict() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "task-a", TaskStatus::Running).await;
+    seed_task(&pool, "task-b", TaskStatus::Running).await;
     let locks = SqliteResourceLockRepository::new(pool);
     locks
         .acquire_all(lock_request("task-a", &["resource"], 120_000))
@@ -82,6 +94,8 @@ async fn a01_conflicting_locks_return_a_domain_conflict() {
 #[tokio::test]
 async fn a02_and_a03_batch_acquisition_is_all_or_nothing() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "task-a", TaskStatus::Running).await;
+    seed_task(&pool, "task-b", TaskStatus::Running).await;
     let query_pool = pool.clone();
     let locks = SqliteResourceLockRepository::new(pool);
     locks
@@ -113,17 +127,18 @@ async fn a02_and_a03_batch_acquisition_is_all_or_nothing() {
 #[tokio::test]
 async fn a05_renewal_failure_reports_lost_ownership() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", TaskStatus::Running).await;
     let locks = SqliteResourceLockRepository::new(pool);
     locks
         .acquire_all(lock_request("task", &["a"], 120_000))
         .await
         .expect("acquire lock");
     locks
-        .release_all(&TaskId::new("task"))
+        .release_all(&TaskId::new("task"), &AttemptId::new("attempt"))
         .await
         .expect("release");
     assert!(matches!(
-        locks.renew_all(&TaskId::new("task"), 120_001).await,
+        locks.renew_all(lock_request("task", &["a"], 120_001)).await,
         Err(LockError::NotOwner { .. })
     ));
 }
@@ -131,6 +146,8 @@ async fn a05_renewal_failure_reports_lost_ownership() {
 #[tokio::test]
 async fn a06_expired_locks_are_reclaimable() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "old", TaskStatus::Running).await;
+    seed_task(&pool, "new", TaskStatus::Running).await;
     let locks = SqliteResourceLockRepository::new(pool);
     locks
         .acquire_all(lock_request("old", &["a"], 1))
@@ -148,6 +165,12 @@ async fn a06_expired_locks_are_reclaimable() {
 #[tokio::test]
 async fn configured_ttl_controls_expiration_at_the_exact_boundary() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "first", TaskStatus::Running).await;
+    seed_task(&pool, "second", TaskStatus::Running).await;
+    let owner = TaskId::new("first");
+    let contender = TaskId::new("second");
+    let first = AttemptId::new(attempt_for_task("first"));
+    let second = AttemptId::new(attempt_for_task("second"));
     for ttl in [60_000, 120_000, 240_000] {
         let manager = ResourceArbiter::new(
             SqliteResourceLockRepository::new(pool.clone()),
@@ -156,34 +179,37 @@ async fn configured_ttl_controls_expiration_at_the_exact_boundary() {
                 renewal_interval_millis: 20_000,
             },
         );
-        let owner = TaskId::new("first");
-        let contender = TaskId::new("second");
         let key = format!("workspace-{ttl}");
         manager
-            .acquire(owner.clone(), vec![key.clone()], 1000)
+            .acquire(owner.clone(), first.clone(), vec![key.clone()], 1000)
             .await
             .unwrap();
         let expiry = 1000 + ttl;
         assert!(matches!(
             manager
-                .acquire(contender.clone(), vec![key.clone()], expiry - 1)
+                .acquire(
+                    contender.clone(),
+                    second.clone(),
+                    vec![key.clone()],
+                    expiry - 1
+                )
                 .await,
             Err(LockError::Conflict { .. })
         ));
         assert!(
             manager
-                .held_keys(&owner, expiry - 1)
+                .held_keys(&owner, &first, expiry - 1)
                 .await
                 .unwrap()
                 .contains(&key)
         );
         manager
-            .acquire(contender.clone(), vec![key.clone()], expiry)
+            .acquire(contender.clone(), second.clone(), vec![key.clone()], expiry)
             .await
             .expect("available at expiry");
         assert!(
             manager
-                .held_keys(&contender, expiry)
+                .held_keys(&contender, &second, expiry)
                 .await
                 .unwrap()
                 .contains(&key)
@@ -194,12 +220,23 @@ async fn configured_ttl_controls_expiration_at_the_exact_boundary() {
 #[tokio::test]
 async fn invalid_lease_times_do_not_displace_an_existing_owner() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "owner", TaskStatus::Running).await;
+    seed_task(&pool, "other", TaskStatus::Running).await;
     let locks = SqliteResourceLockRepository::new(pool);
     locks
         .acquire_all(lock_request("owner", &["key"], 1000))
         .await
         .unwrap();
     for (now, expires) in [(1000, 1000), (1001, 1000), (0, u64::MAX)] {
+        assert_eq!(
+            locks
+                .renew_all(ResourceLeaseRequest {
+                    now_millis: now,
+                    ..lock_request("owner", &["key"], expires)
+                })
+                .await,
+            Err(LockError::InvalidLeaseTime)
+        );
         assert_eq!(
             locks
                 .acquire_all(ResourceLeaseRequest {
@@ -213,6 +250,8 @@ async fn invalid_lease_times_do_not_displace_an_existing_owner() {
     let retained = locks.active_leases().await.unwrap();
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].owner_task_id, "owner");
+    assert_eq!(retained[0].owner_attempt_id, "attempt-owner");
+    assert_eq!(retained[0].expires_at_millis, 1000);
 }
 
 struct InMemoryTasks {
@@ -500,6 +539,7 @@ async fn a11_cancelled_wait_releases_nothing_and_returns_a_cancellation_marker()
     let result = manager
         .acquire_with_wait(
             TaskId::new("task"),
+            AttemptId::new("attempt"),
             vec!["resource".to_string()],
             0,
             60_000,
@@ -583,6 +623,9 @@ async fn a14_issues_consumes_and_rejects_replayed_tickets_through_the_fused_tran
 #[tokio::test]
 async fn a16_100_tasks_compete_for_10_resources_without_partial_leases() {
     let (pool, _temp) = pool().await;
+    for task_index in 0..100 {
+        seed_task(&pool, &format!("task-{task_index}"), TaskStatus::Running).await;
+    }
     let query_pool = pool.clone();
     let locks = Arc::new(SqliteResourceLockRepository::new(pool));
     let mut handles = Vec::new();
@@ -597,7 +640,13 @@ async fn a16_100_tasks_compete_for_10_resources_without_partial_leases() {
                     .await
                     .is_ok()
                 {
-                    let held = locks.release_all(&task_id).await.expect("release locks");
+                    let held = locks
+                        .release_all(
+                            &task_id,
+                            &AttemptId::new(attempt_for_task(task_id.as_str())),
+                        )
+                        .await
+                        .expect("release locks");
                     assert_eq!(held, 1);
                     return;
                 }

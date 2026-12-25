@@ -188,10 +188,12 @@ where
                 lease.expires_at_millis > now_millis
                     && lease.key.len() <= 255
                     && lease.owner_task_id.len() <= 255
+                    && lease.owner_attempt_id.len() <= 255
             })
             .map(|lease| ResourceLeaseStatus {
                 key: sanitize_resource_key(&lease.key),
                 owner_task_id: lease.owner_task_id,
+                owner_attempt_id: lease.owner_attempt_id,
                 expires_at_millis: lease.expires_at_millis,
             })
             .collect();
