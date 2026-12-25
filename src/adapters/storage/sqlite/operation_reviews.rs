@@ -61,8 +61,8 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
         };
 
         let mut tx = begin_immediate(&self.pool).await?;
-        let operation = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT task_id, status, review_status
+        let operation = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT task_id, attempt_id, status, review_status
              FROM operations
              WHERE id = ? AND task_id = ?",
         )
@@ -72,7 +72,7 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
         .await
         .map_err(busy_as_conflict)?;
 
-        let Some((stored_task_id, operation_status, review_status)) = operation else {
+        let Some((stored_task_id, attempt_id, operation_status, review_status)) = operation else {
             tx.rollback().await.map_err(busy_as_conflict)?;
             return Err(rejected(format!(
                 "operation {} is not owned by task {}",
@@ -228,8 +228,9 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;
-        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ? AND owner_attempt_id = ?")
             .bind(task_id.as_str())
+            .bind(attempt_id)
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;

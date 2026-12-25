@@ -27,8 +27,9 @@ configured, these paths are not created.
 ## SQLite table groups
 
 The database is created incrementally by `migrations/0001_initial.sql` through
-`0014_domain_terminology.sql`; 0014 upgrades existing Signal, Notice, and Evolution rows while
-preserving the historical checksums of 0010–0013. Grouped by current responsibility:
+`0021_resource_lock_attempt_ownership.sql`. Migration 0021 binds each resource lease to an Attempt
+and discards legacy leases whose Attempt ownership cannot be verified; recovered execution must
+reacquire them. Grouped by current responsibility:
 
 | Table group | Tables | Purpose |
 | --- | --- | --- |
