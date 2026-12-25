@@ -146,31 +146,32 @@ $env:OCTOG_SERVICE_BIND = "127.0.0.1:8080"           # 必须等于 supervisor.c
 .\target\release\octog-supervisor.exe run --config .\supervisor.conf
 ```
 
-`supervisor.conf` 是严格的 `key = value` 表（RFC 0269 §4b），未知键、缺失必填键、类型不符都在
-spawn 之前以退出码 2 结束，诊断只含键名。注释只能是**整行** `#` / `;`：行内注释会成为值的一部分。
+`supervisor.conf` 是一份严格 YAML 文档（RFC 0269 §4b），未知键、缺失必填键、重复键、类型不符都在
+spawn 之前以退出码 2 结束，诊断只含键名或段落名。支持 YAML `#` 注释，不提供 TOML 兼容层。
+Windows 路径与命令行请用单引号：双引号 YAML 字符串会解释反斜杠转义。
 
-```ini
-[supervisor]
-# 受管根；不得是文件系统根或 home 目录
-managed_root = "D:\octog"
-# 受管 Git 检出，必须正好是仓库根
-checkout = "D:\octog\src"
-# 程序 + 参数，按空白切分（路径不得含空格）；指向带 OCTOG_COMMIT 构建的二进制
-child_command = "D:\octog\target-<C 前 12 位>\release\octog.exe"
-# 必须等于转发给子进程的 OCTOG_SERVICE_BIND（若转发）；不等则退出码 2
-bind = "127.0.0.1:8080"
-# 默认值；在受管检出内以 OCTOG_COMMIT=<anchor.commit> 运行一次
-rebuild_command = "cargo build --locked --release --target-dir D:\octog\target-<C 前 12 位> -p octog"
-rebuild_timeout_millis = 1800000
-# 默认 = RFC §4b 全表（含 OCTOG_DATA_DIR、OCTOG_SERVICE_BIND、OCTOG_BOOT_ID、PATH 等）。
-# 只有在 Supervisor 环境里设置了这些变量时才列出它们：选择器与它命名的 key 变量必须成对转发，
-# 模型提供方设置（OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL）同样只有列出来才会到达子进程——
-# 漏掉它们子进程不会注册任何模型引擎。
-child_env = "OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL"
-[supervisor.probe]
-deadline_millis = 60000
-interval_millis = 500
-request_timeout_millis = 2000
+```yaml
+supervisor:
+  # 受管根；不得是文件系统根或 home 目录
+  managed_root: 'D:\octog'
+  # 受管 Git 检出，必须正好是仓库根
+  checkout: 'D:\octog\src'
+  # 程序 + 参数，按空白切分（路径不得含空格）；指向带 OCTOG_COMMIT 构建的二进制
+  child_command: 'D:\octog\target-<C 前 12 位>\release\octog.exe'
+  # 必须等于转发给子进程的 OCTOG_SERVICE_BIND（若转发）；不等则退出码 2
+  bind: '127.0.0.1:8080'
+  # 默认值；在受管检出内以 OCTOG_COMMIT=<anchor.commit> 运行一次
+  rebuild_command: 'cargo build --locked --release --target-dir D:\octog\target-<C 前 12 位> -p octog'
+  rebuild_timeout_millis: 1800000
+  # 默认 = RFC §4b 全表（含 OCTOG_DATA_DIR、OCTOG_SERVICE_BIND、OCTOG_BOOT_ID、PATH 等）。
+  # 只有在 Supervisor 环境里设置了这些变量时才列出它们：选择器与它命名的 key 变量必须成对转发，
+  # 模型提供方设置（OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL）同样只有列出来才会到达子进程——
+  # 漏掉它们子进程不会注册任何模型引擎。
+  child_env: 'OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL'
+  probe:
+    deadline_millis: 60000
+    interval_millis: 500
+    request_timeout_millis: 2000
 ```
 
 - 子进程以 `env_clear()` 启动，只收到 `child_env` 列出的变量（值取自 Supervisor 自己的环境）与

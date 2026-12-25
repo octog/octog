@@ -113,9 +113,9 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
 
 | 参数 | 键 | 默认 | 含义 |
 |---|---|---|---|
-| 截止时间 | `[supervisor.probe] deadline_millis` | 60000 | 从 spawn 起到放弃的总预算 |
-| 间隔 | `[supervisor.probe] interval_millis` | 500 | 两次探活之间的等待 |
-| 单请求超时 | `[supervisor.probe] request_timeout_millis` | 2000 | 每次 HTTP 请求的上限 |
+| 截止时间 | `probe.deadline_millis` | 60000 | 从 spawn 起到放弃的总预算 |
+| 间隔 | `probe.interval_millis` | 500 | 两次探活之间的等待 |
+| 单请求超时 | `probe.request_timeout_millis` | 2000 | 每次 HTTP 请求的上限 |
 
 探活地址是 `http://<bind host:port>/healthz`，`bind` 来自 Supervisor 自己的配置，必须与
 子进程配置的 `service.bind` 一致（Supervisor 校验两者相等，不等 → `ConfigError`）。
@@ -188,10 +188,19 @@ Supervisor 以退出码为唯一依据分类子进程的退出，不解析 stder
 `PortOccupied` 的第二个、与退出码无关的触发源）。租约的**获取机制**不在本 RFC 范围内；
 它由 P22-B 与 octog-core 的启动预检一起交付。
 
-### 4b. `[supervisor]` 配置
+### 4b. `supervisor` 配置
 
-配置是严格表（与 `[[evolution]]` 同一策略）：未知键、缺失必填键或类型不符 → Supervisor
-启动即 `ConfigError`，不 spawn 子进程。
+配置是一份严格 YAML 文档（与操作者配置文件同一格式、同一策略）：未知键、缺失必填键或类型
+不符 → Supervisor 启动即 `ConfigError`，不 spawn 子进程。
+
+> **实施期修订（2026-12-24，YAML 统一）**：本节原为手写的 `key = value` 文本解析器。octog 的
+> 配置文件统一为 YAML 后，Supervisor 的 `--config` 也改为严格 YAML：`supervisor:` 映射下的
+> 键是标量，`probe:` 子映射的键读作 `probe.<key>`。§11 R1 白名单相应增加 `yaml_serde`
+> （与根包同一精确版本 `=0.10.7`），语料 `v72_supervisor_yaml_serde_allowed` /
+> `v73_supervisor_unlisted_dep_denied` 钉住白名单只增加了这一个 crate。解析器是纯文本工作，
+> 位于 `src/domain/config.rs`（`contracts/` 不引用外部 crate）。诊断语义不变：只出现键名或
+> 段落名，永不出现配置值；YAML 解析器自身的消息不外露（它可能回显文档内容）。Non-goals 的
+> “不引入新依赖”由此修订为“不引入除 `yaml_serde` 之外的新依赖”。不提供 TOML 兼容层。
 
 | 键 | 必填 | 默认 | 含义 |
 |---|---|---|---|
@@ -202,7 +211,20 @@ Supervisor 以退出码为唯一依据分类子进程的退出，不解析 stder
 | `bind` | 是 | — | 健康探活地址的基址，如 `127.0.0.1:8080`；必须等于子进程配置的 `service.bind` |
 | `rebuild_command` | 否 | `cargo build --locked --release -p octog-core` | 回退后在受管检出内执行的重建命令 |
 | `rebuild_timeout_millis` | 否 | `1800000` | 重建超时 |
-| `[supervisor.probe] deadline_millis` / `interval_millis` / `request_timeout_millis` | 否 | `60000` / `500` / `2000` | §2 的探活预算 |
+| `probe.deadline_millis` / `interval_millis` / `request_timeout_millis` | 否 | `60000` / `500` / `2000` | §2 的探活预算 |
+
+```yaml
+supervisor:
+  managed_root: 'D:\octog'
+  checkout: 'D:\octog\src'
+  child_command: 'D:\octog\target\release\octog.exe'
+  bind: '127.0.0.1:8080'
+  rebuild_timeout_millis: 1800000
+  probe:
+    deadline_millis: 60000
+```
+
+Windows 路径请用单引号：双引号字符串会解释反斜杠转义。
 
 `child_env` 的默认白名单就是 octog-core `Config::from_env()`
 （`crates/octog-core/src/bootstrap/config.rs`）实际读取的变量集合，逐一列出：
@@ -289,7 +311,7 @@ E2 与 E3 共同保证回退只跨一个提交：当前运行的是稳定提交�
    受管检出**，运维不得在 `run` 进行中修改它。**绝不**执行 `git clean`，**绝不**对受管
    检出以外的任何仓库执行 Git 写操作。
 3. 恰好一次重建：在受管检出内以环境 `OCTOG_COMMIT=<anchor.commit>` 运行构建命令
-   （`[supervisor] rebuild_command`，默认 `cargo build --locked --release -p octog-core`），
+   （`supervisor.rebuild_command`，默认 `cargo build --locked --release -p octog-core`），
    有超时（`rebuild_timeout_millis`，默认 1800000）。失败 → `Stop`。重建进程同样
    `env_clear()`，只放行与子进程相同的平台白名单（Windows `USERPROFILE` / `APPDATA` /
    `LOCALAPPDATA` / `TEMP` / `TMP`、`SystemRoot`；Unix `HOME`）加 `PATH`、`CARGO_HOME`、
@@ -352,7 +374,7 @@ Supervisor 不依赖 octog-core，因此它在类型层面就无法接触 Task/O
 
 | 规则 | 检查内容 | 语料（放行 / 拒绝） |
 |---|---|---|
-| R1 依赖白名单 | `crates/octog-supervisor` 的 `[dependencies]` 只能是：`tokio`、`tokio-util`、`serde`、`serde_json`、`thiserror`、`anyhow`、`tracing`、`reqwest`、`getrandom`（`std` 不计） | `v57_phase22_allowlist`（exit 0） |
+| R1 依赖白名单 | `crates/octog-supervisor` 的 `[dependencies]` 只能是：`tokio`、`tokio-util`、`serde`、`serde_json`、`yaml_serde`、`thiserror`、`anyhow`、`tracing`、`reqwest`、`getrandom`（`std` 不计） | `v57_phase22_allowlist`（exit 0）、`v72_supervisor_yaml_serde_allowed`（exit 0） |
 | R2 禁止业务依赖 | `crates/octog-supervisor` 不得依赖 `octog-core`、`sqlx`、`rmcp`、`agent-client-protocol`、`axum`、任何引擎/模型 SDK | `v58_supervisor_depends_on_core_denied`（exit 1） |
 | R3 禁止反向依赖 | 除 `crates/octog-supervisor` 自身外，任何 `crates/` 产品 crate 不得依赖 `octog-supervisor` | `v59_core_depends_on_supervisor_denied`（exit 1） |
 | R4 存储与 SDK | `crates/octog-supervisor` 不得依赖存储驱动或协议 SDK（与 R2 的 storage/SDK 子集对应） | `v60_supervisor_storage_dep_denied`（exit 1） |
@@ -376,6 +398,7 @@ crates/octog-supervisor/
   src/main.rs              # 二进制 octog-supervisor：参数解析、装配、退出码
   src/lib.rs               # pub mod contracts; pub mod domain; pub mod adapters;
   src/domain/decision.rs   # 纯决策核心：探活预算、分类、资格 E0–E6、计数、脱敏
+  src/domain/config.rs     # 配置文档解析（严格 YAML，§4b 实施期修订）
   src/adapters/process.rs  # spawn / env_clear / 进程树回收
   src/adapters/probe.rs    # reqwest 客户端，redirect::Policy::none()
   src/adapters/git.rs      # rev-parse / status / reset --hard，只以受管检出为工作目录
@@ -402,7 +425,7 @@ crates/octog-supervisor/
 
 | 规则 | 放行语料 | 拒绝语料 |
 |---|---|---|
-| R1 依赖白名单 | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied`（白名单外的 `sqlx`） |
+| R1 依赖白名单 | `v57_phase22_allowlist`、`v72_supervisor_yaml_serde_allowed` | `v60_supervisor_storage_dep_denied`（白名单外的 `sqlx`）、`v73_supervisor_unlisted_dep_denied`（白名单外的 `toml`） |
 | R2 禁止 `octog-core` | `v57_phase22_allowlist` | `v58_supervisor_depends_on_core_denied` |
 | R3 禁止反向依赖 | `v57_phase22_allowlist` | `v59_core_depends_on_supervisor_denied` |
 | R4 禁止存储/SDK | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied` |
