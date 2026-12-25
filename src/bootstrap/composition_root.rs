@@ -60,9 +60,7 @@ use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
 use crate::contracts::agent_spec::AgentSpecError;
 use crate::contracts::errors::AgentError;
 use crate::contracts::events::DomainEvent;
-use crate::contracts::harness::{
-    HarnessReadiness, PluginLoadResult, ReadinessReason, ReadinessStatus,
-};
+use crate::contracts::harness::{PluginLoadResult, ReadinessReason, ReadinessStatus};
 use crate::contracts::notices::NoticeRepository;
 use crate::contracts::orchestration::{
     AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
@@ -104,6 +102,13 @@ use crate::runtime::watchdog::TaskWatchdog;
 
 use super::{Config, LlmSettings, SignalSourceSettings, config};
 
+/// One resolved harness row shown by `octog agents validate`.
+pub(super) struct ReportedHarness {
+    pub key: String,
+    pub harness_id: String,
+    pub status: ReadinessStatus,
+}
+
 /// Only the fields safe to display leave the validation path. In particular the report
 /// never contains a prompt, a Skill body, launcher arguments or a raw plugin rejection.
 pub(super) struct ValidationReport {
@@ -111,7 +116,7 @@ pub(super) struct ValidationReport {
     pub version: u32,
     pub executor: String,
     pub peers: usize,
-    pub harnesses: Vec<HarnessReadiness>,
+    pub harnesses: Vec<ReportedHarness>,
     pub skills: Vec<String>,
     pub quarantined: Vec<PathBuf>,
     pub errors: Vec<String>,
@@ -160,10 +165,8 @@ pub(super) fn validate_agent_directory(
                 } else {
                     missing
                 };
-                (Some(harness.id), status)
+                (harness.id, status)
             }
-            // Conditional aliases are valid declarations even without a local bridge.
-            Resolution::Unresolved(UnresolvedReason::NoUpstreamBridge) => (None, missing),
             Resolution::Unresolved(UnresolvedReason::UnknownName) => {
                 errors.push(format!(
                     "{}: executor.config.harness: unknown harness {key:?}",
@@ -172,7 +175,7 @@ pub(super) fn validate_agent_directory(
                 continue;
             }
         };
-        harnesses.push(HarnessReadiness {
+        harnesses.push(ReportedHarness {
             key: key.clone(),
             harness_id,
             status,

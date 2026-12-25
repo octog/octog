@@ -72,7 +72,7 @@ If step 3 is rejected, or the bridge does not advertise the method, readiness is
 the category `mode-unsupported`. If the bridge cannot apply the isolation of steps 1–2, the
 category is `isolation-unsupported`. If the harness is a brain candidate and the behavioral
 probe of §Reference → "Brain confinement probe" has not passed, the category is
-`attestation-failed`. The brain's harness is not among the seven `configured_harnesses` keys;
+`attestation-failed`. The brain's harness is not among the two `configured_harnesses` keys;
 when it is not ready, `octog run` fails immediately with the bridge id and the category. A
 worker harness that fails becomes unselectable; the run continues only if the brain is ready
 and at least one worker harness remains selectable.

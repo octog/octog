@@ -190,7 +190,7 @@ impl ReadinessStatus {
 /// One row of the readiness report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessReadiness {
-    /// One of the seven agreed harness keys (RFC 0006 §1.4).
+    /// One of the agreed worker harness keys (RFC 0006 §1.4).
     pub key: String,
     /// Status of that harness.
     pub status: ReadinessStatus,
