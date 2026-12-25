@@ -247,6 +247,9 @@ impl AsRef<str> for Candidate {
 impl DirectorySource {
     /// Blocking scan entry point; the caller owns the blocking task (RFC 0229 §4).
     ///
+    /// Both platforms use `scan_candidates` for continuation. `with_poll_counters`
+    /// publishes counters only after the entire poll succeeds.
+    ///
     /// Returns `Changed { budget_exhausted: true, .. }` with `resume_after` set to the last
     /// processed relative path when a read budget runs out; the next poll continues after that
     /// point, and the poll after a finished continuation is a full scan again. Enumeration

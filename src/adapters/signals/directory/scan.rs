@@ -50,7 +50,8 @@ pub(super) fn with_poll_counters(
 }
 
 /// Candidates expose only their UTF-8 relative path, with slash separators on both
-/// platforms. The reader retains the native handles and checks identity before hashing.
+/// platforms. The final segment supplies the headline on both platforms. The reader
+/// retains the native handles and checks identity before hashing.
 pub(super) fn scan_candidates<T: AsRef<str>>(
     source_id: &SignalSourceId,
     limits: &DirectoryLimits,
@@ -210,11 +211,13 @@ mod tests {
         assert_eq!(second.cursor().resume_after, None);
         assert_eq!(source.counters().skipped_too_large, 0);
 
+        let prior = source.counters();
         std::fs::write(root.path().join("e"), b"oversized").unwrap();
         assert!(matches!(
             source.scan(None),
             Err(SignalSourceError::TooLarge { .. })
         ));
+        assert_eq!(source.counters(), prior);
     }
 
     #[test]

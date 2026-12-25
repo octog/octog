@@ -153,10 +153,10 @@ cargo run --locked --quiet -p octog-archcheck
 
 The standalone binary check below and all-target Clippy are both required. Run both from the
 workspace root with the pinned Rust toolchain, the committed lockfile and no extra feature flags.
-CI runs this check first in the `clippy` matrix job and a failure fails that job. It checks the
-selected binary with workspace resolution on the runner's host target. This catches missing
-production features masked by dev-dependencies without claiming isolation from the workspace or
-coverage of other targets. Branch protection is configured separately on GitHub.
+CI runs this check first in the `clippy` matrix job and a failure fails that job. It type-checks
+the selected binary with workspace resolution on the runner's host target. This catches missing
+production features masked by dev-dependencies. It does not link the binary, isolate features
+from the workspace or cover other targets. Branch protection is configured separately on GitHub.
 
 ```
 cargo check --locked -p octog --bin octog

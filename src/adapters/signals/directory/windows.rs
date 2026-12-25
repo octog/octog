@@ -276,6 +276,9 @@ impl AsRef<str> for Candidate {
 impl DirectorySource {
     /// Blocking scan entry point; the caller owns the blocking task (RFC 0229 §4).
     ///
+    /// Both platforms use `scan_candidates` for continuation. `with_poll_counters`
+    /// publishes counters only after the entire poll succeeds.
+    ///
     /// A skipped file advances the checkpoint without adding a manifest entry. A full
     /// scan considers it again. Inspect skip counters for files that repeatedly fail.
     pub fn scan(&self, cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {

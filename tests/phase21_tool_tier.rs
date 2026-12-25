@@ -1607,8 +1607,9 @@ async fn tool_unrepresentable_file_name_is_rejected_not_skipped() {
     let name = std::ffi::OsStr::from_bytes(b"\xff.py");
     let created = std::fs::write(tool_dir.join(name), "print(1)\n");
     // Only byte-preserving filesystems exercise the validator and audit below.
-    // On macOS the direct Unix dependency rustix maps Errno::ILSEQ to libc's
-    // EILSEQ. Accept only that exact OS error from APFS fixture creation.
+    // APFS on Apple silicon returned EILSEQ at fixture creation (octog/octog#49).
+    // The direct Unix dependency rustix supplies libc's mapping. Any other
+    // creation error must fail the test so a change in OS behavior is visible.
     // The in-memory manifest test covers the same raw bytes on every Unix host.
     #[cfg(target_os = "macos")]
     if let Err(error) = &created

@@ -98,7 +98,7 @@ impl DirectoryLimits {
     }
 }
 
-/// Counters of the most recent scan; only typed counts, never names or contents.
+/// Counters of the most recent successful scan, excluding names and contents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanCounters {
     /// Regular files read and hashed.
@@ -112,6 +112,7 @@ pub struct ScanCounters {
     pub skipped_too_large: usize,
 }
 
+// Only the native adapters enumerate candidates. Unsupported targets fail at construction.
 #[cfg(any(unix, windows))]
 mod scan;
 

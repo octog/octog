@@ -1276,10 +1276,6 @@ mod tests {
                 Err(ToolError::UnrepresentablePath)
             ));
         }
-        assert_eq!(
-            relative_path(root, &root.join("sub/café.py")).unwrap(),
-            "sub/café.py"
-        );
     }
 
     #[cfg(windows)]
@@ -1299,10 +1295,16 @@ mod tests {
     #[test]
     fn manifest_rejects_paths_outside_the_root_and_parent_components() {
         let root = Path::new("tools");
+        assert_eq!(
+            relative_path(root, &root.join("sub").join("café.py")).unwrap(),
+            "sub/café.py"
+        );
         for path in [
             Path::new("/run.py"),
             Path::new("other/run.py"),
             Path::new("tools/../run.py"),
+            #[cfg(windows)]
+            Path::new(r"C:\tools\run.py"),
         ] {
             assert!(matches!(
                 relative_path(root, path),
