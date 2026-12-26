@@ -25,6 +25,10 @@ HTTP 契约。它只回答“现在从主服务能调用什么”；库级契约
 `commit` 来自编译期 `OCTOG_COMMIT`；无效或缺失时为 `unknown`。`boot_id` 每次启动生成；Supervisor 可
 通过 `OCTOG_BOOT_ID` 注入。旧探针不得继续检查纯文本 `ok`。启动退出码与数据目录 lease 见部署文档。
 
+启动时，服务按组校验所有已存任务的字段并解析每种状态。校验失败会阻止启动。启动后，
+`/readyz` 检查所需列，按主键顺序最多读取第一条任务，空表也可就绪。
+探测不检查其余历史记录、其他表或索引。旧数据或内部记录的存储时间戳可以为零。
+
 ## Task API
 
 Task API 是持久生命周期管理 API，不是模型对话 API。创建 Task 只写入初始 `Created` 记录，不接收
@@ -49,6 +53,13 @@ Prompt，不注册工作，不启动 Engine 调用。
 模型输出、凭据或完整路径。快照失败返回不带原因的 `503`。当前 Background Track 队列块是占位：容量是配置
 常量，计数恒为 `0`。
 
+按 `(created_at, id)` 升序排列时，`current_task_id` 取最后一个运行中的任务。
+在 `updated_at` 最大的失败任务中，`recent_failed_task_id` 取同一排序下的第一个。
+没有匹配任务或选中的历史 ID 超过 255 字节时，对应 ID 为 `null`。计数和最近失败时间仍包含这些任务。
+存储的 ID 必须非空且只含可打印的 ASCII 字符。列表和监控可能返回新请求不接受的历史 ID，
+例如 `legacy__child`。升级保留这些 ID 和引用。存储不可用或任一组校验失败时，`/api/status`
+和 `/metrics` 均返回 `503`，不暴露具体记录或底层错误。
+
 ## 指标
 
 `GET /metrics` 以 Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`）输出同一份脱敏快照：
@@ -62,6 +73,10 @@ Prompt，不注册工作，不启动 Engine 调用。
 `GET /api/watchdog/events` 以 Server-Sent Events 广播 `task_timeout`。载荷只含 Task id。每个订阅者
 有有界缓冲；慢消费者会跳过错过的事件，事件不重排、不回放。需要精确状态的客户端必须调用 Task API
 重新同步。优雅停机会主动结束所有流。
+
+看门狗只广播已经提交的超时。若任务自扫描后发生变化或已删除，看门狗会静默跳过。
+操作仍在执行或结果未知且尚待复核时，任务也不会超时。看门狗继续处理后续任务，
+并在本轮扫描结束时通过 tracing 发出一条警告，分别报告这两类操作阻止超时的次数。
 
 ## Inbox
 

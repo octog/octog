@@ -34,6 +34,28 @@ pub struct TaskStatusSummary {
     pub recent_failed_at_millis: Option<u64>,
 }
 
+impl TaskStatusSummary {
+    /// Count legacy tasks without publishing an oversized or truncated identity.
+    pub(crate) fn visible_id(id: &str) -> Option<String> {
+        // The monitoring response is bounded even for IDs predating spec §8.0.
+        const MAX_VISIBLE_ID_BYTES: usize = 255;
+        (id.len() <= MAX_VISIBLE_ID_BYTES).then(|| id.to_owned())
+    }
+
+    /// Keep zero-count states and their order identical for every monitoring source.
+    pub(crate) fn empty() -> Self {
+        Self {
+            counts: TaskStatus::ALL
+                .into_iter()
+                .map(|status| TaskStatusCount { status, count: 0 })
+                .collect(),
+            current_task_id: None,
+            recent_failed_task_id: None,
+            recent_failed_at_millis: None,
+        }
+    }
+}
+
 /// Number of Tasks in one lifecycle status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStatusCount {

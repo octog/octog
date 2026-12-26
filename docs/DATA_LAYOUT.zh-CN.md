@@ -24,9 +24,9 @@
 
 ## SQLite 表组
 
-数据库由 `migrations/0001_initial.sql` 到 `0021_resource_lock_attempt_ownership.sql` 追加式创建。
-0021 将每个资源租约绑定到 Attempt，并清除无法验证 Attempt 归属的旧租约；恢复后的执行必须重新获取。
-按当前职责分组：
+数据库由 `migrations/0001_initial.sql` 到 `0022_task_monitoring_indexes.sql` 追加式创建。
+0021 将每个资源租约绑定到 Attempt，并清除无法验证 Attempt 归属的旧租约。恢复后的执行必须重新获取。
+0022 为监控和看门狗扫描增加两个任务索引，详见[升级步骤](DEPLOYMENT.zh-CN.md#大型任务数据库升级)。
 
 | 表组 | 表 | 作用 |
 | --- | --- | --- |

@@ -912,17 +912,24 @@ async fn build_persistent_with_registry(
     let notice_metrics = Arc::new(NoticeMetrics::default());
     notice_metrics.record_unknown(recovered_notices);
     let task_ledger = SqliteTaskLedger::new(pool.clone());
+    // Validate all rows through grouped predicates and parse each status at
+    // startup. Subsequent readiness probes read at most one task.
+    task_ledger.task_summary(&[]).await?;
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
     let watchdog_feed = TaskWatchdogFeed::new(64);
     let watchdog = Arc::new(
-        TaskWatchdog::new(
+        TaskWatchdog::paged(
             Arc::new(task_ledger.clone()),
             Duration::from_secs(5),
             Duration::from_secs(300),
         )
         .with_timeout_sink(Arc::new(FeedSink(watchdog_feed.clone()))),
     );
-    let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
+    let health_ledger = task_ledger.clone();
+    let health = Arc::new(StorageReadiness::from_probe(move || {
+        let ledger = health_ledger.clone();
+        async move { ledger.probe().await }
+    }));
     let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
     let operation_review_host =
         Arc::new(OperationReviewHostService::new(operation_review_repository));
@@ -1013,6 +1020,7 @@ async fn build_persistent_with_registry(
             .map(str::to_string)
             .collect(),
     )
+    .with_task_summary(|ledger, selected| Box::pin(ledger.task_summary(selected)))
     .with_clock(Arc::new(system_epoch_millis));
     composition.watchdog = Some(watchdog.clone());
     composition.watchdog_feed = Some(watchdog_feed.clone());
@@ -1531,6 +1539,153 @@ impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueStat
 
     fn capacity(&self) -> [u64; 3] {
         [6, 3, 1]
+    }
+}
+
+#[cfg(test)]
+mod monitoring_tests {
+    use super::*;
+    use crate::contracts::models::{TaskId, TaskStatus};
+    use crate::contracts::ports::{CreateTaskRequest, TaskRepository, TaskTransition};
+    use crate::runtime::watchdog::TaskTimeoutSink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn monitoring_keeps_the_aggregate_with_either_builder_order() {
+        use crate::contracts::ports::RuntimeMonitoring;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("octog.db")).await.unwrap();
+        migration_delta_after_second_run(&pool).await.unwrap();
+        let ledger = SqliteTaskLedger::new(pool.clone());
+        for (id, status) in [
+            ("queued", TaskStatus::Queued),
+            ("failed", TaskStatus::Failed),
+        ] {
+            ledger
+                .create(CreateTaskRequest {
+                    task_id: TaskId::new(id),
+                    status,
+                    created_at_millis: 1,
+                })
+                .await
+                .unwrap();
+        }
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let with_reader =
+            |monitor: RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>| {
+                monitor.with_task_summary(|ledger, selected| {
+                    READS.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(ledger.task_summary(selected))
+                })
+            };
+        fn queued(status: TaskStatus) -> bool {
+            status == TaskStatus::Queued
+        }
+        for reader_first in [true, false] {
+            let monitor = RuntimeStatusMonitor::new(
+                ledger.clone(),
+                SqliteResourceLockRepository::new(pool.clone()),
+                RuntimeQueue::new(Arc::new(EmptyRuntimeQueueState)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let monitor = if reader_first {
+                with_reader(monitor).with_error_source(queued)
+            } else {
+                with_reader(monitor.with_error_source(queued))
+            };
+            let before = READS.load(Ordering::Relaxed);
+            let snapshot = monitor.snapshot().await.unwrap();
+            assert_eq!(READS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(
+                snapshot.tasks.recent_failed_task_id.as_deref(),
+                Some("queued")
+            );
+        }
+    }
+
+    // Deterministically interleave committed state transitions after A times out and
+    // before the watchdog reaches B on the same page of the persistent store.
+    struct RequeueAfterFirst(SqliteTaskLedger);
+    impl TaskTimeoutSink for RequeueAfterFirst {
+        fn timed_out(&self, id: &str) {
+            if id != "a" {
+                return;
+            }
+            let ledger = self.0.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        use TaskStatus::{Queued, Running, WaitingApproval};
+                        for (from, to) in [
+                            (Running, WaitingApproval),
+                            (WaitingApproval, Queued),
+                            (Queued, Running),
+                        ] {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64;
+                            ledger
+                                .commit_transition(TaskTransition {
+                                    task_id: TaskId::new("b"),
+                                    from,
+                                    to,
+                                    event_kind: format!("test.{}", to.as_str()),
+                                    event_payload: "{}".into(),
+                                    outbox_event_id: format!("b-{}", to.as_str()),
+                                    outbox_topic: "task.lifecycle".into(),
+                                    timestamp_millis: now,
+                                })
+                                .await
+                                .unwrap();
+                        }
+                        let fresh = ledger.get(&TaskId::new("b")).await.unwrap();
+                        assert_eq!(fresh.status, Running);
+                        assert!(fresh.updated_at_millis > 1);
+                    });
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewed_task_must_not_time_out_from_an_old_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("octog.db")).await.unwrap();
+        migration_delta_after_second_run(&pool).await.unwrap();
+        let ledger = SqliteTaskLedger::new(pool);
+        for id in ["a", "b"] {
+            ledger
+                .create(CreateTaskRequest {
+                    task_id: TaskId::new(id),
+                    status: TaskStatus::Running,
+                    created_at_millis: 1,
+                })
+                .await
+                .unwrap();
+        }
+        let watcher = TaskWatchdog::paged(
+            Arc::new(ledger.clone()),
+            Duration::from_secs(5),
+            Duration::from_secs(300),
+        )
+        .with_timeout_sink(Arc::new(RequeueAfterFirst(ledger.clone())));
+        let expired = watcher.scan().await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].task_id.as_str(), "a");
+        let b = ledger.get(&TaskId::new("b")).await.unwrap();
+        assert_eq!(b.status, TaskStatus::Running);
+        let events = ledger.events(&b.task_id).await.unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|event| event.kind != "task.timeout"));
     }
 }
 

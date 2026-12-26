@@ -31,7 +31,7 @@ facts even at the type level.
 
 ```text
 TaskWatchdog (background loop, production-wired)
-   |  scan() persisted Running tasks; timeout -> TaskStatus::Failed
+   |  read expired Running tasks in pages and recheck status and update time before failing each task
    |  in one BEGIN IMMEDIATE transaction: status + task_events + outbox
    v
 Failed / task.timeout event + outbox row + SSE task_timeout

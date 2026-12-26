@@ -27,9 +27,10 @@ configured, these paths are not created.
 ## SQLite table groups
 
 The database is created incrementally by `migrations/0001_initial.sql` through
-`0021_resource_lock_attempt_ownership.sql`. Migration 0021 binds each resource lease to an Attempt
-and discards legacy leases whose Attempt ownership cannot be verified; recovered execution must
-reacquire them. Grouped by current responsibility:
+`0022_task_monitoring_indexes.sql`. Migration 0021 binds each resource lease to an Attempt
+and discards legacy leases whose Attempt ownership cannot be verified. Recovered execution must
+reacquire them. Migration 0022 adds two task indexes for monitoring and watchdog scans.
+See the [upgrade procedure](DEPLOYMENT.md#upgrading-a-large-task-database).
 
 | Table group | Tables | Purpose |
 | --- | --- | --- |
