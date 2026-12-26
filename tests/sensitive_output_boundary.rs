@@ -11,7 +11,7 @@
 //! 2. error chains (`Display`, `Debug`, the source chain and context wrappers);
 //! 3. `tracing` span fields, including values that `#[instrument]` records automatically;
 //! 4. the arguments and environment of child processes. The arguments of the MCP server, the
-//!    ACP agent and the cargo gate are compared with what was configured. The shell receives
+//!    ACP agent, the cargo gate and the worker are compared with what was configured. The shell receives
 //!    one command line, so only its environment is asserted (`child_process` says which spawn
 //!    site covers what).
 //!

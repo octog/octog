@@ -17,6 +17,7 @@
 //! | ACP agent (`AcpEngine`) | asserted | asserted: the configured list, unchanged |
 //! | cargo gate (`CargoGateRunner`, Unix only) | asserted | asserted: the gate command |
 //! | shell (`sys_os_shell`) | asserted | not asserted |
+//! | worker (`LocalWorkerLauncher`) | asserted | asserted: the configured list, unchanged |
 //!
 //! The fixtures are this test binary itself. No interpreter such as `perl` is needed, so no
 //! spawn site is left unchecked because a program is missing on the host.
@@ -25,7 +26,7 @@
 //! as the single `-c` argument of the shell, so there is no argument list to compare. The test
 //! asserts that the command runs and lists the environment the shell hands to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,16 +65,31 @@ const GATE_TEST: &str =
 /// Name of the script that the gate starts: the test binary is its interpreter.
 #[cfg(unix)]
 const GATE_FIXTURE_SCRIPT: &str = "gate-fixture";
+const WORKER_TEST: &str = "child_process::worker_child_receives_only_the_allowlisted_environment";
+/// A host variable that the worker command copies explicitly. Its value is not a credential.
+const WORKER_ALLOWED: &str = "OCTOG_BOUNDARY_TEST_WORKER_ALLOWED";
 /// Name of the link to the test binary that the script names in its shebang line.
 #[cfg(unix)]
 const GATE_FIXTURE_BINARY: &str = "gate-fixture-binary";
 
-/// The host credentials placed in the environment of every driver run.
+/// The host variables placed in the environment of every driver run: two credentials, which no
+/// child may receive, and one ordinary variable that only the worker command allows.
 fn host_credentials() -> Vec<(&'static str, &'static str)> {
     vec![
         (HOST_CREDENTIAL, secret("key assignment")),
         ("OCTOG_BOUNDARY_TEST_REGISTRY", secret("URL credential")),
+        (WORKER_ALLOWED, "synthetic value allowed for a worker"),
     ]
+}
+
+/// A variable name as sets are compared: exactly as written, except on Windows, where the
+/// environment is case-insensitive.
+fn folded_name(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
 }
 
 /// Variable names from the `NAME=value` lines a child printed.
@@ -579,6 +595,136 @@ async fn acp_agent_child_receives_only_the_isolated_environment() {
                 assert_no_secret(text, form);
                 assert_no_canary(text, form);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Child Task worker started by the local worker launcher
+// ---------------------------------------------------------------------------
+
+/// Fail-closed: the worker process receives exactly the host variables of its allowlist and the
+/// variables its command allows explicitly, so no credential of the host reaches it; its
+/// arguments arrive exactly as configured.
+#[tokio::test]
+async fn worker_child_receives_only_the_allowlisted_environment() {
+    use octog::adapters::engines::acp::worker::LocalWorkerLauncher;
+    use octog::contracts::orchestration::{LaunchCommand, WorkerLauncher};
+
+    if report_fixture_environment().is_some() {
+        return;
+    }
+    match role() {
+        Role::Driver => {
+            let directory = tempfile::TempDir::new().expect("temporary directory");
+            let fixture = directory.path().join("fixture.json");
+            let executable = std::env::current_exe().expect("test binary");
+            let arguments = vec![
+                "--exact".to_string(),
+                WORKER_TEST.to_string(),
+                "--nocapture".to_string(),
+                format!("{ENV_FILE_PREFIX}{}", fixture.display()),
+            ];
+            let command = LaunchCommand {
+                executable: executable.display().to_string(),
+                arguments: arguments.clone(),
+                env_allowlist: vec![WORKER_ALLOWED.to_string()],
+                vendor: None,
+            };
+            let launcher = LocalWorkerLauncher::new([("synthetic".to_string(), command.clone())]);
+            let worker = launcher
+                .launch(&command, &directory.path().display().to_string())
+                .await
+                .expect("the worker is launched");
+
+            // The launcher returns as soon as the process exists. The fixture reports and ends
+            // on its own; the wait for its report is bounded.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut report = None;
+            while report.is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the worker process did not report its environment"
+                );
+                report = std::fs::read_to_string(&fixture)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                if report.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            launcher
+                .terminate(&worker)
+                .await
+                .expect("the worker is stopped");
+
+            // The contract of the launcher: the host allowlist, and the variables that the
+            // command allows. A variable of the lists that the host does not set is not sent.
+            #[cfg(not(windows))]
+            let contract: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM", WORKER_ALLOWED];
+            #[cfg(windows)]
+            let contract: &[&str] = &[
+                "PATH",
+                "LANG",
+                "LC_ALL",
+                "TERM",
+                WORKER_ALLOWED,
+                "SYSTEMROOT",
+                "COMSPEC",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "TEMP",
+                "TMP",
+            ];
+            let expected: Vec<String> = contract
+                .iter()
+                .filter(|name| std::env::var_os(name).is_some())
+                .map(|name| folded_name(name))
+                .collect();
+            publish(&json!({
+                "fixture": report,
+                "argv": arguments,
+                "expected": expected,
+            }));
+        }
+        Role::Coordinator => {
+            let report = drive(WORKER_TEST, &host_credentials());
+            assert_ran(&report["fixture"], "the worker process");
+            let fixture = read_report(&report["fixture"]);
+
+            // Environment: the variables of the contract that the host sets, and no other.
+            let names = names_from_report(&fixture["env_names"]);
+            let expected: BTreeSet<String> =
+                lines_from_report(&report["expected"], "expected names")
+                    .into_iter()
+                    .collect();
+            assert!(
+                expected.contains(&folded_name("PATH")),
+                "the host sets `PATH`, so the worker must receive it: {expected:?}"
+            );
+            assert!(
+                expected.contains(&folded_name(WORKER_ALLOWED)),
+                "the command allows one host variable, so the worker must receive it: {expected:?}"
+            );
+            let received: BTreeSet<String> = names.iter().map(|name| folded_name(name)).collect();
+            let missing: Vec<_> = expected.difference(&received).collect();
+            let extra: Vec<_> = received.difference(&expected).collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "the worker process received variables outside its contract ({extra:?}) or missed one of its contract ({missing:?})"
+            );
+            assert!(
+                !names.iter().any(|name| name.contains(HOST_CREDENTIAL)),
+                "the worker process received the host credential variable"
+            );
+            for name in &names {
+                assert_no_secret(name, "a variable name");
+                assert_no_canary(name, "a variable name");
+            }
+
+            // Arguments: exactly what was configured, in order.
+            assert_arguments_unchanged(&report, &fixture, "the worker process");
         }
     }
 }
