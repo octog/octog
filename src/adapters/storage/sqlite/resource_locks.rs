@@ -45,6 +45,18 @@ fn normalize(keys: &[String]) -> Result<Vec<String>, LockError> {
     Ok(sorted)
 }
 
+// An invalid interval must never evict a holder or shorten a lease through
+// integer wraparound. The current time is independent of the caller's TTL.
+fn lease_times(request: &ResourceLeaseRequest) -> Result<(i64, i64), LockError> {
+    let now = i64::try_from(request.now_millis).map_err(|_| LockError::InvalidLeaseTime)?;
+    let expires =
+        i64::try_from(request.expires_at_millis).map_err(|_| LockError::InvalidLeaseTime)?;
+    if expires <= now {
+        return Err(LockError::InvalidLeaseTime);
+    }
+    Ok((now, expires))
+}
+
 fn storage_to_lock(error: StorageError, key: String) -> LockError {
     match error {
         StorageError::Conflict { .. } => LockError::Conflict {
@@ -78,7 +90,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
             .unwrap_or_else(|| "all locks".to_string());
         let task_id = request.task_id.as_str();
         let attempt_id = request.attempt_id.as_str();
-        let now = request.now_millis;
+        let (now, expires) = lease_times(&request)?;
         let mut tx = begin_immediate(&self.pool)
             .await
             .map_err(|error| storage_to_lock(error, error_key.clone()))?;
@@ -110,7 +122,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
         let keys_json = serde_json::to_string(&keys).expect("serialize resource keys");
 
         sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
-            .bind(now as i64)
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(|error| busy_as_conflict(error).into_lock(keys[0].clone()))?;
@@ -120,7 +132,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
              WHERE expires_at > ? AND (owner_task_id <> ? OR owner_attempt_id <> ?) \
              AND key IN (SELECT value FROM json_each(?)) ORDER BY key LIMIT 1",
         )
-        .bind(now as i64)
+        .bind(now)
         .bind(task_id)
         .bind(attempt_id)
         .bind(&keys_json)
@@ -147,7 +159,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
             .bind(key)
             .bind(task_id)
             .bind(attempt_id)
-            .bind(request.expires_at_millis as i64)
+            .bind(expires)
             .execute(&mut *tx)
             .await
             .map_err(|error| busy_as_conflict(error).into_lock(key.clone()))?
@@ -178,9 +190,9 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
             });
         }
         let keys_json = serde_json::to_string(&keys).expect("serialize resource keys");
+        let (now, expires) = lease_times(&request)?;
         let task_id = request.task_id;
         let attempt_id = request.attempt_id;
-        let now = request.now_millis;
         let mut tx = begin_immediate(&self.pool)
             .await
             .map_err(|error| storage_to_lock(error, task_id.to_string()))?;
@@ -207,7 +219,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
              WHERE expires_at > ? AND (owner_task_id <> ? OR owner_attempt_id <> ?) \
              AND key IN (SELECT value FROM json_each(?)) ORDER BY key LIMIT 1",
         )
-        .bind(now as i64)
+        .bind(now)
         .bind(task_id.as_str())
         .bind(attempt_id.as_str())
         .bind(&keys_json)
@@ -248,10 +260,7 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
                 key,
             });
         }
-        if let Some((key, _)) = rows
-            .iter()
-            .find(|(_, expires_at)| *expires_at <= now as i64)
-        {
+        if let Some((key, _)) = rows.iter().find(|(_, expires_at)| *expires_at <= now) {
             let key = key.clone();
             tx.rollback()
                 .await
@@ -266,10 +275,10 @@ impl ResourceLockRepository for SqliteResourceLockRepository {
              WHERE owner_task_id = ? AND owner_attempt_id = ? AND expires_at > ? \
              AND key IN (SELECT value FROM json_each(?))",
         )
-        .bind(request.expires_at_millis as i64)
+        .bind(expires)
         .bind(task_id.as_str())
         .bind(attempt_id.as_str())
-        .bind(now as i64)
+        .bind(now)
         .bind(&keys_json)
         .execute(&mut *tx)
         .await
