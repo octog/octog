@@ -27,9 +27,11 @@
 //!   as a failure.
 //!
 //! If a test here exposes a product defect, the result is reported as `FAIL` or `BLOCKED`; the
-//! product code is not changed to make the test pass. One test is in that state today:
-//! `child_process::acp_agent_stderr_with_a_credential_reaches_no_output` is ignored, it fails
-//! with `-- --ignored`, and the acceptance matrix of octog/octog#63 reports the item as `FAIL`.
+//! product code is changed only when the maintainer authorizes the fix. That happened once:
+//! `child_process::acp_agent_stderr_with_a_credential_reaches_no_output` reported the standard
+//! error of an ACP agent in the startup error and in a `tracing` field (`FAIL`, octog/octog#74).
+//! The maintainer authorized the product fix inside this pull request; the product now withholds
+//! the text and reports its size, and the item is `PASS`.
 
 // The test files of the four surfaces live in a directory of their own, so they are not
 // mistaken for standalone integration tests.

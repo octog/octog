@@ -52,8 +52,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::support::{
-    CONFIGURED_CREDENTIAL, Capture, DATA_DIR_PREFIX, ENV_FILE_PREFIX, HOST_CREDENTIAL, Role,
-    assert_no_canary, assert_no_secret, common_host_allowlist, drive, drive_ignored, publish,
+    CANARY, CONFIGURED_CREDENTIAL, Capture, DATA_DIR_PREFIX, ENV_FILE_PREFIX, HOST_CREDENTIAL,
+    Role, assert_no_canary, assert_no_secret, common_host_allowlist, drive, publish,
     report_fixture_environment, role, secret,
 };
 
@@ -730,7 +730,7 @@ async fn worker_child_receives_only_the_allowlisted_environment() {
 }
 
 // ---------------------------------------------------------------------------
-// ACP agent standard error (a known product defect)
+// ACP agent standard error
 // ---------------------------------------------------------------------------
 
 /// Argument that makes the fixture agent write synthetic credentials to its standard error. The
@@ -744,27 +744,42 @@ fn stderr_fixture_mode() -> Option<String> {
     std::env::args().find_map(|argument| argument.strip_prefix(STDERR_PREFIX).map(str::to_string))
 }
 
-/// A-04 for the error chain and the `tracing` fields. **Result: FAIL** (known product defect).
+/// What the fixture agent writes to its standard error.
 ///
-/// An agent writes two synthetic credentials to its standard error before the handshake
-/// completes. The contract requires that they appear in no rendered form of the startup error
-/// and in no `tracing` field. The product puts the standard error of the agent into
-/// `EngineError::StartupFailed.reason` and into the `stderr` field of a `warn!` event, so the
-/// assertions fail on the current product (`SpawnedAgent::early_exit_error` in
-/// `src/adapters/engines/acp/process.rs`, and the `warn!` in
-/// `src/adapters/engines/acp/mod.rs`). This task changes no product code, so the test is
-/// ignored to keep the suite green. It holds the assertion that the product has to satisfy;
-/// `cargo test --locked --test sensitive_output_boundary -- --ignored` shows the failure.
+/// The third line carries a value with no shape a pattern-based redaction recognises: it has no
+/// key, no scheme and no known prefix. The product therefore fails this test if it redacts
+/// patterns and passes the rest through; only withholding the text passes.
+fn stderr_fixture_text() -> String {
+    format!(
+        "fatal: the configuration was rejected: {}\nregistry {}\nrequest rejected for token {}bareopaquevalue\n",
+        secret("key assignment"),
+        secret("URL credential"),
+        CANARY
+    )
+}
+
+/// How the product reports the standard error of the agent: its size, and no part of its text.
+fn stderr_size_notice() -> String {
+    format!("[withheld: {} bytes]", stderr_fixture_text().len())
+}
+
+/// A-04 for the error chain and the `tracing` fields. **Result: PASS.**
+///
+/// An agent writes synthetic credentials to its standard error before the handshake completes.
+/// The contract requires that they appear in no rendered form of the startup error and in no
+/// `tracing` field. The product used to put the standard error of the agent into
+/// `EngineError::StartupFailed.reason` and into the `stderr` field of a `warn!` event
+/// (`SpawnedAgent::early_exit_error` in `src/adapters/engines/acp/process.rs`, and the `warn!` in
+/// `src/adapters/engines/acp/mod.rs`), and this test reported that as `FAIL`.
+///
+/// The surface is fail-closed: the product withholds the text and reports its size. The test
+/// asserts both halves, that no fixture value is rendered and that the size still is, so that a
+/// fix which simply drops the diagnostics cannot pass either.
 #[tokio::test]
-#[ignore = "FAIL, known product defect: the agent's standard error reaches the startup error and a tracing field"]
 async fn acp_agent_stderr_with_a_credential_reaches_no_output() {
     if let Some(mode) = stderr_fixture_mode() {
         if report_fixture_environment().is_some() {
-            eprintln!(
-                "fatal: the configuration was rejected: {}",
-                secret("key assignment")
-            );
-            eprintln!("registry {}", secret("URL credential"));
+            eprint!("{}", stderr_fixture_text());
             if mode == "sleep" {
                 std::thread::sleep(Duration::from_secs(120));
             }
@@ -786,8 +801,6 @@ async fn acp_agent_stderr_with_a_credential_reaches_no_output() {
                 let arguments = vec![
                     "--exact".to_string(),
                     STDERR_TEST.to_string(),
-                    // The test is ignored (see above); the fixture process has to ask for it.
-                    "--ignored".to_string(),
                     "--nocapture".to_string(),
                     format!("{ENV_FILE_PREFIX}{}", fixture.display()),
                     format!("{DATA_DIR_PREFIX}{}", data_dir.display()),
@@ -811,24 +824,40 @@ async fn acp_agent_stderr_with_a_credential_reaches_no_output() {
                 let leaked_fields = capture.leaked_fields();
                 drop(capture);
                 drop(engine);
+                // Every form in which the error can be rendered: its own `Display` and `Debug`,
+                // then those of each error in the source chain.
+                let mut rendered_sources = Vec::new();
+                if let Some(error) = error.as_ref() {
+                    let mut source = std::error::Error::source(error);
+                    while let Some(current) = source {
+                        rendered_sources.push(current.to_string());
+                        rendered_sources.push(format!("{current:?}"));
+                        source = current.source();
+                    }
+                }
                 modes.push(json!({
                     "mode": mode,
                     // The agent ran and wrote its standard error only if it got this far.
                     "ran": std::fs::read_to_string(&fixture).is_ok(),
                     "error": error.as_ref().map(|error| error.to_string()),
                     "error_debug": error.as_ref().map(|error| format!("{error:?}")),
+                    "error_sources": rendered_sources,
                     // Event names and field names only: the values may hold the credential.
                     "events": records.iter().map(|record| json!({
                         "name": record.name,
                         "fields": record.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(),
                     })).collect::<Vec<_>>(),
+                    // The one value the product may render for the standard error: its size.
+                    "stderr_values": records.iter()
+                        .flat_map(|record| record.values("stderr"))
+                        .collect::<Vec<_>>(),
                     "leaked_fields": leaked_fields,
                 }));
             }
             publish(&json!({ "modes": modes }));
         }
         Role::Coordinator => {
-            let report = drive_ignored(STDERR_TEST, &host_credentials());
+            let report = drive(STDERR_TEST, &host_credentials());
             let modes = report["modes"]
                 .as_array()
                 .unwrap_or_else(|| panic!("the driver reported no mode: {report}"));
@@ -839,30 +868,49 @@ async fn acp_agent_stderr_with_a_credential_reaches_no_output() {
                     value
                 });
 
-            // 1. The path under test was reached: the agent wrote its standard error and the
-            //    product attached it to the startup error.
+            // 1. The path under test was reached: the agent wrote its standard error, and the
+            //    product reported the early exit together with the size of that output.
             assert_eq!(exit["ran"], true, "the agent ran: {exit}");
             let startup_error = exit["error"].as_str().unwrap_or_default();
             assert!(
                 startup_error.contains("agent exited during the handshake"),
                 "the startup error reports the exit of the agent: {exit}"
             );
+            assert!(
+                startup_error.contains(&stderr_size_notice()),
+                "the startup error reports the size of the standard error: {exit}"
+            );
             assert!(!exit["error_debug"].as_str().unwrap_or_default().is_empty());
 
             // 2. The contract: the credential appears in no rendered form of the error.
-            for (form, text) in [
-                ("startup error Display", startup_error),
+            let mut forms = vec![
+                ("startup error Display", startup_error.to_string()),
                 (
                     "startup error Debug",
-                    exit["error_debug"].as_str().unwrap_or_default(),
+                    exit["error_debug"].as_str().unwrap_or_default().to_string(),
                 ),
-            ] {
+            ];
+            for rendered in exit["error_sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                forms.push(("startup error source", rendered.to_string()));
+            }
+            for (form, text) in &forms {
                 assert_no_secret(text, form);
                 assert_no_canary(text, form);
             }
+            // The events of the early exit are checked here; the ones of the timeout in step 4.
+            let leaked_on_exit = exit["leaked_fields"].as_array().expect("leaked fields");
+            assert!(
+                leaked_on_exit.is_empty(),
+                "tracing fields carry fixture material on the early exit: {leaked_on_exit:?}"
+            );
 
-            // 3. The path under test was reached: the handshake timed out and the product
-            //    logged an event with a `stderr` field.
+            // 3. The path under test was reached: the handshake timed out and an event still
+            //    reports the standard error, by that field name and with its size as the value.
             assert_eq!(sleep["ran"], true, "the agent ran: {sleep}");
             let events = sleep["events"].as_array().expect("captured events");
             assert!(
@@ -871,7 +919,13 @@ async fn acp_agent_stderr_with_a_credential_reaches_no_output() {
                         .as_array()
                         .is_some_and(|fields| fields.iter().any(|field| field == "stderr"))
                 }),
-                "a tracing event carries the standard error of the agent: {sleep}"
+                "a tracing event reports the standard error of the agent: {sleep}"
+            );
+            assert!(
+                sleep["stderr_values"]
+                    .as_array()
+                    .is_some_and(|values| values.contains(&json!(stderr_size_notice()))),
+                "the `stderr` field holds the size of the standard error: {sleep}"
             );
 
             // 4. The contract: no tracing field carries the credential.

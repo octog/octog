@@ -440,16 +440,6 @@ pub fn role() -> Role {
 /// environment of the test process is never modified: other tests running in parallel cannot
 /// observe the credential.
 pub fn drive(name: &str, secrets: &[(&str, &str)]) -> Value {
-    drive_with(name, secrets, false)
-}
-
-/// [`drive`] for a test that is marked `#[ignore]` (a test of a known product defect). The test
-/// harness runs an ignored test only on request, so the driver run asks for it by name.
-pub fn drive_ignored(name: &str, secrets: &[(&str, &str)]) -> Value {
-    drive_with(name, secrets, true)
-}
-
-fn drive_with(name: &str, secrets: &[(&str, &str)], ignored: bool) -> Value {
     let dir = tempfile::TempDir::new().expect("driver directory");
     let report = dir.path().join("report.json");
     let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
@@ -457,9 +447,6 @@ fn drive_with(name: &str, secrets: &[(&str, &str)], ignored: bool) -> Value {
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(DRIVER_MODE, "1")
         .env(DRIVER_REPORT, &report);
-    if ignored {
-        command.arg("--ignored");
-    }
     for (name, value) in secrets {
         command.env(name, value);
     }
