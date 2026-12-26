@@ -1605,7 +1605,25 @@ async fn tool_unrepresentable_file_name_is_rejected_not_skipped() {
     let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
     let name = std::ffi::OsStr::from_bytes(b"\xff.py");
-    std::fs::write(tool_dir.join(name), "print(1)\n").unwrap();
+    let created = std::fs::write(tool_dir.join(name), "print(1)\n");
+    // Only byte-preserving filesystems exercise the validator and audit below.
+    // APFS on Apple silicon returned EILSEQ at fixture creation (octog/octog#49).
+    // The direct Unix dependency rustix supplies libc's mapping. Any other
+    // creation error must fail the test so a change in OS behavior is visible.
+    // The in-memory manifest test covers the same raw bytes on every Unix host.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &created
+        && error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error())
+    {
+        assert!(
+            std::fs::read_dir(&tool_dir)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() != name)
+        );
+        assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+        return;
+    }
+    created.expect("write raw filename for manifest validation");
     let request_id = requested(&fixture, "req-nonutf8").await;
 
     let outcome = validate(&fixture, &request_id).await.unwrap();
