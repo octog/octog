@@ -69,7 +69,9 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
                 attempt_id,
                 keys,
                 now_millis,
-                expires_at_millis: now_millis.saturating_add(self.policy.ttl_millis),
+                expires_at_millis: now_millis
+                    .checked_add(self.policy.ttl_millis)
+                    .ok_or(LockError::InvalidLeaseTime)?,
             })
             .await
             .map(|_| ())
@@ -79,7 +81,8 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
     ///
     /// Each attempt is all-or-nothing, so a cancelled or timed-out wait never holds partial
     /// locks and never releases anything: leases the Task already held are left untouched.
-    /// The wait budget is measured on the real clock; `now_millis` only feeds the lease TTL.
+    /// Advance the initial epoch time by the monotonic wait on every retry.
+    /// A successful retry receives a full lease even after a long wait.
     /// Cancellation is reported as [`LockError::Cancelled`] and an elapsed budget as
     /// [`LockError::Timeout`].
     pub async fn acquire_with_wait(
@@ -107,12 +110,13 @@ impl<R: ResourceLockRepository + Send + Sync> ResourceArbiter<R> {
                     millis: wait_timeout_millis,
                 });
             }
+            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match self
                 .acquire(
                     task_id.clone(),
                     attempt_id.clone(),
                     keys.clone(),
-                    now_millis,
+                    now_millis.saturating_add(elapsed),
                 )
                 .await
             {
@@ -272,6 +276,41 @@ mod tests {
         async fn active_leases(&self) -> Result<Vec<ResourceLeaseStatus>, StorageError> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_acquirer_observes_expiry_and_receives_the_full_ttl() {
+        let manager = ResourceArbiter::new(
+            MemoryLocks::default(),
+            ResourceLockPolicy {
+                ttl_millis: 100,
+                renewal_interval_millis: 20,
+            },
+        );
+        manager
+            .acquire(
+                TaskId::new("task"),
+                AttemptId::new("first"),
+                vec!["key".into()],
+                1000,
+            )
+            .await
+            .unwrap();
+        manager
+            .acquire_with_wait(
+                TaskId::new("task"),
+                AttemptId::new("second"),
+                vec!["key".into()],
+                1000,
+                500,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let leases = manager.repository.leases.lock().unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].2, "second");
+        assert_eq!(leases[0].3, 1200);
     }
 
     /// Every acquisition conflicts, but only after outlasting the caller's wait budget.

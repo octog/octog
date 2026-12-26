@@ -154,9 +154,104 @@ async fn a06_expired_locks_are_reclaimable() {
         .await
         .expect("seed expired lock");
     locks
-        .acquire_all(lock_request("new", &["a"], 121_000))
+        .acquire_all(ResourceLeaseRequest {
+            now_millis: 1000,
+            ..lock_request("new", &["a"], 121_000)
+        })
         .await
         .expect("expired lock is reclaimed");
+}
+
+#[tokio::test]
+async fn configured_ttl_controls_expiration_at_the_exact_boundary() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "first", TaskStatus::Running).await;
+    seed_task(&pool, "second", TaskStatus::Running).await;
+    let owner = TaskId::new("first");
+    let contender = TaskId::new("second");
+    let first = AttemptId::new(attempt_for_task("first"));
+    let second = AttemptId::new(attempt_for_task("second"));
+    for ttl in [60_000, 120_000, 240_000] {
+        let manager = ResourceArbiter::new(
+            SqliteResourceLockRepository::new(pool.clone()),
+            ResourceLockPolicy {
+                ttl_millis: ttl,
+                renewal_interval_millis: 20_000,
+            },
+        );
+        let key = format!("workspace-{ttl}");
+        manager
+            .acquire(owner.clone(), first.clone(), vec![key.clone()], 1000)
+            .await
+            .unwrap();
+        let expiry = 1000 + ttl;
+        assert!(matches!(
+            manager
+                .acquire(
+                    contender.clone(),
+                    second.clone(),
+                    vec![key.clone()],
+                    expiry - 1
+                )
+                .await,
+            Err(LockError::Conflict { .. })
+        ));
+        assert!(
+            manager
+                .held_keys(&owner, &first, expiry - 1)
+                .await
+                .unwrap()
+                .contains(&key)
+        );
+        manager
+            .acquire(contender.clone(), second.clone(), vec![key.clone()], expiry)
+            .await
+            .expect("available at expiry");
+        assert!(
+            manager
+                .held_keys(&contender, &second, expiry)
+                .await
+                .unwrap()
+                .contains(&key)
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_lease_times_do_not_displace_an_existing_owner() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "owner", TaskStatus::Running).await;
+    seed_task(&pool, "other", TaskStatus::Running).await;
+    let locks = SqliteResourceLockRepository::new(pool);
+    locks
+        .acquire_all(lock_request("owner", &["key"], 1000))
+        .await
+        .unwrap();
+    for (now, expires) in [(1000, 1000), (1001, 1000), (0, u64::MAX)] {
+        assert_eq!(
+            locks
+                .renew_all(ResourceLeaseRequest {
+                    now_millis: now,
+                    ..lock_request("owner", &["key"], expires)
+                })
+                .await,
+            Err(LockError::InvalidLeaseTime)
+        );
+        assert_eq!(
+            locks
+                .acquire_all(ResourceLeaseRequest {
+                    now_millis: now,
+                    ..lock_request("other", &["key"], expires)
+                })
+                .await,
+            Err(LockError::InvalidLeaseTime)
+        );
+    }
+    let retained = locks.active_leases().await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].owner_task_id, "owner");
+    assert_eq!(retained[0].owner_attempt_id, "attempt-owner");
+    assert_eq!(retained[0].expires_at_millis, 1000);
 }
 
 struct InMemoryTasks {

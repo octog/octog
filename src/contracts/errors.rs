@@ -355,6 +355,9 @@ pub enum OperationRetentionError {
 /// Resource lock errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockError {
+    /// Expiry is not in the future or cannot be represented in storage.
+    #[error("invalid resource lease time")]
+    InvalidLeaseTime,
     /// The caller cancelled the acquisition; no lock is retained.
     #[error("lock acquisition for task {task_id} was cancelled")]
     Cancelled {
