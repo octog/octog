@@ -18,6 +18,9 @@
 //! | cargo gate (`CargoGateRunner`, Unix only) | asserted | asserted: the gate command |
 //! | shell (`sys_os_shell`) | asserted | not asserted |
 //!
+//! The fixtures are this test binary itself. No interpreter such as `perl` is needed, so no
+//! spawn site is left unchecked because a program is missing on the host.
+//!
 //! The shell takes one command line, not an argument list: the product passes the user's string
 //! as the single `-c` argument of the shell, so there is no argument list to compare. The test
 //! asserts that the command runs and lists the environment the shell hands to it.
@@ -56,7 +59,14 @@ use super::support::{
 const SHELL_TEST: &str = "child_process::shell_child_receives_only_the_allowlisted_environment";
 const MCP_TEST: &str = "child_process::mcp_server_child_receives_only_the_allowlisted_environment";
 const ACP_TEST: &str = "child_process::acp_agent_child_receives_only_the_isolated_environment";
-const GATE_TEST: &str = "child_process::cargo_gate_child_receives_only_the_forwarded_environment";
+const GATE_TEST: &str =
+    "child_process::cargo_gate_fmt_child_receives_only_the_forwarded_environment";
+/// Name of the script that the gate starts: the test binary is its interpreter.
+#[cfg(unix)]
+const GATE_FIXTURE_SCRIPT: &str = "gate-fixture";
+/// Name of the link to the test binary that the script names in its shebang line.
+#[cfg(unix)]
+const GATE_FIXTURE_BINARY: &str = "gate-fixture-binary";
 
 /// The host credentials placed in the environment of every driver run.
 fn host_credentials() -> Vec<(&'static str, &'static str)> {
@@ -594,8 +604,9 @@ fn stderr_fixture_mode() -> Option<String> {
 /// completes. The contract requires that they appear in no rendered form of the startup error
 /// and in no `tracing` field. The product puts the standard error of the agent into
 /// `EngineError::StartupFailed.reason` and into the `stderr` field of a `warn!` event, so the
-/// assertions of the last step fail on the current product (`src/adapters/engines/acp/mod.rs`,
-/// `SpawnedAgent::early_exit_error`). This task changes no product code, so the test is
+/// assertions fail on the current product (`SpawnedAgent::early_exit_error` in
+/// `src/adapters/engines/acp/process.rs`, and the `warn!` in
+/// `src/adapters/engines/acp/mod.rs`). This task changes no product code, so the test is
 /// ignored to keep the suite green. It holds the assertion that the product has to satisfy;
 /// `cargo test --locked --test sensitive_output_boundary -- --ignored` shows the failure.
 #[tokio::test]
@@ -731,39 +742,96 @@ async fn acp_agent_stderr_with_a_credential_reaches_no_output() {
 // Core gate started by the cargo gate runner (Unix: the pinned program is a script)
 // ---------------------------------------------------------------------------
 
+/// The script of the gate fixture, if the product started this process through it.
+///
+/// The script is `#!<link to this test binary> --`. The system starts the test binary with the
+/// arguments `-- <script> <arguments of the gate>`. The `--` ends the options of the test
+/// harness, so every later argument is a test filter, and `fmt` (an argument of the `Fmt` gate)
+/// selects [`cargo_gate_fmt_child_receives_only_the_forwarded_environment`]. This test is the
+/// only test of the target whose name contains `fmt`.
+#[cfg(unix)]
+fn gate_fixture_script() -> Option<PathBuf> {
+    let mut arguments = std::env::args();
+    let _program = arguments.next()?;
+    if arguments.next()? != "--" {
+        return None;
+    }
+    let script = PathBuf::from(arguments.next()?);
+    let interpreter = script.with_file_name(GATE_FIXTURE_BINARY);
+    let shebang = std::fs::read_to_string(&script)
+        .ok()?
+        .lines()
+        .next()?
+        .to_string();
+    (shebang == format!("#!{} --", interpreter.display())).then_some(script)
+}
+
+/// Writes the fixture the gate starts: a script whose interpreter is this test binary.
+///
+/// The gate forwards only `PATH`, `CARGO_HOME` and `RUSTUP_HOME` (and sets `SQLX_OFFLINE`), so
+/// the fixture cannot be told by an environment variable or by an argument where to write its
+/// report. The script path is the one value the fixture process receives that the driver chose,
+/// so the reports are written next to the script. The fixture is the test binary itself: no
+/// interpreter such as `perl` is needed, and nothing changes the environment before the
+/// fixture reads it.
+#[cfg(unix)]
+fn write_gate_fixture_script(directory: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let executable = std::env::current_exe().expect("test binary");
+    // The interpreter path is one word of the shebang line, and the system limits the length
+    // of that line (256 bytes on Linux). The link keeps the path short; a path that does not
+    // fit fails here, with the reason, and not in the gate process.
+    let interpreter = directory.join(GATE_FIXTURE_BINARY);
+    let text = interpreter.display().to_string();
+    assert!(
+        !text.chars().any(char::is_whitespace),
+        "the temporary directory path must not hold white space: {text}"
+    );
+    assert!(
+        text.len() + "#! --\n".len() < 256,
+        "the temporary directory path is too long for a shebang line: {text}"
+    );
+    symlink(&executable, &interpreter).expect("link to the test binary");
+    let script = directory.join(GATE_FIXTURE_SCRIPT);
+    std::fs::write(
+        &script,
+        format!(
+            "#!{} --\n# The arguments of the gate follow the script path; see gate_fixture_script.\n",
+            text
+        ),
+    )
+    .expect("gate script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("executable gate script");
+    script
+}
+
 /// Fail-closed: the gate process receives only the forwarded cargo variables and `SQLX_OFFLINE`,
 /// and the arguments of the gate command.
 #[cfg(unix)]
 #[tokio::test]
-async fn cargo_gate_child_receives_only_the_forwarded_environment() {
+async fn cargo_gate_fmt_child_receives_only_the_forwarded_environment() {
     use octog::adapters::gates::cargo::CargoGateRunner;
     use octog::contracts::evolution_core::{CoreGate, GateRunner};
-    use std::os::unix::fs::PermissionsExt;
 
+    if let Some(script) = gate_fixture_script() {
+        // The process the gate started. The values are not needed and are not written.
+        let names: Vec<String> = std::env::vars().map(|(name, _)| name).collect();
+        let arguments: Vec<String> = std::env::args().skip(3).collect();
+        std::fs::write(script.with_extension("env"), names.join("\n"))
+            .expect("write the variable names the gate process received");
+        std::fs::write(script.with_extension("argv"), arguments.join("\n"))
+            .expect("write the arguments the gate process received");
+        return;
+    }
     if report_fixture_environment().is_some() {
         return;
     }
     match role() {
         Role::Driver => {
             let directory = tempfile::TempDir::new().expect("temporary directory");
-            let report = directory.path().join("gate-program.env");
-            let arguments = directory.path().join("gate-program.argv");
-            let script = directory.path().join("gate-program");
-            // The fixture runs under `perl`, not under a shell: a shell interpreter exports
-            // variables of its own (`SHLVL`, `_`), and one of them would hide a forwarded
-            // variable of the same name. `perl` changes nothing it did not receive.
-            let perl = perl_on_path().expect("perl on PATH, checked before the driver run");
-            std::fs::write(
-                &script,
-                format!(
-                    "#!{}\nopen my $env, '>', $0 . '.env' or die $!;\nprint $env join(\"\\n\", sort keys %ENV), \"\\n\";\nopen my $argv, '>', $0 . '.argv' or die $!;\nprint $argv join(\"\\n\", @ARGV), \"\\n\";\n",
-                    perl.display()
-                ),
-            )
-            .expect("gate script");
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("executable gate script");
-
+            let script = write_gate_fixture_script(directory.path());
             let result = CargoGateRunner::with_program(&script)
                 .run(
                     CoreGate::Fmt,
@@ -781,26 +849,29 @@ async fn cargo_gate_child_receives_only_the_forwarded_environment() {
                     .map(str::to_string)
                     .collect()
             };
+            let environment = script.with_extension("env");
+            let arguments = script.with_extension("argv");
             publish(&json!({
-                "names": lines(&report),
+                "names": lines(&environment),
                 "argv": lines(&arguments),
-                "ran": std::fs::metadata(&report).is_ok() && std::fs::metadata(&arguments).is_ok(),
+                "ran": std::fs::metadata(&environment).is_ok() && std::fs::metadata(&arguments).is_ok(),
                 "result": format!("{result:?}"),
             }));
         }
         Role::Coordinator => {
-            // The fixture is a `perl` script. Without `perl` on `PATH` the gate cannot be
-            // observed, and the test says so instead of passing without a check.
-            let Some(perl) = perl_on_path() else {
-                eprintln!(
-                    "cargo_gate_child_receives_only_the_forwarded_environment: NOT_RUN, \
-                     no `perl` on PATH to run the gate fixture"
-                );
-                return;
-            };
-            assert!(perl.is_file(), "the gate fixture needs a `perl` on PATH");
             let report = drive(GATE_TEST, &host_credentials());
-            assert_eq!(report["ran"], true, "the gate program ran: {report}");
+            assert_eq!(
+                report["ran"], true,
+                "the gate process ran and reported: {report}"
+            );
+            assert!(
+                !report["result"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Err("),
+                "the gate process exited successfully: {}",
+                report["result"]
+            );
             let names = names_from_report(&report["names"]);
             assert!(
                 names.iter().any(|name| name == "SQLX_OFFLINE"),
@@ -838,14 +909,4 @@ async fn cargo_gate_child_receives_only_the_forwarded_environment() {
             );
         }
     }
-}
-
-/// Locates `perl` on `PATH`: the shebang line of a script needs an absolute path.
-#[cfg(unix)]
-fn perl_on_path() -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|directory| directory.join("perl"))
-            .find(|candidate| candidate.is_file())
-    })
 }

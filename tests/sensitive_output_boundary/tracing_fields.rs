@@ -84,8 +84,11 @@ async fn capture_poll_failure(error: SignalSourceError) -> Vec<super::support::C
     let capture = Capture::install();
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(monitor.clone().run(shutdown.clone()));
+    // Wait for the event of the failed poll itself, not for the first record of any kind: a
+    // record that the monitor writes earlier does not say that the failure was logged. The
+    // wait is bounded, so a monitor that never logs the failure fails the test.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while capture.records().is_empty() {
+    while !capture.records().iter().any(is_poll_failure) {
         assert!(
             Instant::now() < deadline,
             "the monitor did not log the failed poll ({} polls)",
@@ -101,6 +104,11 @@ async fn capture_poll_failure(error: SignalSourceError) -> Vec<super::support::C
         "the failure must come from a real poll"
     );
     capture.records()
+}
+
+/// The event that reports a failed poll: the only record this test judges.
+fn is_poll_failure(record: &super::support::Captured) -> bool {
+    record.kind == CapturedKind::Event && record.values("message") == ["signal source poll failed"]
 }
 
 /// Fail-closed: a poll fails with an error whose reason carries a credential, a URL credential,
@@ -143,48 +151,48 @@ async fn a04_poll_failures_are_logged_as_a_class_without_the_reason() {
             let error = build(format!("fetching {0} failed for {0}", fixture.value));
             let records = capture_poll_failure(error).await;
 
-            let events: Vec<_> = records
+            // Every record of the run is judged, and each failed poll is judged on its own. A
+            // later poll that fails before the monitor stops adds an event that must satisfy
+            // the same rules; it must not turn the count into a race.
+            let failures: Vec<_> = records
                 .iter()
-                .filter(|record| record.kind == CapturedKind::Event)
+                .filter(|record| is_poll_failure(record))
                 .collect();
-            assert_eq!(
-                events.len(),
-                1,
-                "one failed poll produces exactly one event ({label}, {})",
+            assert!(
+                !failures.is_empty(),
+                "the failed poll is logged ({label}, {})",
                 fixture.kind
             );
-            let event = events[0];
-            assert_eq!(
-                event.values("message"),
-                ["signal source poll failed"],
-                "the failure is logged with its fixed message"
-            );
-            assert_eq!(event.level, "WARN");
-            let names: Vec<&str> = event
-                .fields
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect();
-            assert_eq!(
-                names,
-                ["message", "source_id", "error_class"],
-                "the reason of the failure is not a log field"
-            );
-            assert_eq!(
-                event.values("message"),
-                ["signal source poll failed"],
-                "the message stays static"
-            );
-            assert_eq!(event.values("source_id"), ["synthetic"]);
-            assert_eq!(
-                event.values("error_class"),
-                [*expected_class],
-                "{label} must map to its class"
-            );
-            for field in &event.fields {
-                assert_no_secret(&field.name, "a log field name");
-                assert_no_secret(&field.value, "a log field value");
-                assert_no_canary(&field.value, "a log field value");
+            for event in &failures {
+                assert_eq!(
+                    event.values("message"),
+                    ["signal source poll failed"],
+                    "the failure is logged with its fixed message"
+                );
+                assert_eq!(event.level, "WARN");
+                let names: Vec<&str> = event
+                    .fields
+                    .iter()
+                    .map(|field| field.name.as_str())
+                    .collect();
+                assert_eq!(
+                    names,
+                    ["message", "source_id", "error_class"],
+                    "the reason of the failure is not a log field"
+                );
+                assert_eq!(event.values("source_id"), ["synthetic"]);
+                assert_eq!(
+                    event.values("error_class"),
+                    [*expected_class],
+                    "{label} must map to its class"
+                );
+            }
+            for record in &records {
+                for field in &record.fields {
+                    assert_no_secret(&field.name, "a log field name");
+                    assert_no_secret(&field.value, "a log field value");
+                    assert_no_canary(&field.value, "a log field value");
+                }
             }
         }
     }

@@ -13,9 +13,6 @@
 //! - a helper that re-runs one test inside a child process whose environment holds a credential;
 //! - the environment fixture a spawned child uses to report its own argv and environment.
 
-// Each integration test compiles this module on its own, so no single test uses every helper.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
@@ -534,12 +531,4 @@ pub fn report_fixture_environment() -> Option<PathBuf> {
 /// Environment variable names that every child may keep, by product contract.
 pub fn common_host_allowlist() -> &'static [&'static str] {
     &["PATH", "LANG", "LC_ALL", "TERM"]
-}
-
-/// Reads what a spawned fixture process reported.
-pub fn read_fixture_report(path: &std::path::Path) -> Value {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
-        panic!("the spawned process did not report its environment ({error})")
-    });
-    serde_json::from_str(&text).expect("fixture report is JSON")
 }

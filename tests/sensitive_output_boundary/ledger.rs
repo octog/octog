@@ -236,7 +236,7 @@ fn assert_nothing_persisted(root: &LedgerRoot, text: &str) {
 
 /// Golden vectors, produced independently of the product encoder (`src/kernel/json_digest.rs`)
 /// and of the test oracle (`support::canonical_json`). The first four inputs have a canonical form
-/// written by hand and a digest from `sha256sum`. The last three have a canonical form and a digest
+/// written by hand and a digest from `sha256sum`. The last five have a canonical form and a digest
 /// from Python `json.dumps(sort_keys=True)` and `hashlib.sha256`, so that an encoder and an oracle
 /// that share the same mistake still fail here.
 const GOLDEN: &[(&str, &str, &str)] = &[
@@ -278,6 +278,19 @@ const GOLDEN: &[(&str, &str, &str)] = &[
         "[\"é\",\"😀\",\"Ä\",\"a\"]",
         "67d1809f06dc02c4711ae22ed134140b9dde6ed2bfd5073bfd80d52447b26dec",
     ),
+    // Key order: byte order, so upper-case ASCII comes before lower-case ASCII. A
+    // case-insensitive order gives another form.
+    (
+        "{\"B\":1,\"a\":2,\"b\":3,\"A\":4,\"Z\":5,\"z\":6}",
+        "{\"A\":4,\"B\":1,\"Z\":5,\"a\":2,\"b\":3,\"z\":6}",
+        "e00ac9d94f2a653d6dd62b5616b48b06a36a2c4d01e9e10c897a0d27f92e021f",
+    ),
+    // A float keeps its form: `0.0` and `-0.0` are not the integer `0`.
+    (
+        "{\"count\":0,\"negative\":-0.0,\"positive\":0.0}",
+        "{\"count\":0,\"negative\":-0.0,\"positive\":0.0}",
+        "956252acac08848ef5a6922b4cc90aa9a9717b245034ca3b29ac87d62c492a92",
+    ),
 ];
 
 #[test]
@@ -291,6 +304,40 @@ fn the_digest_oracle_matches_golden_vectors() {
         );
         assert_eq!(sha256_hex(canonical.as_bytes()), *digest, "digest of {raw}");
         assert_eq!(expected_args_hash(&arguments), *digest, "oracle of {raw}");
+    }
+}
+
+/// The product encoder (`src/kernel/json_digest.rs`) and the ledger agree with the golden
+/// vectors. The oracle above is written for these tests; this test sends the same inputs
+/// through the product: once to the encoder itself and once through the ledger, which persists
+/// the digest.
+#[tokio::test]
+async fn the_product_digest_matches_the_golden_vectors() {
+    use octog::kernel::json_digest;
+
+    let root = ledger_root().await;
+    for (raw, canonical, digest) in GOLDEN {
+        let arguments: Value = serde_json::from_str(raw).expect("golden input");
+        assert_eq!(
+            json_digest::canonical_json(&arguments),
+            *canonical,
+            "the product encoder writes the canonical form of {raw}"
+        );
+        assert_eq!(
+            json_digest::canonical_sha256(&arguments),
+            *digest,
+            "the product encoder digests {raw}"
+        );
+
+        call(&root, raw)
+            .await
+            .unwrap_or_else(|error| panic!("`{raw}` must be ledgered: {error}"));
+        let rows = operation_rows(&root).await;
+        let persisted = rows.last().expect("one row per call").0.as_str();
+        assert_eq!(
+            persisted, *digest,
+            "the ledger digests `{raw}` as the vector"
+        );
     }
 }
 
@@ -405,7 +452,8 @@ async fn a02_a03_boundary_arguments_are_hashed_without_panic_or_false_positive()
             "explicit default",
             json!({ "command": "", "timeout": 0, "recursive": false }),
         ),
-        ("zero", json!({ "count": 0, "negative": -0 })),
+        // `-0` alone is the integer `0`; the float negative zero is `-0.0`.
+        ("zero", json!({ "count": 0, "negative": -0.0 })),
         ("false", json!({ "flag": false })),
         ("empty string field", json!({ "name": "" })),
     ];
