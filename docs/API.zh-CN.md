@@ -34,14 +34,22 @@ Prompt，不注册工作，不启动 Engine 调用。
 | --- | --- | --- | --- | --- | --- |
 | `POST` | `/api/tasks` | Create a Task record | `{"task_id": "...", "created_at_millis": 1766000000000}` | `201` + Task response | `422/409/503`；错误体 `{"error": "..."}` |
 | `GET` | `/api/tasks` | List Task records | — | `200` + array | `503` |
-| `GET` | `/api/tasks/{task_id}` | Read one Task | — | `200` + Task response | `404`, `503` |
+| `GET` | `/api/tasks/{task_id}` | Read one Task | — | `200` + Task response | `422/404/503` |
 | `POST` | `/api/tasks/{task_id}/cancel` | Cancel through the Task FSM | `{"cancelled_at_millis": 1766000000000}` | `200` + Task response | `422/404/409/503` |
 | `GET` | `/api/schema/tasks` | Versioned JSON Schema | — | `200` + `{"api_version":"1","schema":...}` | — |
 
-`task_id` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`；时间戳是调用方提供的 epoch milliseconds。
-状态集合是 `created`、`queued`、`running`、`waiting_approval`、`needs_human_check`、`completed`、
-`failed`、`cancelled`。完整字段与错误枚举由 `/api/schema/tasks` 发布；协议类型集中在
-`src/adapters/http/protocol.rs`。
+创建、查询和取消任务时，`task_id` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`，
+不得包含 `__` 或任何空白字符，包括末尾的换行符。
+时间戳为自 Unix 纪元起的整数毫秒数，取值范围为 `1` 到 `9223372036854775807`，含两端。
+状态包括 `created`、`queued`、`running`、`waiting_approval`、`waiting_children`、
+`needs_human_check`、`completed`、`failed`、`cancelled`。以 `/api/schema/tasks` 返回的
+`schema` 对象为根，解析 `#/$defs/create_request` 或 `#/$defs/cancel_request`。
+协议类型和错误码定义在 `src/adapters/http/protocol.rs`。
+
+**API v1 Schema 兼容性。** 发布的 JSON Schema 收紧了约束，拒绝包含 `__` 的 ID 和超过
+`9223372036854775807` 的时间戳。创建与取消请求的定义此前仅列出必填字段，现在共同引用根对象的
+属性，以保持字段约束一致。刷新缓存的 Schema 或重新生成校验器后，客户端可能在本地拒绝
+这些输入。HTTP 校验规则、响应状态码和 API 版本保持不变。
 
 ## Runtime status
 
