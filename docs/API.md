@@ -41,14 +41,23 @@ call.
 | --- | --- | --- | --- | --- | --- |
 | `POST` | `/api/tasks` | Create a Task record | `{"task_id": "...", "created_at_millis": 1766000000000}` | `201` + Task response | `422/409/503`; error body `{"error": "..."}` |
 | `GET` | `/api/tasks` | List Task records | — | `200` + array | `503` |
-| `GET` | `/api/tasks/{task_id}` | Read one Task | — | `200` + Task response | `404`, `503` |
+| `GET` | `/api/tasks/{task_id}` | Read one Task | — | `200` + Task response | `422/404/503` |
 | `POST` | `/api/tasks/{task_id}/cancel` | Cancel through the Task FSM | `{"cancelled_at_millis": 1766000000000}` | `200` + Task response | `422/404/409/503` |
 | `GET` | `/api/schema/tasks` | Versioned JSON Schema | — | `200` + `{"api_version":"1","schema":...}` | — |
 
-`task_id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`; timestamps are caller-provided epoch
-milliseconds. The state set is `created`, `queued`, `running`, `waiting_approval`,
-`needs_human_check`, `completed`, `failed`, `cancelled`. Full fields and error enums are published
-by `/api/schema/tasks`; protocol types are centralized in `src/adapters/http/protocol.rs`.
+For creation, lookup and cancellation, `task_id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`.
+It cannot contain `__` or whitespace, including a trailing newline.
+Supply integer epoch milliseconds from `1` through `9223372036854775807` inclusive.
+The states are `created`, `queued`, `running`, `waiting_approval`, `waiting_children`,
+`needs_human_check`, `completed`, `failed` and `cancelled`. Resolve `#/$defs/create_request`
+or `#/$defs/cancel_request` against the `schema` object returned by `/api/schema/tasks`.
+Protocol types and error codes are defined in `src/adapters/http/protocol.rs`.
+
+**API v1 schema compatibility.** The published JSON Schema now rejects IDs containing
+`__` and timestamps above `9223372036854775807`. The create and cancel definitions previously
+listed only required fields. Both definitions reference the same root properties so their
+constraints stay in sync. Clients that refresh cached schemas or regenerate validators may
+reject these inputs locally. The HTTP validation rules, response codes and API version are unchanged.
 
 ## Runtime status
 
