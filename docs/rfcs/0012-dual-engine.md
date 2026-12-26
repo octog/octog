@@ -106,7 +106,7 @@ Phase 0 的 `octog` 启动只打印骨架信息；Phase 1 启动后装配注册�
 ## 1. 文件与分层
 
 ```
-crates/octog-core/src/
+src/
   contracts/
     ports.rs          # + ToolExecutor（本 RFC 新增）
     events.rs         # + DomainEvent::EngineFallback（本 RFC 新增）

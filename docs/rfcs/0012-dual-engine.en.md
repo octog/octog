@@ -117,7 +117,7 @@ and the router at startup and logs the health-check result, but still offers no 
 ## 1. Files and layering
 
 ```
-crates/octog-core/src/
+src/
   contracts/
     ports.rs          # + ToolExecutor (new in this RFC)
     events.rs         # + DomainEvent::EngineFallback (new in this RFC)
