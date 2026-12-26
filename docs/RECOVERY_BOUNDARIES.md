@@ -23,7 +23,7 @@ divide responsibility across the current components; it adds no new behavior.
 | Rescheduling | Orchestrator (`SubTaskOrchestrator`, `src/runtime/orchestration.rs`) and the dispatch path | Create a new Attempt, rebuild the execution binding, pick the harness, enforce mutual exclusion and fencing, spawn the worker | Manage OS processes directly, treat an expired lease as proof that the old worker stopped |
 
 The separation is enforced structurally, not only by convention: `crates/octog-supervisor` cannot
-depend on `octog-core`, `sqlx`, or protocol SDKs, and no product crate may depend on it
+depend on the root package `octog`, `sqlx`, or protocol SDKs, and no product crate may depend on it
 (RFC 0269 §11, archcheck rules R1–R4), so the Supervisor cannot read or write Task/Operation
 facts even at the type level.
 
@@ -65,10 +65,13 @@ is terminal and its worker stop is confirmed; an unconfirmed stop goes to `Needs
 - **Stop or fence before takeover.** A new Attempt may only be dispatched after the previous
   Attempt is terminal or reliably stopped and fenced; otherwise dispatch returns `Busy`
   immediately. An expired lease is never proof that the old worker stopped (RFC 0006 §2.2).
-- **Two-plane fencing.** Worker data-plane writes (state writes, tool authorization, side
-  effects) check the monotonically increasing `fencing_token`; control-plane writes
-  (`NeedsHumanCheck`, cancel propagation, `ask_timeout`, startup reconciliation cleanup) check
-  the `orchestrator_epoch`. A stale worker cannot commit results even if it has not exited yet.
+- **Fencing on the data plane.** Worker data-plane writes (state writes, tool authorization, side
+  effects) check the monotonically increasing `fencing_token`, so a stale worker cannot commit
+  results even if it has not exited yet. RFC 0006 §2.2 also defines a control-plane
+  `orchestrator_epoch` for the `NeedsHumanCheck` transition, cancel propagation, `ask_timeout`,
+  and startup reconciliation cleanup; that mechanism is contract text only — it has no
+  implementation in `src/` or `migrations/` as of Phase 23 — and is not described here as an
+  enforced invariant.
 - **No inherited authority.** A new Attempt gets a new engine binding, session/checkpoint
   context, `fencing_token`, and Scoped Token; the previous Attempt's tokens, permission context,
   and dispatch credentials are not transferred (spec §8.4, RFC 0006 §2.2).

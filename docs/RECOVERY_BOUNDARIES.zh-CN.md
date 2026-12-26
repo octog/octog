@@ -21,7 +21,7 @@ octog 把四种容易被混为一谈的职责分开：
 | 进程监督 | `crates/octog-supervisor`（octog 服务进程）与 ACP Engine 适配器（worker 进程树） | 服务进程的 boot identity、健康探测、有界回滚；worker 进程树的启动、停止与回收 | 决定 Task 是否重试；写 Task/Operation 事实（Supervisor crate 不依赖运行时） |
 | 重新调度 | Orchestrator（`SubTaskOrchestrator`，`src/runtime/orchestration.rs`）与派发路径 | 创建新 Attempt、重建执行绑定、选择 harness、执行互斥与 fencing、启动 worker | 直接管理 OS 进程、把租约过期当作旧 worker 已停止的证据 |
 
-这种分离不只靠约定，还由结构强制：`crates/octog-supervisor` 不能依赖 `octog-core`、`sqlx` 或协议
+这种分离不只靠约定，还由结构强制：`crates/octog-supervisor` 不能依赖根包 `octog`、`sqlx` 或协议
 SDK，也不允许任何产品 crate 依赖它（RFC 0269 §11，archcheck 规则 R1–R4），因此 Supervisor 在类型层面
 就无法读写 Task/Operation 事实。
 
@@ -60,9 +60,11 @@ Orchestrator（新 Attempt 路径）
 
 - **先停止或 fencing，再接管。** 只有当前一个 Attempt 已终态，或已被可靠停止并完成 fencing，才允许
   派发新 Attempt；否则立即返回 `Busy`。租约过期不能证明旧 worker 已停止（RFC 0006 §2.2）。
-- **双平面 fencing。** worker 数据面写入（状态写入、工具授权、副作用）校验单调递增的
-  `fencing_token`；控制面写入（`NeedsHumanCheck`、取消传播、`ask_timeout`、启动对账清理）校验
-  `orchestrator_epoch`。即使旧 worker 尚未退出，也无法提交结果。
+- **数据面 fencing。** worker 数据面写入（状态写入、工具授权、副作用）校验单调递增的
+  `fencing_token`，因此即使旧 worker 尚未退出，也无法提交结果。RFC 0006 §2.2 另为
+  `NeedsHumanCheck` 转换、取消传播、`ask_timeout` 与启动对账清理定义了控制面的
+  `orchestrator_epoch`；该机制目前仅存在于契约文本，截至 Phase 23 在 `src/` 与 `migrations/`
+  中尚无实现，本文不将其描述为已强制执行的不变量。
 - **不继承权限。** 新 Attempt 获得新的引擎绑定、会话/检查点上下文、`fencing_token` 与 Scoped
   Token；上一个 Attempt 的 Token、权限上下文与派发凭据不随之迁移（spec §8.4，RFC 0006 §2.2）。
 - **先写账本再产生副作用，永不自动重放。** 每次外部副作用在调用前先提交 `Executing` 的
