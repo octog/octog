@@ -27,6 +27,8 @@
 //! asserts that the command runs and lists the environment the shell hands to it.
 
 use std::collections::{BTreeMap, BTreeSet};
+// The paths are read by the cargo gate fixture, which exists on Unix only.
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +62,8 @@ use super::support::{
 const SHELL_TEST: &str = "child_process::shell_child_receives_only_the_allowlisted_environment";
 const MCP_TEST: &str = "child_process::mcp_server_child_receives_only_the_allowlisted_environment";
 const ACP_TEST: &str = "child_process::acp_agent_child_receives_only_the_isolated_environment";
+// Name of the gate test that the driver starts; its consumers are compiled on Unix only.
+#[cfg(unix)]
 const GATE_TEST: &str =
     "child_process::cargo_gate_fmt_child_receives_only_the_forwarded_environment";
 /// Name of the script that the gate starts: the test binary is its interpreter.
