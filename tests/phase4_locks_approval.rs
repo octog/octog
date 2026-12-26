@@ -35,21 +35,30 @@ async fn pool() -> (SqlitePool, TempDir) {
     (pool, temp)
 }
 
+fn attempt_for_task(task: &str) -> String {
+    if task == "task" {
+        "attempt".to_string()
+    } else {
+        format!("attempt-{task}")
+    }
+}
+
 async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
-    sqlx::query("INSERT INTO sessions (id, created_at) VALUES ('session', 1)")
+    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
         .execute(pool)
         .await
         .expect("seed session");
-    sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?, ?, 1)")
+    sqlx::query("INSERT OR IGNORE INTO tasks (id, status, updated_at) VALUES (?, ?, 1)")
         .bind(task)
         .bind(status.as_str())
         .execute(pool)
         .await
         .expect("seed task");
     sqlx::query(
-        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
-         VALUES ('attempt', ?, 'session', 'initial', 1)",
+        "INSERT OR IGNORE INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES (?, ?, 'session', 'initial', 1)",
     )
+    .bind(attempt_for_task(task))
     .bind(task)
     .execute(pool)
     .await
@@ -59,7 +68,9 @@ async fn seed_task(pool: &SqlitePool, task: &str, status: TaskStatus) {
 fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequest {
     ResourceLeaseRequest {
         task_id: TaskId::new(task),
+        attempt_id: AttemptId::new(attempt_for_task(task)),
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
+        now_millis: expires_at.saturating_sub(120_000),
         expires_at_millis: expires_at,
     }
 }
@@ -67,6 +78,8 @@ fn lock_request(task: &str, keys: &[&str], expires_at: u64) -> ResourceLeaseRequ
 #[tokio::test]
 async fn a01_conflicting_locks_return_a_domain_conflict() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "task-a", TaskStatus::Running).await;
+    seed_task(&pool, "task-b", TaskStatus::Running).await;
     let locks = SqliteResourceLockRepository::new(pool);
     locks
         .acquire_all(lock_request("task-a", &["resource"], 120_000))
@@ -81,6 +94,8 @@ async fn a01_conflicting_locks_return_a_domain_conflict() {
 #[tokio::test]
 async fn a02_and_a03_batch_acquisition_is_all_or_nothing() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "task-a", TaskStatus::Running).await;
+    seed_task(&pool, "task-b", TaskStatus::Running).await;
     let query_pool = pool.clone();
     let locks = SqliteResourceLockRepository::new(pool);
     locks
@@ -112,17 +127,18 @@ async fn a02_and_a03_batch_acquisition_is_all_or_nothing() {
 #[tokio::test]
 async fn a05_renewal_failure_reports_lost_ownership() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", TaskStatus::Running).await;
     let locks = SqliteResourceLockRepository::new(pool);
     locks
         .acquire_all(lock_request("task", &["a"], 120_000))
         .await
         .expect("acquire lock");
     locks
-        .release_all(&TaskId::new("task"))
+        .release_all(&TaskId::new("task"), &AttemptId::new("attempt"))
         .await
         .expect("release");
     assert!(matches!(
-        locks.renew_all(&TaskId::new("task"), 120_001).await,
+        locks.renew_all(lock_request("task", &["a"], 120_001)).await,
         Err(LockError::NotOwner { .. })
     ));
 }
@@ -130,6 +146,8 @@ async fn a05_renewal_failure_reports_lost_ownership() {
 #[tokio::test]
 async fn a06_expired_locks_are_reclaimable() {
     let (pool, _temp) = pool().await;
+    seed_task(&pool, "old", TaskStatus::Running).await;
+    seed_task(&pool, "new", TaskStatus::Running).await;
     let locks = SqliteResourceLockRepository::new(pool);
     locks
         .acquire_all(lock_request("old", &["a"], 1))
@@ -426,6 +444,7 @@ async fn a11_cancelled_wait_releases_nothing_and_returns_a_cancellation_marker()
     let result = manager
         .acquire_with_wait(
             TaskId::new("task"),
+            AttemptId::new("attempt"),
             vec!["resource".to_string()],
             0,
             60_000,
@@ -509,6 +528,9 @@ async fn a14_issues_consumes_and_rejects_replayed_tickets_through_the_fused_tran
 #[tokio::test]
 async fn a16_100_tasks_compete_for_10_resources_without_partial_leases() {
     let (pool, _temp) = pool().await;
+    for task_index in 0..100 {
+        seed_task(&pool, &format!("task-{task_index}"), TaskStatus::Running).await;
+    }
     let query_pool = pool.clone();
     let locks = Arc::new(SqliteResourceLockRepository::new(pool));
     let mut handles = Vec::new();
@@ -523,7 +545,13 @@ async fn a16_100_tasks_compete_for_10_resources_without_partial_leases() {
                     .await
                     .is_ok()
                 {
-                    let held = locks.release_all(&task_id).await.expect("release locks");
+                    let held = locks
+                        .release_all(
+                            &task_id,
+                            &AttemptId::new(attempt_for_task(task_id.as_str())),
+                        )
+                        .await
+                        .expect("release locks");
                     assert_eq!(held, 1);
                     return;
                 }

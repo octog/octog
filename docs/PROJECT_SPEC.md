@@ -1046,9 +1046,9 @@ SQLite 表：
 
 ```sql
 CREATE TABLE resource_locks (
-    resource_key TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    acquired_at INTEGER NOT NULL,
+    key TEXT PRIMARY KEY,
+    owner_task_id TEXT NOT NULL,
+    owner_attempt_id TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 );
 ```
@@ -1058,8 +1058,12 @@ CREATE TABLE resource_locks (
 - TTL。
 - 续期。
 - 主动释放。
-- `release_all(task_id)`。
+- `release_all(task_id, attempt_id)`。
 - 过期锁清理。
+
+锁所有权属于 Task 的一次 Attempt，而不是整个 Task。`AttemptId` 就是所有权代次；同一 Task 的新
+Attempt 与旧 Attempt 是不同所有者。只有同一 Attempt 重复获取才是幂等操作。
+Attempt 级所有权与续期校验由 RFC 0071 引入。
 
 默认参数：
 
@@ -1085,19 +1089,20 @@ CREATE TABLE resource_locks (
 
 `LockRepository::acquire_batch` 必须在单个 `BEGIN IMMEDIATE` 事务内完成：
 
-1. 清理过期锁。
-2. 检查所有目标资源键。
-3. 任意资源已被其他 Task 持有时，整体返回冲突，不得留下部分锁。
-4. 全部可用时，一次性插入所有锁。
-5. 对同一 Task 重复获取时，定义幂等语义。
-6. 对已有锁的续期或重新获取，必须验证锁所有权。
+1. 校验请求中的 Attempt 存在、属于当前 Task 且 `ended_at IS NULL`；否则整体拒绝，且不修改现有租约。
+2. 清理过期锁。
+3. 检查所有目标资源键。
+4. 任意资源已被其他 Attempt 持有时，整体返回冲突，不得留下部分锁。
+5. 全部可用时，一次性插入所有锁。
+6. 对同一 Attempt 重复获取时，定义幂等语义。
+7. 对已有锁的续期或重新获取，必须验证锁所有权。
 
 SQLite WAL 不代表多写者并发。仍需考虑 SQLite 单写者特征、`busy_timeout` 和事务竞争。
 
 锁表索引：
 
 ```sql
-CREATE INDEX idx_resource_locks_task ON resource_locks(task_id);
+CREATE INDEX idx_resource_locks_owner ON resource_locks(owner_task_id, owner_attempt_id);
 CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
 ```
 
@@ -1108,39 +1113,56 @@ CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
 // 并发下可能直接 SQLITE_BUSY，busy_timeout 无法解决这种锁升级冲突。
 let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-// 1. 清理过期锁。
+// 1. 校验 Attempt 存在、属于当前 Task 且未结束。
+let active = sqlx::query_scalar::<_, i64>(
+    "SELECT EXISTS(
+       SELECT 1 FROM attempts
+       WHERE id = ? AND task_id = ? AND ended_at IS NULL
+     )",
+)
+.bind(attempt_id)
+.bind(task_id)
+.fetch_one(&mut *tx)
+.await?;
+if active != 1 {
+    tx.rollback().await?;
+    return Err(LockError::AttemptNotActive { /* 当前 Task 与 Attempt */ });
+}
+
+// 2. 清理过期锁。
 sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
     .bind(now)
     .execute(&mut *tx)
     .await?;
 
-// 2. 查询已存在的持有者。
-let rows = sqlx::query_as::<_, (String, String)>(
-    "SELECT resource_key, task_id
+// 3. 查询已存在的持有者。
+let rows = sqlx::query_as::<_, (String, String, String)>(
+    "SELECT key, owner_task_id, owner_attempt_id
      FROM resource_locks
-     WHERE resource_key IN (SELECT value FROM json_each(?))",
+     WHERE key IN (SELECT value FROM json_each(?))",
 )
 .bind(serde_json::to_string(&keys)?)
 .fetch_all(&mut *tx)
 .await?;
 
-// 3. 任一目标键被其他 Task 占用，整体回滚。
-if rows.iter().any(|(_, owner)| owner != task_id) {
+// 4. 任一目标键被其他 Attempt 占用，整体回滚。
+if rows.iter().any(|(_, owner, attempt)| owner != task_id || attempt != attempt_id) {
     tx.rollback().await?;
     return Err(LockError::Conflict { /* 被占用的键 */ });
 }
 
-// 4. 全部可用：新增键归属当前 Task，已有键只刷新租约。
+// 5. 全部可用：新增键归属当前 Attempt，已有键只刷新租约。
 for key in keys {
     sqlx::query(
-        "INSERT INTO resource_locks (resource_key, task_id, acquired_at, expires_at)
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
          VALUES (?, ?, ?, ?)
-         ON CONFLICT(resource_key) DO UPDATE SET expires_at = excluded.expires_at
-         WHERE resource_locks.task_id = excluded.task_id",
+         ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at
+         WHERE resource_locks.owner_task_id = excluded.owner_task_id
+           AND resource_locks.owner_attempt_id = excluded.owner_attempt_id",
     )
     .bind(key.as_str())
     .bind(task_id.as_str())
-    .bind(now)
+    .bind(attempt_id.as_str())
     .bind(expires_at)
     .execute(&mut *tx)
     .await?;
@@ -1151,14 +1173,17 @@ tx.commit().await?;
 
 要点：
 
-- `ON CONFLICT ... WHERE resource_locks.task_id = excluded.task_id` 是关键：所有权不匹配时不更新任何行，而前一步已经拦下这种情况；即使判断有遗漏，这里也不会静默抢走别人的锁。
-- 释放锁与续期必须带 `AND task_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
+- `ON CONFLICT ... WHERE` 同时匹配 Task 与 Attempt 是关键：所有权不匹配时不更新任何行，而前一步已经拦下这种情况；即使判断有遗漏，这里也不会静默抢走别人的锁。
+- 释放锁与续期必须带 `AND owner_task_id = ? AND owner_attempt_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
 - 不要在 `SELECT` 之后依赖 `busy_timeout` 兜住写锁升级；`IMMEDIATE` 才是正确做法。
 
 ### 9.4 租约续期
 
 - 任务执行期间定期续期。
-- 续期必须验证 Task 对锁的所有权。
+- 续期必须验证 Attempt 仍存在、属于当前 Task 且未结束；否则返回 `AttemptNotActive`。
+- 续期必须验证 Attempt 对完整预期资源集合的所有权；部分丢失、被其他 Attempt 接管或缺失任一键都使整个续期失败，不得只续期剩余子集。
+- 续期只在原租约仍有效时允许。租约已过期但尚未被接管时返回 `LeaseExpired`；已被接管或所有权缺失时返回 `NotOwner`。过期后不得由旧 Attempt 续期复活，只能由后续符合条件的执行重新获取。
+- 所有权检查与完整集合续期必须在同一个 `BEGIN IMMEDIATE` 事务内完成。
 - 续期失败后，Task 不得继续发起新的副作用操作。
 - 必须取消或停止当前可安全停止的执行流程。
 - 不得仅依靠 TTL 过期后自动恢复任务。
@@ -1174,7 +1199,7 @@ tx.commit().await?;
    - 更新 Task 为 `WaitingApproval`。
    - 插入 Approval 记录。
    - 撤销该 Task 的所有 Active Scoped Token，并持久化撤销状态。
-   - 释放该 Task 的全部资源锁。
+   - 释放该 Attempt 已获取的全部资源锁。
    - 插入对应 `task_events`。
    - 插入 Outbox 事件。
 2. 提交事务。
@@ -1225,11 +1250,11 @@ Task 状态、Approval、Token 撤销、资源锁释放、Task Event 和 Outbox 
 5. 将 Task 从 `WaitingApproval` 转换为 `Queued`，持久化审批结果。
 6. 唤醒 Scheduler。
 7. Scheduler 重新调度 Task，并重新竞争该 Task 所需的全部资源锁。
-8. Scheduler 成功获取全部资源锁后，再次确认锁所有权。
+8. Scheduler 成功获取全部资源锁后，再次确认锁仍属于当前 Attempt。
 9. Scheduler 校验 Worktree 快照、权限、Approval 有效性和 Operation 参数。
 10. Scheduler 原子更新 Task 状态为 `Running`，写入 `task_events` 和 Outbox。
 11. 恢复执行，并为该 Task 签发新的 Scoped MCP Token。
-12. 在即将发起原敏感工具调用之前，再次校验 Task 仍为 `Running`、资源锁仍属于该 Task、Approval 仍有效，且工具名、参数摘要、工作目录和网络权限均与审批内容一致。
+12. 在即将发起原敏感工具调用之前，再次校验 Task 仍为 `Running`、资源锁仍属于当前 Attempt、Approval 仍有效，且工具名、参数摘要、工作目录和网络权限均与审批内容一致。
 13. 在同一个数据库事务中签发并消费 45 秒一次性执行票据。
 14. 只有上述校验和票据消费成功后，才允许立即调用外部工具。
 
@@ -1276,7 +1301,7 @@ lock_wait_timeout_seconds = 60
 
 1. 立即停止锁竞争。
 2. 终止恢复流程。
-3. 释放该 Task 已获取的全部资源锁。
+3. 释放该 Attempt 已获取的全部资源锁。
 4. 撤销 Task Token。
 5. 不得消费执行票据。
 6. 不得调用原工具。
@@ -1605,7 +1630,7 @@ Phase 8 Task 收口规则：
 在单个数据库事务内完成：
 
 1. 校验 Task 状态为 `Running`。
-2. 校验资源锁仍属于当前 Task。
+2. 校验资源锁仍属于当前 Attempt。
 3. 校验 Permission Decision。
 4. 校验 Approval 和一次性执行票据的绑定关系。
 5. 校验票据未过期、未消费，且工具名、参数摘要、工作目录、Session 和快照摘要均匹配。若票据尚不存在（§10.5 的不预签发路径），则同一事务按 §10.3 第 13 步签发票据，这些条件在签发即消费的更新上校验。

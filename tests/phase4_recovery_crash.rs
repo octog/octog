@@ -341,15 +341,19 @@ async fn a10_reconciliation_cleans_orphans_and_stays_idempotent() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", "running").await;
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('lock', 'task', 0)",
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) \
+         VALUES ('lock', 'task', 'attempt', 0)",
     )
     .execute(&pool)
     .await
     .expect("seed expired lock");
-    sqlx::query("INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('orphan', 'gone', 100)")
-        .execute(&pool)
-        .await
-        .expect("seed orphan lock");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) \
+         VALUES ('orphan', 'gone', 'orphan-attempt', 100)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed orphan lock");
     let outbox = SqliteOutbox::new(pool.clone());
     outbox
         .append(OutboxMessage {

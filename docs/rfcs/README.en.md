@@ -107,6 +107,7 @@ the merged current baseline and notes "introduced by RFC NNNN" in the relevant s
 - [0057-acp-session-confinement-and-readiness.en.md](0057-acp-session-confinement-and-readiness.en.md): ACP session confinement — mandatory `set_mode` and configuration isolation gate readiness, three new readiness failure categories, brain confinement as octog Permission Enforcement Point denial verified by a real-bridge probe (amends RFC 0006 §1.4 / §2.6 / §2.8).
 - [0006-phase23-declarative-agent-orchestration.en.md](0006-phase23-declarative-agent-orchestration.en.md): Phase 23 proposal — agents declared by directory-level YAML, sub-agents as persisted child Tasks dispatched through the octog governance chain, accepted against `examples/polly` changed only on whitelisted keys.
 - [0015-phase24-evaluation-harness.en.md](0015-phase24-evaluation-harness.en.md): Phase 24 proposal — a dev-only evaluation harness with regression datasets, deterministic L0/L1 graders, immutable provenance-bound evidence reports, and fail-closed outcome semantics.
+- [0071-attempt-scoped-resource-locks.en.md](0071-attempt-scoped-resource-locks.en.md): Attempt-scoped resource-lock ownership, renewal, release, monitoring and migration contract.
 
 Phase 9–17 phase boundaries no longer keep standalone RFCs: those boundaries are fully
 captured by the Phase deliverables in spec §16 and by the source code, so the thin boundary

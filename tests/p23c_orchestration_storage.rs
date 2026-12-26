@@ -526,7 +526,8 @@ async fn c06_park_releases_locks_and_wake_is_coalesced() {
     let waits = SqliteParentWaitRepository::new(pool.clone());
     running_parent(&pool, "parent", "att").await;
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('wt', 'parent', 9999)",
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) \
+         VALUES ('wt', 'parent', 'att', 9999)",
     )
     .execute(&pool)
     .await
