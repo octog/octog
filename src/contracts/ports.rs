@@ -360,6 +360,41 @@ pub struct CommittedTaskTransition {
     pub event_seq: u64,
 }
 
+/// Result of rechecking a conditional task transition under the write lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskTransitionOutcome {
+    /// The task, event and outbox row committed together.
+    Committed(CommittedTaskTransition),
+    /// The observation no longer matches the task or falls outside the cutoff.
+    Stale,
+    /// An Unknown operation still needs review before the task can fail.
+    BlockedByUnreviewedUnknown,
+    /// An Executing operation prevents the task from reaching a terminal state.
+    BlockedByExecuting,
+}
+
+/// Conditional timeout writes for task stores used by the Watchdog.
+#[async_trait]
+pub(crate) trait WatchdogRepository: TaskRepository {
+    /// Return the next page in (updated_at, created_at, id) order, excluding the pivot.
+    async fn stale_page(
+        &self,
+        cutoff: u64,
+        after: Option<&TaskRecord>,
+        limit: usize,
+    ) -> Result<Vec<TaskRecord>, StorageError>;
+
+    /// Atomically recheck the observed Running row before moving it to Failed.
+    /// Distinguish a changed or missing row from an operation blocking the timeout.
+    /// Only a committed transition may publish a timeout. Storage failures propagate.
+    async fn try_timeout(
+        &self,
+        transition: TaskTransition,
+        observed_updated_at: u64,
+        cutoff: u64,
+    ) -> Result<TaskTransitionOutcome, StorageError>;
+}
+
 /// Phase 4 Task persistence contract.
 #[async_trait::async_trait]
 pub trait TaskRepository: Send + Sync {

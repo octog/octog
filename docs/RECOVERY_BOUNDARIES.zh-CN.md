@@ -29,7 +29,7 @@ SDK，也不允许任何产品 crate 依赖它（RFC 0269 §11，archcheck 规�
 
 ```text
 TaskWatchdog（后台循环，已生产装配）
-   |  scan() 扫描持久化的 Running Task；超时 -> TaskStatus::Failed
+   |  分页读取超时的 Running 任务，逐个复核状态和更新时间后再迁到 Failed
    |  在同一个 BEGIN IMMEDIATE 事务内：status + task_events + outbox
    v
 Failed / task.timeout 事件 + outbox 行 + SSE task_timeout

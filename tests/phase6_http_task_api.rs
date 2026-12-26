@@ -9,28 +9,20 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use octog::adapters::http::{ProcessIdentity, service_router};
-use octog::adapters::storage::sqlite::ledger::SqliteTaskLedger;
-use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
-use octog::runtime::service_lifecycle::StorageReadiness;
+use octog::bootstrap::{Config, build_persistent};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
 async fn app() -> (axum::Router, TempDir) {
     let temp = TempDir::new().expect("temporary directory");
-    let pool = open(&temp.path().join("octog.db"))
+    let (composition, _publisher) = build_persistent(&Config::new(temp.path()))
         .await
-        .expect("open SQLite");
-    migration_delta_after_second_run(&pool)
-        .await
-        .expect("run migrations");
-    let manager =
-        octog::runtime::task_manager::TaskManager::new(Arc::new(SqliteTaskLedger::new(pool)));
-    let health = Arc::new(StorageReadiness::new(Arc::new(manager.clone())));
+        .expect("build persistent task service");
     (
         service_router(
-            Arc::new(manager),
-            health,
+            Arc::new(composition.task_manager().unwrap().clone()),
+            composition.health().unwrap().clone(),
             ProcessIdentity {
                 version: "test",
                 commit: "unknown",

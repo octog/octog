@@ -13,11 +13,16 @@ use crate::contracts::ports::{
     CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
     OperationOutcome, OperationRecord, OperationRepository, OutboxMessage, OutboxRepository,
     ReconciliationReport, StartupReconciliation, StoredTaskEvent, TICKET_TTL_MILLIS, TaskRecord,
-    TaskRepository, TaskTransition, ToolOperationFinish, ToolOperationLedger, ToolOperationStart,
+    TaskRepository, TaskTransition, TaskTransitionOutcome, ToolOperationFinish,
+    ToolOperationLedger, ToolOperationStart,
 };
 use crate::domain::task_fsm::is_allowed;
 
 use super::{begin_immediate, busy_as_conflict};
+
+// Keep the read queries and their plan tests inside the ledger's privacy boundary.
+#[path = "task_reads.rs"]
+mod task_reads;
 
 fn unavailable(error: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable {
@@ -129,33 +134,54 @@ impl SqliteTaskLedger {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
-}
 
-#[async_trait::async_trait]
-impl TaskRepository for SqliteTaskLedger {
-    async fn commit_transition(
+    // Timeouts use the ordinary FSM and atomic ledger writes. Recheck the
+    // observation before reporting either operation guard for the current row.
+    async fn transition(
         &self,
         transition: TaskTransition,
-    ) -> Result<CommittedTaskTransition, StorageError> {
+        timeout_observation: Option<u64>,
+    ) -> Result<TaskTransitionOutcome, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let timestamp_millis = i64::try_from(transition.timestamp_millis).map_err(|_| {
             StorageError::PreconditionFailed {
                 reason: "transition timestamp_millis exceeds the SQLite integer range".to_string(),
             }
         })?;
-        insert_task_if_missing(
-            &mut tx,
-            &transition.task_id,
-            transition.from.as_str(),
-            timestamp_millis,
-        )
-        .await?;
-        let stored_status =
+        let stored_status = if let Some(observed) = timeout_observation {
+            // BEGIN IMMEDIATE fences this read through the state and ledger writes.
+            // A task may have left Running and re-entered it since page selection.
+            let status = sqlx::query_scalar::<_, String>(
+                "SELECT status FROM tasks WHERE id = ? AND updated_at = ?",
+            )
+            .bind(transition.task_id.as_str())
+            .bind(
+                i64::try_from(observed).map_err(|_| StorageError::PreconditionFailed {
+                    reason: "observed task time exceeds the SQLite integer range".into(),
+                })?,
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            let Some(status) = status else {
+                tx.rollback().await.map_err(unavailable)?;
+                return Ok(TaskTransitionOutcome::Stale);
+            };
+            status
+        } else {
+            insert_task_if_missing(
+                &mut tx,
+                &transition.task_id,
+                transition.from.as_str(),
+                timestamp_millis,
+            )
+            .await?;
             sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
                 .bind(transition.task_id.as_str())
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(map_row)?;
+                .map_err(map_row)?
+        };
         let stored_status =
             TaskStatus::parse(&stored_status).ok_or_else(|| StorageError::Corrupt {
                 reason: format!(
@@ -163,6 +189,10 @@ impl TaskRepository for SqliteTaskLedger {
                     transition.task_id, stored_status
                 ),
             })?;
+        if timeout_observation.is_some() && stored_status != transition.from {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(TaskTransitionOutcome::Stale);
+        }
         if !is_allowed(stored_status, transition.to) {
             tx.rollback().await.map_err(unavailable)?;
             return Err(StorageError::PreconditionFailed {
@@ -192,6 +222,9 @@ impl TaskRepository for SqliteTaskLedger {
             .map_err(map_row)?;
             if unreviewed == 1 {
                 tx.rollback().await.map_err(unavailable)?;
+                if timeout_observation.is_some() {
+                    return Ok(TaskTransitionOutcome::BlockedByUnreviewedUnknown);
+                }
                 return Err(StorageError::PreconditionFailed {
                     reason: format!(
                         "task {} has an unreviewed Unknown operation and may move only to NeedsHumanCheck",
@@ -229,6 +262,9 @@ impl TaskRepository for SqliteTaskLedger {
             .map_err(map_row)?;
             if executing == 1 {
                 tx.rollback().await.map_err(unavailable)?;
+                if timeout_observation.is_some() {
+                    return Ok(TaskTransitionOutcome::BlockedByExecuting);
+                }
                 return Err(StorageError::PreconditionFailed {
                     reason: format!(
                         "task {} has an Executing operation and cannot reach a terminal status",
@@ -273,9 +309,24 @@ impl TaskRepository for SqliteTaskLedger {
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(CommittedTaskTransition {
+        Ok(TaskTransitionOutcome::Committed(CommittedTaskTransition {
             event_seq: event_seq as u64,
-        })
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskRepository for SqliteTaskLedger {
+    async fn commit_transition(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<CommittedTaskTransition, StorageError> {
+        match self.transition(transition, None).await? {
+            TaskTransitionOutcome::Committed(committed) => Ok(committed),
+            _ => Err(StorageError::Corrupt {
+                reason: "unconditional task transition produced no result".into(),
+            }),
+        }
     }
 
     async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
@@ -391,19 +442,23 @@ impl TaskRepository for SqliteTaskLedger {
 fn task_record(
     (id, status, created_at, updated_at): (String, String, i64, i64),
 ) -> Result<TaskRecord, StorageError> {
-    let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
-        reason: format!("task {id} has unknown status '{status}'"),
-    })?;
-    if updated_at < 0 || created_at < 0 {
+    // Match task_summary.sql without applying new-request syntax to legacy IDs.
+    if id.is_empty() || !id.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
         return Err(StorageError::Corrupt {
-            reason: format!("task {id} has a negative timestamp"),
+            reason: "task identifier is empty or contains non-printable or non-ASCII data".into(),
         });
     }
+    let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
+        reason: "task has an unknown status".to_string(),
+    })?;
+    let invalid_time = |_| StorageError::Corrupt {
+        reason: "task has a negative timestamp".to_string(),
+    };
     Ok(TaskRecord {
         task_id: TaskId::new(id),
         status,
-        created_at_millis: created_at as u64,
-        updated_at_millis: updated_at as u64,
+        created_at_millis: u64::try_from(created_at).map_err(invalid_time)?,
+        updated_at_millis: u64::try_from(updated_at).map_err(invalid_time)?,
     })
 }
 
