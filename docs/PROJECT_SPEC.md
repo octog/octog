@@ -2875,7 +2875,7 @@ Phase 24 不得在 Phase 23 验收前验收；不得创建第二个外部副作�
 
 ### 18.2 实施任务
 
-1. 在确认后的目标项目根目录创建 Cargo Workspace 和 `crates/octog-core`（当时的布局；Phase 22 之后产品包已迁到仓库根目录，见 RFC 0291）；不得盲目嵌套项目目录。
+1. 在确认后的目标项目根目录创建 Cargo Workspace 和根包 `octog`（`[package]` 与 `[workspace]` 同在根 `Cargo.toml`，见 RFC 0291）；不得盲目嵌套项目目录。
 2. 创建根目录 `rust-toolchain.toml`，固定使用明确的 Rust Stable 工具链版本，并显式包含 `clippy`、`rustfmt` 两个组件。工具链版本应选择实施时已发布且团队可用的稳定版本，不使用 `nightly` 或浮动的 `stable` 作为不可复现的固定版本。
 3. 创建 `AGENTS.md`。
 4. 保留本文件 `docs/PROJECT_SPEC.md` 作为项目规格，不得改写其安全不变量。
