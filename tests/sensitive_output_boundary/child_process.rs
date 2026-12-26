@@ -8,9 +8,22 @@
 //! Each spawn site is checked in a child process of the test binary whose environment holds a
 //! synthetic credential ([`drive`]). The environment of the test process itself is never
 //! modified, so tests running in parallel cannot see it.
+//!
+//! What each spawn site covers:
+//!
+//! | Spawn site | Environment | Arguments |
+//! | --- | --- | --- |
+//! | MCP server (`McpToolProxy`) | asserted | asserted: the configured list, unchanged |
+//! | ACP agent (`AcpEngine`) | asserted | asserted: the configured list, unchanged |
+//! | cargo gate (`CargoGateRunner`, Unix only) | asserted | asserted: the gate command |
+//! | shell (`sys_os_shell`) | asserted | not asserted |
+//!
+//! The shell takes one command line, not an argument list: the product passes the user's string
+//! as the single `-c` argument of the shell, so there is no argument list to compare. The test
+//! asserts that the command runs and lists the environment the shell hands to it.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,8 +48,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::support::{
-    CONFIGURED_CREDENTIAL, DATA_DIR_PREFIX, ENV_FILE_PREFIX, HOST_CREDENTIAL, Role,
-    assert_no_canary, assert_no_secret, common_host_allowlist, drive, publish,
+    CONFIGURED_CREDENTIAL, Capture, DATA_DIR_PREFIX, ENV_FILE_PREFIX, HOST_CREDENTIAL, Role,
+    assert_no_canary, assert_no_secret, common_host_allowlist, drive, drive_ignored, publish,
     report_fixture_environment, role, secret,
 };
 
@@ -69,13 +82,19 @@ fn names_from_lines(text: &str) -> Vec<String> {
     names
 }
 
-fn names_from_report(names: &Value) -> Vec<String> {
-    names
+/// The lines a fixture wrote to a report file.
+fn lines_from_report(lines: &Value, what: &str) -> Vec<String> {
+    lines
         .as_array()
-        .expect("the fixture reported its variable names")
+        .unwrap_or_else(|| panic!("the fixture reported its {what}"))
         .iter()
-        .map(|name| name.as_str().expect("a name").to_string())
+        .map(|line| line.as_str().expect("a line").to_string())
         .collect()
+}
+
+/// Variable names from the report of a fixture.
+fn names_from_report(names: &Value) -> Vec<String> {
+    lines_from_report(names, "variable names")
 }
 
 /// Fail-closed: every variable the child received is on the contract's allowlist, and the
@@ -257,10 +276,15 @@ async fn shell_child_receives_only_the_allowlisted_environment() {
             #[cfg(not(windows))]
             let shell_only: &[&str] = &["PWD", "SHLVL", "_"];
             // The shell child on Windows also keeps the variables `CreateProcess` needs.
+            // `PATHEXT` and `PROMPT` are not forwarded by octog: `cmd.exe /D /S /C` adds both
+            // to the environment of the command it runs, even after `env_clear()` in the
+            // parent. They are listed so that the allowlist stays closed.
             #[cfg(windows)]
             let shell_only: &[&str] = &[
                 "SYSTEMROOT",
                 "COMSPEC",
+                "PATHEXT",
+                "PROMPT",
                 "USERPROFILE",
                 "APPDATA",
                 "LOCALAPPDATA",
@@ -362,23 +386,7 @@ async fn mcp_server_child_receives_only_the_allowlisted_environment() {
             assert_only_allowed(&names, mcp_only, "the MCP server process");
 
             // Arguments: exactly what was configured, in order, with no addition or rewriting.
-            let expected: Vec<String> = report["argv"]
-                .as_array()
-                .expect("configured arguments")
-                .iter()
-                .map(|argument| argument.as_str().expect("argument").to_string())
-                .collect();
-            let received: Vec<String> = fixture["argv"]
-                .as_array()
-                .expect("received arguments")
-                .iter()
-                .map(|argument| argument.as_str().expect("argument").to_string())
-                .collect();
-            assert_eq!(
-                &received[1..],
-                expected.as_slice(),
-                "the server process receives its arguments unchanged"
-            );
+            assert_arguments_unchanged(&report, &fixture, "the MCP server process");
 
             // The configuration carries a credential value; no rendering of the proxy or of
             // the failed call shows it.
@@ -408,6 +416,33 @@ async fn mcp_server_child_receives_only_the_allowlisted_environment() {
             );
         }
     }
+}
+
+/// Asserts that the fixture process received the configured arguments in order, without an
+/// addition, a removal or a rewrite. The fixture reports its whole argv; `argv[0]` is the
+/// program, which the spawn site starts and the configuration did not list, and is not compared.
+fn assert_arguments_unchanged(report: &Value, fixture: &Value, child: &str) {
+    let configured = report["argv"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{child}: the driver did not publish the configured arguments"))
+        .iter()
+        .map(|argument| argument.as_str().expect("argument").to_string())
+        .collect::<Vec<String>>();
+    let received = fixture["argv"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{child}: the fixture did not report its arguments"))
+        .iter()
+        .map(|argument| argument.as_str().expect("argument").to_string())
+        .collect::<Vec<String>>();
+    assert!(
+        received.len() > 1,
+        "{child}: the fixture reports a program and arguments: {received:?}"
+    );
+    assert_eq!(
+        &received[1..],
+        configured.as_slice(),
+        "{child} receives its arguments unchanged"
+    );
 }
 
 fn read_report(value: &Value) -> Value {
@@ -456,7 +491,7 @@ async fn acp_agent_child_receives_only_the_isolated_environment() {
                 format!("{DATA_DIR_PREFIX}{}", data_dir.display()),
             ];
             let config = AcpEngineConfig::new(executable.display().to_string(), &data_dir)
-                .args(arguments)
+                .args(arguments.clone())
                 .handshake_timeout(Duration::from_secs(20));
             let engine = AcpEngine::new("acp:test", config, Arc::new(DenyEverything))
                 .expect("the configuration is valid");
@@ -472,6 +507,7 @@ async fn acp_agent_child_receives_only_the_isolated_environment() {
             let text = std::fs::read_to_string(&fixture).ok();
             publish(&json!({
                 "fixture": text.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()),
+                "argv": arguments,
                 "error": error.as_ref().map(|error| error.to_string()),
                 "error_debug": error.as_ref().map(|error| format!("{error:?}")),
             }));
@@ -513,6 +549,8 @@ async fn acp_agent_child_receives_only_the_isolated_environment() {
                 "the agent receives every profile directory of its platform: {names:?}"
             );
             assert_only_allowed(&names, profile_variables, "the ACP agent process");
+            // Arguments: exactly what was configured, in order.
+            assert_arguments_unchanged(&report, &fixture, "the ACP agent process");
             assert_eq!(
                 fixture["profile_dirs_in_data_dir"], true,
                 "every profile directory must lie under the data directory, not in the home of the host user: {}",
@@ -536,10 +574,165 @@ async fn acp_agent_child_receives_only_the_isolated_environment() {
 }
 
 // ---------------------------------------------------------------------------
+// ACP agent standard error (a known product defect)
+// ---------------------------------------------------------------------------
+
+/// Argument that makes the fixture agent write synthetic credentials to its standard error. The
+/// value selects what the agent does next: `exit` ends the process at once, `sleep` stays silent
+/// until the engine stops it, so that the handshake runs into its timeout.
+const STDERR_PREFIX: &str = "OCTOGSTDERRFIXTURE=";
+const STDERR_TEST: &str = "child_process::acp_agent_stderr_with_a_credential_reaches_no_output";
+
+/// The standard-error mode of the fixture agent, if this process is that agent.
+fn stderr_fixture_mode() -> Option<String> {
+    std::env::args().find_map(|argument| argument.strip_prefix(STDERR_PREFIX).map(str::to_string))
+}
+
+/// A-04 for the error chain and the `tracing` fields. **Result: FAIL** (known product defect).
+///
+/// An agent writes two synthetic credentials to its standard error before the handshake
+/// completes. The contract requires that they appear in no rendered form of the startup error
+/// and in no `tracing` field. The product puts the standard error of the agent into
+/// `EngineError::StartupFailed.reason` and into the `stderr` field of a `warn!` event, so the
+/// assertions of the last step fail on the current product (`src/adapters/engines/acp/mod.rs`,
+/// `SpawnedAgent::early_exit_error`). This task changes no product code, so the test is
+/// ignored to keep the suite green. It holds the assertion that the product has to satisfy;
+/// `cargo test --locked --test sensitive_output_boundary -- --ignored` shows the failure.
+#[tokio::test]
+#[ignore = "FAIL, known product defect: the agent's standard error reaches the startup error and a tracing field"]
+async fn acp_agent_stderr_with_a_credential_reaches_no_output() {
+    if let Some(mode) = stderr_fixture_mode() {
+        if report_fixture_environment().is_some() {
+            eprintln!(
+                "fatal: the configuration was rejected: {}",
+                secret("key assignment")
+            );
+            eprintln!("registry {}", secret("URL credential"));
+            if mode == "sleep" {
+                std::thread::sleep(Duration::from_secs(120));
+            }
+        }
+        return;
+    }
+    if report_fixture_environment().is_some() {
+        return;
+    }
+    match role() {
+        Role::Driver => {
+            let directory = tempfile::TempDir::new().expect("temporary directory");
+            let data_dir = directory.path().join("data");
+            std::fs::create_dir_all(&data_dir).expect("data directory");
+            let executable = std::env::current_exe().expect("test binary");
+            let mut modes = Vec::new();
+            for mode in ["exit", "sleep"] {
+                let fixture = directory.path().join(format!("fixture-{mode}.json"));
+                let arguments = vec![
+                    "--exact".to_string(),
+                    STDERR_TEST.to_string(),
+                    // The test is ignored (see above); the fixture process has to ask for it.
+                    "--ignored".to_string(),
+                    "--nocapture".to_string(),
+                    format!("{ENV_FILE_PREFIX}{}", fixture.display()),
+                    format!("{DATA_DIR_PREFIX}{}", data_dir.display()),
+                    format!("{STDERR_PREFIX}{mode}"),
+                ];
+                let config = AcpEngineConfig::new(executable.display().to_string(), &data_dir)
+                    .args(arguments)
+                    .handshake_timeout(Duration::from_secs(1));
+                let engine = AcpEngine::new("acp:test", config, Arc::new(DenyEverything))
+                    .expect("the configuration is valid");
+                let capture = Capture::install();
+                let error = engine
+                    .create_session(SessionOptions {
+                        track: Track::Task,
+                        workdir: directory.path().display().to_string(),
+                        ..SessionOptions::default()
+                    })
+                    .await
+                    .err();
+                let records = capture.records();
+                let leaked_fields = capture.leaked_fields();
+                drop(capture);
+                drop(engine);
+                modes.push(json!({
+                    "mode": mode,
+                    // The agent ran and wrote its standard error only if it got this far.
+                    "ran": std::fs::read_to_string(&fixture).is_ok(),
+                    "error": error.as_ref().map(|error| error.to_string()),
+                    "error_debug": error.as_ref().map(|error| format!("{error:?}")),
+                    // Event names and field names only: the values may hold the credential.
+                    "events": records.iter().map(|record| json!({
+                        "name": record.name,
+                        "fields": record.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                    "leaked_fields": leaked_fields,
+                }));
+            }
+            publish(&json!({ "modes": modes }));
+        }
+        Role::Coordinator => {
+            let report = drive_ignored(STDERR_TEST, &host_credentials());
+            let modes = report["modes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the driver reported no mode: {report}"));
+            assert_eq!(modes.len(), 2, "two runs: {report}");
+            let [exit, sleep] =
+                [("exit", &modes[0]), ("sleep", &modes[1])].map(|(expected, value)| {
+                    assert_eq!(value["mode"], expected, "the mode ran in order");
+                    value
+                });
+
+            // 1. The path under test was reached: the agent wrote its standard error and the
+            //    product attached it to the startup error.
+            assert_eq!(exit["ran"], true, "the agent ran: {exit}");
+            let startup_error = exit["error"].as_str().unwrap_or_default();
+            assert!(
+                startup_error.contains("agent exited during the handshake"),
+                "the startup error reports the exit of the agent: {exit}"
+            );
+            assert!(!exit["error_debug"].as_str().unwrap_or_default().is_empty());
+
+            // 2. The contract: the credential appears in no rendered form of the error.
+            for (form, text) in [
+                ("startup error Display", startup_error),
+                (
+                    "startup error Debug",
+                    exit["error_debug"].as_str().unwrap_or_default(),
+                ),
+            ] {
+                assert_no_secret(text, form);
+                assert_no_canary(text, form);
+            }
+
+            // 3. The path under test was reached: the handshake timed out and the product
+            //    logged an event with a `stderr` field.
+            assert_eq!(sleep["ran"], true, "the agent ran: {sleep}");
+            let events = sleep["events"].as_array().expect("captured events");
+            assert!(
+                events.iter().any(|event| {
+                    event["fields"]
+                        .as_array()
+                        .is_some_and(|fields| fields.iter().any(|field| field == "stderr"))
+                }),
+                "a tracing event carries the standard error of the agent: {sleep}"
+            );
+
+            // 4. The contract: no tracing field carries the credential.
+            let leaked = sleep["leaked_fields"].as_array().expect("leaked fields");
+            assert!(
+                leaked.is_empty(),
+                "tracing fields carry fixture material: {leaked:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Core gate started by the cargo gate runner (Unix: the pinned program is a script)
 // ---------------------------------------------------------------------------
 
-/// Fail-closed: the gate process receives only the forwarded cargo variables and `SQLX_OFFLINE`.
+/// Fail-closed: the gate process receives only the forwarded cargo variables and `SQLX_OFFLINE`,
+/// and the arguments of the gate command.
 #[cfg(unix)]
 #[tokio::test]
 async fn cargo_gate_child_receives_only_the_forwarded_environment() {
@@ -553,20 +746,18 @@ async fn cargo_gate_child_receives_only_the_forwarded_environment() {
     match role() {
         Role::Driver => {
             let directory = tempfile::TempDir::new().expect("temporary directory");
-            let report = directory.path().join("gate.env");
+            let report = directory.path().join("gate-program.env");
+            let arguments = directory.path().join("gate-program.argv");
             let script = directory.path().join("gate-program");
             // The fixture runs under `perl`, not under a shell: a shell interpreter exports
             // variables of its own (`SHLVL`, `_`), and one of them would hide a forwarded
             // variable of the same name. `perl` changes nothing it did not receive.
-            assert!(
-                Path::new("/usr/bin/perl").is_file(),
-                "the gate fixture needs /usr/bin/perl"
-            );
+            let perl = perl_on_path().expect("perl on PATH, checked before the driver run");
             std::fs::write(
                 &script,
                 format!(
-                    "#!/usr/bin/perl\nopen my $out, '>', '{}' or die $!;\nprint $out join(\"\\n\", sort keys %ENV), \"\\n\";\n",
-                    report.display()
+                    "#!{}\nopen my $env, '>', $0 . '.env' or die $!;\nprint $env join(\"\\n\", sort keys %ENV), \"\\n\";\nopen my $argv, '>', $0 . '.argv' or die $!;\nprint $argv join(\"\\n\", @ARGV), \"\\n\";\n",
+                    perl.display()
                 ),
             )
             .expect("gate script");
@@ -581,20 +772,33 @@ async fn cargo_gate_child_receives_only_the_forwarded_environment() {
                     CancellationToken::new(),
                 )
                 .await;
-            let text = std::fs::read_to_string(&report).unwrap_or_default();
-            let names: Vec<String> = text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect();
+            let lines = |path: &Path| -> Vec<String> {
+                std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
             publish(&json!({
-                "names": names,
-                "ran": std::fs::metadata(&report).is_ok(),
+                "names": lines(&report),
+                "argv": lines(&arguments),
+                "ran": std::fs::metadata(&report).is_ok() && std::fs::metadata(&arguments).is_ok(),
                 "result": format!("{result:?}"),
             }));
         }
         Role::Coordinator => {
+            // The fixture is a `perl` script. Without `perl` on `PATH` the gate cannot be
+            // observed, and the test says so instead of passing without a check.
+            let Some(perl) = perl_on_path() else {
+                eprintln!(
+                    "cargo_gate_child_receives_only_the_forwarded_environment: NOT_RUN, \
+                     no `perl` on PATH to run the gate fixture"
+                );
+                return;
+            };
+            assert!(perl.is_file(), "the gate fixture needs a `perl` on PATH");
             let report = drive(GATE_TEST, &host_credentials());
             assert_eq!(report["ran"], true, "the gate program ran: {report}");
             let names = names_from_report(&report["names"]);
@@ -603,19 +807,45 @@ async fn cargo_gate_child_receives_only_the_forwarded_environment() {
                 "the gate sets SQLX_OFFLINE for its child: {names:?}"
             );
             // The contract of the gate: `PATH` and the two cargo locations, and nothing else
-            // of the host (`HOME` included). `SQLX_OFFLINE` is set by the gate itself.
-            let forwarded = ["PATH", "CARGO_HOME", "RUSTUP_HOME"];
-            for name in forwarded {
+            // of the host (`HOME` included). `SQLX_OFFLINE` is set by the gate itself. The
+            // list is the one of the gate, not the list that other children may keep: `LANG`,
+            // `LC_ALL` and `TERM` are not forwarded here and fail the test if they arrive.
+            let contract = ["SQLX_OFFLINE", "PATH", "CARGO_HOME", "RUSTUP_HOME"];
+            for name in ["PATH", "CARGO_HOME", "RUSTUP_HOME"] {
                 assert!(
                     names.iter().any(|seen| seen == name) || std::env::var_os(name).is_none(),
                     "a forwarded variable that is set must reach the gate: {name}"
                 );
             }
-            assert_only_allowed(
-                &names,
-                &["SQLX_OFFLINE", "PATH", "CARGO_HOME", "RUSTUP_HOME"],
-                "the gate process",
+            let outside: Vec<&String> = names
+                .iter()
+                .filter(|name| !contract.contains(&name.as_str()))
+                .collect();
+            assert!(
+                outside.is_empty(),
+                "the gate process received variables outside its contract: {outside:?}"
+            );
+            assert!(
+                !names.iter().any(|name| name.contains(HOST_CREDENTIAL)),
+                "the gate process received the host credential variable"
+            );
+            // Arguments: the gate command without the program, and nothing added.
+            let received = lines_from_report(&report["argv"], "arguments");
+            assert_eq!(
+                received,
+                ["fmt", "--all", "--", "--check"],
+                "the gate process receives the arguments of the Fmt gate"
             );
         }
     }
+}
+
+/// Locates `perl` on `PATH`: the shebang line of a script needs an absolute path.
+#[cfg(unix)]
+fn perl_on_path() -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|directory| directory.join("perl"))
+            .find(|candidate| candidate.is_file())
+    })
 }

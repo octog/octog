@@ -400,11 +400,49 @@ fn a02_a03_errors_from_boundary_values_render_without_a_panic() {
         ),
     ];
 
+    // A boundary value is rendered, not dropped: every form has content.
     for (label, error) in &cases {
+        let display = error.to_string();
+        assert!(!display.is_empty(), "`{label}` has a Display form");
         let forms = rendered_forms(error.as_ref());
-        assert_eq!(forms[0].1, error.to_string(), "`{label}`");
-        assert!(!forms[1].1.is_empty(), "`{label}` has a Debug form");
+        for form in ["Debug", "alternate Debug"] {
+            let rendered = forms
+                .iter()
+                .find(|(name, _)| *name == form)
+                .map(|(_, rendered)| rendered.as_str())
+                .unwrap_or_else(|| panic!("`{label}` has no {form} form"));
+            assert!(!rendered.is_empty(), "`{label}` has a {form} form");
+        }
     }
+    // The value of a boundary case stays readable in `Display`: an empty value, zero and
+    // false do not collapse into each other.
+    let messages: Vec<String> = cases.iter().map(|(_, error)| error.to_string()).collect();
+    let distinct: BTreeSet<&String> = messages.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        messages.len(),
+        "the boundary cases keep different messages: {messages:?}"
+    );
+
+    // The 64 KiB reason is carried in full: the exact length, and nothing but the reason.
+    let long_reason = "x".repeat(64 * 1024);
+    let error = StorageError::Unavailable {
+        reason: long_reason.clone(),
+    };
+    let display = error.to_string();
+    assert_eq!(
+        display,
+        format!("storage unavailable: {long_reason}"),
+        "a 64 KiB reason is rendered in full"
+    );
+    assert_eq!(display.len(), "storage unavailable: ".len() + 64 * 1024);
+    assert!(
+        display
+            .bytes()
+            .skip("storage unavailable: ".len())
+            .all(|byte| byte == b'x'),
+        "the rendered reason holds the reason and nothing else"
+    );
     assert_eq!(
         AgentError::Timeout { millis: 0 }.to_string(),
         "timed out after 0 ms"

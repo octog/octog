@@ -234,8 +234,11 @@ fn assert_nothing_persisted(root: &LedgerRoot, text: &str) {
     }
 }
 
-/// Golden vectors. The canonical form of each input was written by hand and digested with
-/// `sha256sum`, independently of the product encoder.
+/// Golden vectors, produced independently of the product encoder (`src/kernel/json_digest.rs`)
+/// and of the test oracle (`support::canonical_json`). The first four inputs have a canonical form
+/// written by hand and a digest from `sha256sum`. The last three have a canonical form and a digest
+/// from Python `json.dumps(sort_keys=True)` and `hashlib.sha256`, so that an encoder and an oracle
+/// that share the same mistake still fail here.
 const GOLDEN: &[(&str, &str, &str)] = &[
     (
         "{}",
@@ -256,6 +259,24 @@ const GOLDEN: &[(&str, &str, &str)] = &[
         r#"{"cmd":"echo é SYNTH ok","nested":{"z":[1,2],"a":{}}}"#,
         "{\"cmd\":\"echo é SYNTH ok\",\"nested\":{\"a\":{},\"z\":[1,2]}}",
         "181f30e8e0db1d4ef8e76c8ac252e5c31cfa13b231384b1d1ed4df0d6fc171ae",
+    ),
+    // Escapes: quotes, backslashes, an unescaped slash, control characters and DEL.
+    // Key order: UTF-8 bytes, so an upper-case ASCII key comes before a lower-case one and
+    // before a non-ASCII key; a locale or case-insensitive order gives another form.
+    (
+        "{\"text\":\"quote \\\" backslash \\\\ slash / line\\n tab\\t cr\\r bs\\b ff\\f ctrl\\u0001\\u001f del\\u007f\",\"order\":{\"z\":1,\"é\":2,\"😀\":3,\"Ä\":4,\"a\":5,\"B\":6}}",
+        "{\"order\":{\"B\":6,\"a\":5,\"z\":1,\"Ä\":4,\"é\":2,\"😀\":3},\"text\":\"quote \\\" backslash \\\\ slash / line\\n tab\\t cr\\r bs\\b ff\\f ctrl\\u0001\\u001f del\u{7f}\"}",
+        "179ea07c3981aa4041d6d3b7d830b660c6f4700c8323d381a44a857d84b3755e",
+    ),
+    (
+        "{\"floats\":[1.5,-0.25,0.1,0.0,-0.0],\"integers\":[9007199254740993,-9007199254740993,0]}",
+        "{\"floats\":[1.5,-0.25,0.1,0.0,-0.0],\"integers\":[9007199254740993,-9007199254740993,0]}",
+        "d2ffd5849615e829512dbd823cddda6b1fe4b43ff20478dd00a633269d8d68e5",
+    ),
+    (
+        "[\"é\",\"😀\",\"Ä\",\"a\"]",
+        "[\"é\",\"😀\",\"Ä\",\"a\"]",
+        "67d1809f06dc02c4711ae22ed134140b9dde6ed2bfd5073bfd80d52447b26dec",
     ),
 ];
 

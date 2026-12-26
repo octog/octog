@@ -10,7 +10,10 @@
 //!    fields of `tracing` events);
 //! 2. error chains (`Display`, `Debug`, the source chain and context wrappers);
 //! 3. `tracing` span fields, including values that `#[instrument]` records automatically;
-//! 4. the arguments and environment of child processes.
+//! 4. the arguments and environment of child processes. The arguments of the MCP server, the
+//!    ACP agent and the cargo gate are compared with what was configured. The shell receives
+//!    one command line, so only its environment is asserted (`child_process` says which spawn
+//!    site covers what).
 //!
 //! Every fixture value is synthetic. No test reads the developer's home directory, opens a
 //! network connection or starts a real model or MCP service.
@@ -24,7 +27,9 @@
 //!   as a failure.
 //!
 //! If a test here exposes a product defect, the result is reported as `FAIL` or `BLOCKED`; the
-//! product code is not changed to make the test pass.
+//! product code is not changed to make the test pass. One test is in that state today:
+//! `child_process::acp_agent_stderr_with_a_credential_reaches_no_output` is ignored, it fails
+//! with `-- --ignored`, and the acceptance matrix of octog/octog#63 reports the item as `FAIL`.
 
 // The test files of the four surfaces live in a directory of their own, so they are not
 // mistaken for standalone integration tests.

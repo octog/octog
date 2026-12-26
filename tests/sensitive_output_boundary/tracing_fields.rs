@@ -287,6 +287,7 @@ fn a04_metrics_export_leaves_free_text_of_the_snapshot_out() {
         resources: vec![ResourceLeaseStatus {
             key: secret("Windows private path").to_string(),
             owner_task_id: secret("raw transcript").to_string(),
+            owner_attempt_id: "attempt-synthetic-0001".to_string(),
             expires_at_millis: 0,
         }],
         recent_error: Some(RuntimeRecentError {
