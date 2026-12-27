@@ -76,6 +76,7 @@ RFC 保留决策背景、取舍与详细验收契约；规格保留合并后的�
 - [0006-phase23-declarative-agent-orchestration.md](0006-phase23-declarative-agent-orchestration.md)：Phase 23 提案——目录级 YAML 声明 Agent，子 agent 为持久化子 Task，经 octog 治理链路派发，以只改白名单键的 `examples/polly` 为验收目标。
 - [0015-phase24-evaluation-harness.md](0015-phase24-evaluation-harness.md)：Phase 24 提案——dev-only 评估 Harness，用回归数据集与确定性 L0/L1 grader 产出绑定溯源的不可变证据报告，并采用 fail-closed 结论语义。
 - [0071-attempt-scoped-resource-locks.md](0071-attempt-scoped-resource-locks.md)：资源锁的 Attempt 级所有权、续期、释放、监控与迁移契约。
+- [0094-read-only-operation-reconciliation.md](0094-read-only-operation-reconciliation.md)：按工具声明的启动后只读核验、证据条件与故障处理。
 
 Phase 9～17 的阶段边界不再单独保留 RFC：这些边界已完整落在规格 §16 的阶段交付物与源码中，
 对应的薄边界提案已移除。编号保持连续语义，不复用已删除提案的编号。

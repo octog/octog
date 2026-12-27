@@ -1,16 +1,16 @@
 ---
-title: "RFC 0000：启动后只读核验未知副作用"
+title: "RFC 0094：启动后只读核验未知副作用"
 description: "限定工具声明、外部证据、启动预算及复用核验事务的条件。"
 ---
 
-简体中文 | [English](0000-read-only-operation-reconciliation.en.md)
+简体中文 | [English](0094-read-only-operation-reconciliation.en.md)
 
 - Proposal Name: `read_only_operation_reconciliation`
 - Start Date: 2026-12-27
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#94](https://github.com/octog/octog/pull/94)
 - Tracking Issue: [octog/octog#90](https://github.com/octog/octog/issues/90)
 
-# RFC 0000：启动后只读核验未知副作用
+# RFC 0094：启动后只读核验未知副作用
 
 ## 摘要
 

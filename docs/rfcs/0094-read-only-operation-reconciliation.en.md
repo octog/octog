@@ -1,16 +1,16 @@
 ---
-title: "RFC 0000: Read-only reconciliation of uncertain side effects after startup"
+title: "RFC 0094: Read-only reconciliation of uncertain side effects after startup"
 description: "Define per-tool declarations, evidence requirements, startup limits and when to reuse the review transaction."
 ---
 
-English | [简体中文](0000-read-only-operation-reconciliation.md)
+English | [简体中文](0094-read-only-operation-reconciliation.md)
 
 - Proposal Name: `read_only_operation_reconciliation`
 - Start Date: 2026-12-27
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#94](https://github.com/octog/octog/pull/94)
 - Tracking Issue: [octog/octog#90](https://github.com/octog/octog/issues/90)
 
-# RFC 0000: Read-only reconciliation of uncertain side effects after startup
+# RFC 0094: Read-only reconciliation of uncertain side effects after startup
 
 ## Summary
 
