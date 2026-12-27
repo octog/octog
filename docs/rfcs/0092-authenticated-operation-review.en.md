@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Authenticated HTTP entry for Operation Review"
+title: "RFC 0092: Authenticated HTTP entry for Operation Review"
 description: "Per-request authorization, evidence validation and atomic review of a single uncertain side effect."
 ---
 
-English | [简体中文](0000-authenticated-operation-review.md)
+English | [简体中文](0092-authenticated-operation-review.md)
 
 - Proposal Name: `authenticated_operation_review`
 - Start Date: 2026-12-27
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#92](https://github.com/octog/octog/pull/92)
 - Tracking Issue: [octog/octog#89](https://github.com/octog/octog/issues/89)
 
 # Summary

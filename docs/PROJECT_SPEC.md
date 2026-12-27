@@ -1621,7 +1621,7 @@ Phase 8 Task 收口规则：
 6. 人工核验必须持久化核验结论、核验时间和依据，并记录审计事件；依据可以是只读外部状态查询、幂等结果查询或人工提交的凭证，不得凭推测改写结果。
 7. 人工取消 Task 前必须先持久化人工关闭决定；相关 `Unknown` Operation 不得自动改写为成功，仍保持 `Unknown` 并标记为人工关闭。
 
-#### 11.4.1 可信宿主的人工核验 HTTP 入口（由 [RFC 0000](rfcs/0000-authenticated-operation-review.md) 引入）
+#### 11.4.1 可信宿主的人工核验 HTTP 入口（由 [RFC 0092](rfcs/0092-authenticated-operation-review.md) 引入）
 
 `POST /api/operations/{operation_id}/review` 只处理有 Task 归属的单笔 Operation。
 可信宿主逐请求认证、授权并注入与目标绑定的脱敏身份。缺少有效授权时，在解析正文和访问存储前

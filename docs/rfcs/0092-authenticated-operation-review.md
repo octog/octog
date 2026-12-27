@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000：可信宿主的人工核验 HTTP 入口"
+title: "RFC 0092：可信宿主的人工核验 HTTP 入口"
 description: "定义逐请求授权、证据校验和单笔不确定副作用的原子核验。"
 ---
 
-简体中文 | [English](0000-authenticated-operation-review.en.md)
+简体中文 | [English](0092-authenticated-operation-review.en.md)
 
 - Proposal Name: `authenticated_operation_review`
 - Start Date: 2026-12-27
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#92](https://github.com/octog/octog/pull/92)
 - Tracking Issue: [octog/octog#89](https://github.com/octog/octog/issues/89)
 
 # 摘要
