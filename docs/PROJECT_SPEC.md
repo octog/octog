@@ -1621,6 +1621,23 @@ Phase 8 Task 收口规则：
 6. 人工核验必须持久化核验结论、核验时间和依据，并记录审计事件；依据可以是只读外部状态查询、幂等结果查询或人工提交的凭证，不得凭推测改写结果。
 7. 人工取消 Task 前必须先持久化人工关闭决定；相关 `Unknown` Operation 不得自动改写为成功，仍保持 `Unknown` 并标记为人工关闭。
 
+#### 11.4.1 可信宿主的人工核验 HTTP 入口（由 [RFC 0000](rfcs/0000-authenticated-operation-review.md) 引入）
+
+`POST /api/operations/{operation_id}/review` 只处理有 Task 归属的单笔 Operation。
+可信宿主逐请求认证、授权并注入与目标绑定的脱敏身份。缺少有效授权时，在解析正文和访问存储前
+统一返回 `401`。独立服务默认不提供认证器。客户端不得指定审查者、Task、核验 ID 或时间。
+
+正文仅含 `outcome`、`evidence_type` 和 `evidence_ref`。宿主通过内部只读查询取得目标归属，
+已授权请求查无目标时返回 `404`。宿主核实证据摘要或受控引用与目标及结论的绑定，拒绝证据正文、
+凭据和敏感路径。只将核实过的引用原样交给 `OperationReviewHostService::submit`。
+
+`OperationReviewRepository::submit` 是唯一写入口。仅当目标仍为 `Unknown` 且 `Unreviewed`、
+所属 Task 仍为 `NeedsHumanCheck` 且同一 Task 没有其他 `Executing` 或未核验的 `Unknown` 时，
+才允许在同一 `BEGIN IMMEDIATE` 事务内写入核验、更新 `review_status`、迁移 Task、写入审计与
+Outbox 并清理资源。三种结论均保留原始 `Unknown`。重新入队要求该 Task 所有 `Unknown` 的核验
+结论均为 `ConfirmedSuccess`。满足条件的确认成功进入 `Queued`，确认失败或人工关闭
+进入 `Cancelled`，不得自动重放。提交成功返回 `204`，状态冲突返回 `409` 且不产生部分写入。
+
 ### 11.5 外部工具调用的持久化顺序
 
 每次可能产生外部副作用的工具调用必须遵循以下顺序。
