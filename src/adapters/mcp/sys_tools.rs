@@ -60,6 +60,9 @@ pub mod refusal {
     pub const SCHEMA: &str = "tool arguments do not match the schema";
     /// The request arrived out of order and the mount was revoked.
     pub const OUT_OF_ORDER: &str = "brain mount observed an out-of-order request";
+    /// The idempotency record set is full: the call is refused rather than risk a replayed
+    /// id executing twice.
+    pub const CAPACITY: &str = "brain mount outcome records are full";
 }
 
 /// Failure of the handler's lifecycle.
@@ -220,7 +223,7 @@ pub struct BrainToolHandler {
     /// Recorded outcome per (token hash, MCP request id) for idempotent `tools/call`. A call
     /// reserves its key before it is admitted: a concurrent duplicate waits for the recorded
     /// outcome instead of executing the tool twice.
-    outcomes: Arc<tokio::sync::Mutex<HashMap<(String, String), RecordedOutcome>>>,
+    outcomes: Arc<OutcomeRecords>,
     shutdown: CancellationToken,
     /// Test seam only (`test-seams`): barrier after admission, before the executor is entered.
     #[cfg(feature = "test-seams")]
@@ -303,6 +306,7 @@ pub struct BrainToolHandlerBuilder {
     executor: Arc<dyn AdmissionAwareToolExecutor>,
     live: LiveAttempt,
     observer: Option<MountObserver>,
+    outcomes: Arc<OutcomeRecords>,
 }
 
 impl BrainToolHandlerBuilder {
@@ -318,7 +322,15 @@ impl BrainToolHandlerBuilder {
             executor,
             live: Arc::new(|_| true),
             observer: None,
+            outcomes: Arc::new(OutcomeRecords::default()),
         }
+    }
+
+    /// Shares the idempotency records with the mount that revokes them (the default is a
+    /// private set, enough for handler-only tests).
+    pub fn with_outcome_records(mut self, outcomes: Arc<OutcomeRecords>) -> Self {
+        self.outcomes = outcomes;
+        self
     }
 
     /// Installs the live-Attempt predicate.
@@ -341,7 +353,7 @@ impl BrainToolHandlerBuilder {
             manifest: Arc::new(FrozenManifest::new(&brain_tools())),
             live: self.live,
             observer: self.observer,
-            outcomes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            outcomes: self.outcomes,
             shutdown: CancellationToken::new(),
             #[cfg(feature = "test-seams")]
             after_admission: Arc::new(crate::kernel::policy_scope::test_seam::HookSlot::default()),
@@ -470,6 +482,18 @@ impl BrainToolHandler {
         let mut reservation = None;
         if !request_id.is_empty() {
             let mut outcomes = self.outcomes.lock().await;
+            if outcomes.get(&key).is_none()
+                && outcomes.len()
+                    >= self
+                        .outcomes
+                        .capacity
+                        .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // Fail closed: a settled record is never evicted while its mount may still
+                // replay the id, so a full set refuses the call instead of risking a second
+                // execution. Teardown of a mount releases its records.
+                return error_text(refusal::CAPACITY);
+            }
             match outcomes.get(&key) {
                 Some(RecordedOutcome::Done(recorded)) => return recorded.clone(),
                 Some(RecordedOutcome::Running(settled)) => {
@@ -540,7 +564,7 @@ impl BrainToolHandler {
 /// A reservation of one `(token hash, request id)`; records the outcome on completion, or
 /// releases the key when dropped without one (the call did not reach a result).
 struct OutcomeGuard {
-    outcomes: Arc<tokio::sync::Mutex<HashMap<(String, String), RecordedOutcome>>>,
+    outcomes: Arc<OutcomeRecords>,
     key: (String, String),
     settled: tokio::sync::watch::Sender<Option<CallToolResult>>,
     recorded: bool,
@@ -549,17 +573,11 @@ struct OutcomeGuard {
 impl OutcomeGuard {
     /// Replaces the reservation with the recorded outcome and wakes every waiting duplicate.
     async fn record(mut self, result: CallToolResult) {
-        let mut outcomes = self.outcomes.lock().await;
-        outcomes.insert(self.key.clone(), RecordedOutcome::Done(result.clone()));
-        // Bounded memory: once the record map is full the settled records are dropped as a
-        // whole; the running reservations stay. A duplicate that arrives after the drop is
-        // refused by the binding state (the mount is revoked at teardown) rather than
-        // re-executed, because `tools/call` checks `Active` before the record lookup.
-        if outcomes.len() > RECORDED_OUTCOMES_CAP {
-            outcomes.retain(|_, outcome| outcome.is_running());
-        }
+        self.outcomes
+            .lock()
+            .await
+            .insert(self.key.clone(), RecordedOutcome::Done(result.clone()));
         self.recorded = true;
-        drop(outcomes);
         let _ = self.settled.send(Some(result));
     }
 }
@@ -583,8 +601,42 @@ impl Drop for OutcomeGuard {
     }
 }
 
-/// Upper bound on the settled idempotency records kept by one handler.
-const RECORDED_OUTCOMES_CAP: usize = 1024;
+/// Upper bound on the idempotency records kept at once (running reservations and settled
+/// outcomes). A full set refuses new ids; it never evicts a settled one.
+const RECORDED_OUTCOMES_CAP: usize = 4096;
+
+/// Idempotency records shared by the handler and the mount: the handler reserves and records,
+/// the mount forgets a token's records at teardown.
+pub struct OutcomeRecords {
+    entries: tokio::sync::Mutex<HashMap<(String, String), RecordedOutcome>>,
+    capacity: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for OutcomeRecords {
+    fn default() -> Self {
+        Self {
+            entries: tokio::sync::Mutex::new(HashMap::new()),
+            capacity: std::sync::atomic::AtomicUsize::new(RECORDED_OUTCOMES_CAP),
+        }
+    }
+}
+
+impl OutcomeRecords {
+    async fn lock(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, HashMap<(String, String), RecordedOutcome>> {
+        self.entries.lock().await
+    }
+
+    /// Drops every record of a revoked token: the token can no longer authenticate a call, so
+    /// its records are dead weight.
+    pub async fn forget_token(&self, token_hash: &str) {
+        self.entries
+            .lock()
+            .await
+            .retain(|(hash, _), outcome| hash != token_hash || outcome.is_running());
+    }
+}
 
 /// Whether a `tools/call` for one key is still executing or has settled.
 enum RecordedOutcome {
@@ -750,14 +802,20 @@ pub async fn serve_relay(dir: &std::path::Path) -> Result<(), RelayError> {
             }
         }
     });
-    let stdout = std::io::stdout();
     let mut frame = Vec::<u8>::new();
     loop {
         tokio::select! {
             read = upstream.read_until(b'\n', &mut frame) => {
                 if read.unwrap_or(0) == 0 { break; }
-                if write_all_blocking(&stdout, &frame) { break; }
-                frame.clear();
+                let frame = std::mem::take(&mut frame);
+                let written = tokio::task::spawn_blocking(move || {
+                    write_all_blocking(&std::io::stdout(), &frame)
+                })
+                .await
+                .unwrap_or(true);
+                if written {
+                    break;
+                }
             }
             line = lines_rx.recv() => {
                 let Some(line) = line else { break };
@@ -769,7 +827,8 @@ pub async fn serve_relay(dir: &std::path::Path) -> Result<(), RelayError> {
     Ok(())
 }
 
-/// Writes and flushes one frame on the blocking pool; returns whether the write failed.
+/// Writes and flushes one frame (run it on the blocking pool: the relay runtime is
+/// single-threaded); returns whether the write failed.
 fn write_all_blocking(stdout: &std::io::Stdout, frame: &[u8]) -> bool {
     use std::io::Write;
     let mut stdout = stdout.lock();
@@ -856,6 +915,8 @@ pub struct BrainMount {
     /// Token hash of every registered mount, so teardown revokes the token without ever
     /// holding the plaintext (the plaintext exists only in the bridge dir).
     mount_tokens: Mutex<HashMap<String, String>>,
+    /// Idempotency records of the handler, released per token at teardown.
+    outcome_records: Arc<OutcomeRecords>,
 }
 
 impl std::fmt::Debug for BrainMount {
@@ -887,7 +948,9 @@ impl BrainMount {
                     .unwrap_or(false)
             }) as LiveAttempt
         };
+        let outcome_records = Arc::new(OutcomeRecords::default());
         let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor)
+            .with_outcome_records(Arc::clone(&outcome_records))
             .with_live_attempt(live)
             .with_observer(Arc::new({
                 let observer = observer.clone();
@@ -914,6 +977,7 @@ impl BrainMount {
             observer,
             manifest_wait: MANIFEST_WAIT,
             mount_tokens: Mutex::new(HashMap::new()),
+            outcome_records,
             server: Mutex::new(Some(server)),
         })
     }
@@ -921,6 +985,14 @@ impl BrainMount {
     /// Bounds the Phase B wait for the bridge to list the manifest (tests shorten it).
     pub fn with_manifest_wait(mut self, wait: Duration) -> Self {
         self.manifest_wait = wait;
+        self
+    }
+
+    /// Bounds the idempotency record set (tests shrink it); a full set refuses new ids.
+    pub fn with_outcome_capacity(self, capacity: usize) -> Self {
+        self.outcome_records
+            .capacity
+            .store(capacity, std::sync::atomic::Ordering::SeqCst);
         self
     }
 
@@ -1103,14 +1175,19 @@ impl BrainMountHooks for BrainMount {
             .lock()
             .ok()
             .and_then(|mut tokens| tokens.remove(&mounted.mount_id));
-        let revoked = token_hash
-            .zip(self.tokens.lock().ok())
-            .is_some_and(|(hash, mut tokens)| {
-                tokens.revoke_hash(&hash);
-                true
-            });
+        let revoked =
+            token_hash
+                .clone()
+                .zip(self.tokens.lock().ok())
+                .is_some_and(|(hash, mut tokens)| {
+                    tokens.revoke_hash(&hash);
+                    true
+                });
         if !revoked {
             self.emit(&mounted.mount_id, "mount-cleanup-failed:token-revoke");
+        }
+        if let Some(hash) = token_hash.as_ref() {
+            self.outcome_records.forget_token(hash).await;
         }
         if let Some(outcome) = outcome.filter(|outcome| !outcome.complete()) {
             self.unsettled.fetch_add(

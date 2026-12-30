@@ -1743,6 +1743,103 @@ mod brain_mount {
         harness.server.shutdown().await;
     }
 
+    /// M-19 (bounded records): a full record set refuses a new id instead of evicting a settled
+    /// one; the settled id still replays from its record; teardown releases the token's records.
+    #[tokio::test]
+    async fn m19b_full_record_set_refuses_new_ids_and_keeps_settled_ones() {
+        use octog::adapters::engines::acp::BrainMountHooks;
+        use octog::adapters::mcp::sys_tools::BrainMount;
+        use octog::kernel::policy_scope::with_tool_scope;
+        let spy = Arc::new(Spy::default());
+        let root = tempfile::TempDir::new().expect("root");
+        let mount = BrainMount::start(
+            Arc::new(Mutex::new(ScopedTokenManager::new())),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+            root.path().join("brain-mounts"),
+            std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
+            None,
+        )
+        .await
+        .expect("mount")
+        .with_outcome_capacity(1);
+        let scope = scope_for("run.cap");
+        mount.admit_attempt(&scope.attempt_id);
+        let mounted = with_tool_scope(
+            Arc::clone(&scope),
+            mount.phase_a(&octog::contracts::ports::SessionOptions::default()),
+        )
+        .await
+        .expect("phase a");
+        let dir_index = mounted
+            .mount
+            .args
+            .iter()
+            .position(|arg| arg == "--bridge-dir")
+            .expect("--bridge-dir");
+        let bridge_dir = std::path::PathBuf::from(&mounted.mount.args[dir_index + 1]);
+        let token: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bridge_dir.join("bridge.json")).expect("bridge.json"),
+        )
+        .expect("json");
+        let token = token["token"].as_str().expect("token").to_owned();
+        let hash = canonical_sha256(&serde_json::json!(token.as_str()));
+        let binding = mount.table.lookup(&hash).expect("binding");
+        activate(&binding);
+        mount
+            .live_attempts
+            .lock()
+            .unwrap()
+            .insert(scope.attempt_id.clone());
+        let mut client = Client::connect(mount.local_address()).await;
+        let call_args = serde_json::json!({"agent": "worker", "title": "t2", "message": "m"});
+
+        let (id, frame) = client.frame(
+            "tools/call",
+            call("sys_session_send", call_args.clone()),
+            Some(&token),
+        );
+        client.send(frame.clone()).await;
+        let first = client.response(id).await;
+        assert_eq!(text_of(&first), "admitted:sys_session_send");
+
+        // A new id while the set is full: refused, never executed.
+        let (id2, frame2) = client.frame(
+            "tools/call",
+            call("sys_session_send", call_args.clone()),
+            Some(&token),
+        );
+        client.send(frame2).await;
+        let refused = client.response(id2).await;
+        assert_eq!(
+            text_of(&refused),
+            "brain mount outcome records are full",
+            "a full set refuses the new id"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1, "not executed");
+
+        // The settled id is still answered from its record (not evicted by the full set).
+        client.send_with_id(frame, serde_json::json!(id)).await;
+        let replay = client.response(id).await;
+        assert_eq!(replay, first, "the settled record survived");
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "still executed once"
+        );
+
+        mount.teardown(&mounted).await;
+        assert!(!bridge_dir.exists(), "teardown removed the bridge dir");
+        let after = client
+            .request(
+                "tools/call",
+                call("sys_session_send", call_args),
+                Some(&token),
+            )
+            .await;
+        assert_eq!(text_of(&after), "brain mount is not active");
+        mount.shutdown().await;
+    }
+
     /// M-07 + M-13: invalid, revoked and cross-session tokens are refused; nothing reaches the
     /// executor.
     #[tokio::test]
