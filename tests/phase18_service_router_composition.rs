@@ -1081,6 +1081,43 @@ async fn regression_http_child_cancel_is_recorded_and_wakes_the_parent_only_once
 }
 
 #[tokio::test]
+async fn cancelled_last_child_wakes_the_waiting_parent() {
+    use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
+    use octog::contracts::models::TaskId;
+    use octog::contracts::orchestration::{AgentInbox, InboxDelivery, InboxKind};
+
+    let (dir, _service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    sqlx::query("UPDATE tasks SET status='completed' WHERE id='b'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET status='cancelled' WHERE id='a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // #136: `cancelled` has its own kind and, like `completed`, wakes the parent once
+    // the last descendant is terminal.
+    let woken = SqliteAgentInbox::new(pool.clone())
+        .deliver_and_wake(InboxDelivery {
+            parent_task_id: TaskId::new("parent"),
+            child_task_id: TaskId::new("a"),
+            key: "child-a-cancelled".into(),
+            kind: InboxKind::Cancelled,
+            timestamp_millis: 101,
+        })
+        .await
+        .unwrap();
+    assert!(woken, "a cancelled last child wakes the parent");
+    let parent: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id='parent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(parent, "queued");
+}
+
+#[tokio::test]
 async fn review_queued_parent_requires_review_when_a_descendant_stop_is_unconfirmed() {
     use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
     use octog::contracts::models::TaskId;

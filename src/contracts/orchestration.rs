@@ -375,7 +375,7 @@ impl InboxKind {
     /// `Failed` wakes at once, even while a sibling worker is live (RFC §2.1 row 2);
     /// `Completed` and `Cancelled` wake only once every descendant is terminal (row 4).
     pub const fn wakes_parent(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
     /// Whether this entry wakes the parent without waiting for the other descendants.
