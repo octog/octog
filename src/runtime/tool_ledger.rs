@@ -692,6 +692,58 @@ mod test_hook {
             run(HookPoint::BeforeTerminalCommit).await
         }
 
+        /// A handler-side hook slot (`after_admission` in the brain tool handler), independent
+        /// of the executor's fixed points but with the same RAII registration rule.
+        #[derive(Default)]
+        pub struct HookSlot(Mutex<Option<Hook>>);
+
+        impl std::fmt::Debug for HookSlot {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.debug_struct("HookSlot").finish_non_exhaustive()
+            }
+        }
+
+        impl HookSlot {
+            /// Installs `hook` until the returned guard is dropped; fails when occupied.
+            pub fn register(
+                &self,
+                hook: Hook,
+            ) -> Result<HookSlotRegistration<'_>, HookSlotOccupied> {
+                let mut guard = self.0.lock().expect("hook slot lock is not poisoned");
+                if guard.is_some() {
+                    return Err(HookSlotOccupied);
+                }
+                *guard = Some(hook);
+                drop(guard);
+                Ok(HookSlotRegistration { slot: self })
+            }
+
+            /// Runs the installed hook, if any.
+            pub async fn run(&self) {
+                let hook = self.0.lock().ok().and_then(|guard| guard.clone());
+                if let Some(hook) = hook {
+                    tokio::task::spawn_blocking(move || hook()).await.ok();
+                }
+            }
+        }
+
+        /// The slot already holds a hook.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct HookSlotOccupied;
+
+        /// Clears its slot on drop.
+        pub struct HookSlotRegistration<'a> {
+            slot: &'a HookSlot,
+        }
+
+        impl Drop for HookSlotRegistration<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.slot.0.lock() {
+                    *guard = None;
+                }
+            }
+        }
+
         /// Installs `hook` at `point` until the returned guard is dropped.
         ///
         /// Fails when the slot is already occupied, so two tests can never share a barrier.
@@ -724,7 +776,9 @@ mod test_hook {
 }
 
 #[cfg(feature = "test-seams")]
-pub use test_hook::{Hook, HookPoint, HookRegistration, register as register_hook};
+pub use test_hook::{
+    Hook, HookPoint, HookRegistration, HookSlot, HookSlotOccupied, register as register_hook,
+};
 
 fn record(
     scope: &ToolExecutionScope,

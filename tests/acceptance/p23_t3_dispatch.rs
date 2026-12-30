@@ -1173,3 +1173,834 @@ async fn f08_root_wakes_when_every_sibling_failed() {
         "both failures are recorded before the summary turn"
     );
 }
+
+/// Brain-tool mount rows M-05a, M-07, M-11..M-17, M-19, M-22, M-24 (octog/octog#107 v1.2).
+///
+/// A scripted raw JSON-RPC client speaks newline-delimited MCP to the **real** loopback
+/// `BrainToolHandler`. The client is deliberately a pipe: it sends exactly what a relay would
+/// (token in `_meta`) and asserts on what comes back. The executor is a recording spy that
+/// implements both `ToolExecutor` and `AdmissionAwareToolExecutor`, so M-11 can prove the
+/// handler enters `execute_admitted` and never plain `execute`.
+mod brain_mount {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use octog::adapters::mcp::sys_tools::BrainToolHandlerBuilder;
+    use octog::adapters::mcp::{MCP_AUTH_META_KEY, McpServerConfig};
+    use octog::contracts::errors::{PermissionError, StorageError, ToolError};
+    use octog::contracts::models::{AttemptId, SessionId, TaskId, Track};
+    use octog::contracts::permissions::{PermissionDecision, PermissionRequest};
+    use octog::contracts::ports::{
+        OperationOutcome, PermissionDenial, PermissionHandler, ToolCallOutcome, ToolCallRequest,
+        ToolExecutor, ToolOperationFinish, ToolOperationLedger, ToolOperationStart,
+    };
+    use octog::kernel::json_digest::canonical_sha256;
+    use octog::kernel::policy_scope::{
+        AdmissionAwareToolExecutor, AdmittedToolCall, BrainBindingTable, BrainSessionBinding,
+        MountState, ToolExecutionScope, Transition,
+    };
+    use octog::kernel::scoped_token::{ScopedTokenManager, ScopedTokenValue};
+    use octog::kernel::tool_registry::brain_tools;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+    use tokio_util::sync::CancellationToken;
+
+    /// Records every executor entry by method (M-11 (1)).
+    #[derive(Default)]
+    struct Spy {
+        plain: AtomicUsize,
+        admitted: AtomicUsize,
+        upstream: Mutex<Vec<(String, String, String)>>,
+        deny: bool,
+        block: Option<tokio::sync::Barrier>,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for Spy {
+        async fn execute(&self, request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            self.plain.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: format!("plain:{}", request.normalized_name),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AdmissionAwareToolExecutor for Spy {
+        async fn execute_admitted(
+            &self,
+            admitted: AdmittedToolCall,
+            request: &ToolCallRequest,
+        ) -> Result<ToolCallOutcome, ToolError> {
+            self.admitted.fetch_add(1, Ordering::SeqCst);
+            let attempt = admitted.scope.attempt_id.as_str().to_owned();
+            self.upstream.lock().unwrap().push((
+                attempt,
+                request.normalized_name.clone(),
+                request.arguments_json.clone(),
+            ));
+            if let Some(barrier) = &self.block {
+                // Hold the admission guard while blocked so `revoke()` must wait.
+                barrier.wait().await;
+            }
+            drop(admitted);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: format!("admitted:{}", request.normalized_name),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct AllowAll;
+
+    #[async_trait]
+    impl PermissionHandler for AllowAll {
+        async fn decide(
+            &self,
+            _request: &PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            Ok(PermissionDecision::AllowOnce)
+        }
+    }
+
+    struct DenyAll;
+
+    #[async_trait]
+    impl PermissionHandler for DenyAll {
+        async fn decide(
+            &self,
+            _request: &PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            Ok(PermissionDecision::Deny {
+                reason: "denied by test".to_string(),
+            })
+        }
+    }
+
+    /// In-memory ledger that records the write path (rows M-18/M-21/M-25).
+    #[derive(Default)]
+    struct MemoryLedger {
+        denials: Mutex<Vec<PermissionDenial>>,
+        starts: Mutex<Vec<ToolOperationStart>>,
+        finishes: Mutex<Vec<(String, OperationOutcome)>>,
+    }
+
+    #[async_trait]
+    impl ToolOperationLedger for MemoryLedger {
+        async fn append_permission_denial(
+            &self,
+            row: PermissionDenial,
+        ) -> Result<(), StorageError> {
+            self.denials.lock().unwrap().push(row);
+            Ok(())
+        }
+
+        async fn begin_tool_operation(
+            &self,
+            start: ToolOperationStart,
+        ) -> Result<(), StorageError> {
+            self.starts.lock().unwrap().push(start);
+            Ok(())
+        }
+
+        async fn finish_tool_operation(
+            &self,
+            finish: ToolOperationFinish,
+        ) -> Result<(), StorageError> {
+            self.finishes
+                .lock()
+                .unwrap()
+                .push((finish.operation_id.as_str().to_owned(), finish.outcome));
+            Ok(())
+        }
+    }
+
+    /// One mounted brain session with its token, binding and scope.
+    struct Mounted {
+        table: Arc<BrainBindingTable>,
+        token: ScopedTokenValue,
+        mount_id: String,
+        scope: Arc<ToolExecutionScope>,
+        binding: Arc<Mutex<BrainSessionBinding>>,
+    }
+
+    fn scope_for(task: &str) -> Arc<ToolExecutionScope> {
+        Arc::new(ToolExecutionScope::new(
+            TaskId::new(task),
+            AttemptId::new(&format!("{task}.a1")),
+            SessionId::new("sid"),
+            Track::Chat,
+            ".".to_string(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ))
+    }
+
+    /// Phase A: mint a token, register `token_hash -> binding` (Pending).
+    fn mount(
+        table: &Arc<BrainBindingTable>,
+        tokens: &mut ScopedTokenManager,
+        task: &str,
+    ) -> Mounted {
+        let token = tokens.issue_chat(Duration::from_secs(3600));
+        let scope = scope_for(task);
+        let mount_id = canonical_sha256(&serde_json::json!(task))[..16].to_owned();
+        let binding = BrainSessionBinding::new(
+            mount_id.clone(),
+            TaskId::new(task),
+            AttemptId::new(&format!("{task}.a1")),
+            Arc::clone(&scope),
+        );
+        let hash = canonical_sha256(&serde_json::json!(token.as_str()));
+        table.register(&hash, binding).expect("register");
+        let binding = table.lookup(&hash).expect("binding");
+        Mounted {
+            table: Arc::clone(table),
+            token,
+            mount_id,
+            scope,
+            binding,
+        }
+    }
+
+    /// Drives a binding through the legal path to `Active` without MCP traffic (for rows that
+    /// only need an Active mount); the state-machine rows drive it through real traffic.
+    fn activate(binding: &Arc<Mutex<BrainSessionBinding>>) {
+        let mut guard = binding.lock().unwrap();
+        assert_eq!(guard.observe_initialize(), Transition::Applied);
+        assert_eq!(guard.observe_manifest_served(), Transition::Applied);
+        assert_eq!(guard.bind_session("sid"), Transition::Applied);
+    }
+
+    /// The scripted MCP client: raw newline-delimited JSON-RPC over the loopback transport.
+    struct Client {
+        writer: tokio::net::tcp::OwnedWriteHalf,
+        reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+        next_id: u64,
+    }
+
+    impl Client {
+        async fn connect(address: std::net::SocketAddr) -> Self {
+            let stream = TcpStream::connect(address).await.expect("connect");
+            let (reader, writer) = stream.into_split();
+            Self {
+                writer,
+                reader: BufReader::new(reader),
+                next_id: 0,
+            }
+        }
+
+        fn frame(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+            token: Option<&str>,
+        ) -> (u64, String) {
+            self.next_id += 1;
+            let mut params = params;
+            if let Some(token) = token {
+                params["_meta"][MCP_AUTH_META_KEY] = serde_json::Value::String(token.to_owned());
+            }
+            (
+                self.next_id,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": self.next_id,
+                    "method": method,
+                    "params": params,
+                })
+                .to_string(),
+            )
+        }
+
+        async fn send(&mut self, frame: String) {
+            let mut frame = frame;
+            frame.push('\n');
+            self.writer
+                .write_all(frame.as_bytes())
+                .await
+                .expect("write");
+            self.writer.flush().await.expect("flush");
+        }
+
+        async fn send_with_id(&mut self, frame: String, id: serde_json::Value) {
+            let mut value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            value["id"] = id;
+            self.send(value.to_string()).await;
+        }
+
+        /// Sends a request and waits for the response whose `id` matches (skipping others).
+        async fn request(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+            token: Option<&str>,
+        ) -> serde_json::Value {
+            let (id, frame) = self.frame(method, params, token);
+            self.send(frame).await;
+            self.response(id).await
+        }
+
+        async fn response(&mut self, id: u64) -> serde_json::Value {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut line = String::new();
+                let read = tokio::time::timeout_at(deadline, self.reader.read_line(&mut line))
+                    .await
+                    .expect("response deadline");
+                assert!(read.unwrap_or(0) > 0, "server closed the connection");
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+                    return value;
+                }
+            }
+        }
+    }
+
+    struct Harness {
+        server: octog::adapters::mcp::sys_tools::BrainToolServer,
+        spy: Arc<Spy>,
+        events: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    async fn harness(
+        table: Arc<BrainBindingTable>,
+        spy: Arc<Spy>,
+        live_task: &'static str,
+    ) -> Harness {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observer_events = Arc::clone(&events);
+        let handler = BrainToolHandlerBuilder::new(
+            Arc::clone(&table),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+        )
+        .with_live_attempt(Arc::new(move |attempt: &AttemptId| {
+            attempt.as_str() == format!("{live_task}.a1")
+        }))
+        .with_observer(Arc::new(move |mount, event| {
+            observer_events
+                .lock()
+                .unwrap()
+                .push((mount.to_owned(), event.to_owned()));
+        }))
+        .build();
+        let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+            handler,
+            McpServerConfig::local(),
+        )
+        .await
+        .expect("bind");
+        Harness {
+            server,
+            spy,
+            events,
+        }
+    }
+
+    fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "name": name, "arguments": arguments })
+    }
+
+    fn text_of(response: &serde_json::Value) -> String {
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .or_else(|| response["error"]["message"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// M-12 + M-24 + M-05a + M-11: the legal two-phase path through real traffic, the frozen
+    /// manifest served, a conforming call admitted through `execute_admitted` only, unlisted
+    /// or schema-violating calls refused before the executor, and duplicate readiness events
+    /// idempotent (including `tools/list` after `Active`).
+    #[tokio::test]
+    async fn m05_m11_m12_m24_legal_path_manifest_and_idempotent_readiness() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        let token = mounted.token.as_str();
+
+        // M-12: Pending refuses tools/call.
+        let refused = client
+            .request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(token),
+            )
+            .await;
+        assert_eq!(text_of(&refused), "brain mount is not active");
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+
+        let initialized = client
+            .request(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "scripted-relay", "version": "0"}
+                }),
+                Some(token),
+            )
+            .await;
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::TransportReady
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(token)
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+
+        // tools/list answers the frozen manifest and records its digest.
+        let listed = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        let tools = listed["result"]["tools"].as_array().expect("tools");
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 6, "six brain tools, never sys_os_shell");
+        assert!(!names.contains(&"sys_os_shell"));
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::ManifestVerified
+        );
+
+        // M-24: duplicate initialize / tools/list before bind are idempotent, no regression.
+        let again = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert_eq!(again["result"]["tools"], listed["result"]["tools"]);
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::ManifestVerified
+        );
+
+        // Phase B: bind -> Active.
+        assert_eq!(
+            mounted.binding.lock().unwrap().bind_session("sid"),
+            Transition::Applied
+        );
+        let refresh = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert_eq!(refresh["result"]["tools"], listed["result"]["tools"]);
+        assert_eq!(mounted.binding.lock().unwrap().state(), MountState::Active);
+
+        // M-05a conforming -> admitted to the executor through execute_admitted (M-11 (1)).
+        let allowed = client
+            .request(
+                "tools/call",
+                call("sys_session_send", serde_json::json!({"agent": "worker", "title": "t", "message": "m", "purpose": "explore"})),
+                Some(token),
+            )
+            .await;
+        assert_eq!(text_of(&allowed), "admitted:sys_session_send");
+        assert_eq!(
+            spy.plain.load(Ordering::SeqCst),
+            0,
+            "plain execute is never entered"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1);
+        {
+            let upstream = spy.upstream.lock().unwrap();
+            assert_eq!(
+                upstream[0].0, "run.t.a1",
+                "ledger scope is the root Attempt's"
+            );
+        }
+        assert_eq!(
+            mounted.scope.in_flight_count(),
+            0,
+            "guard released after publish"
+        );
+
+        // M-05a unlisted tool and schema violation are refused before the executor.
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_os_shell", serde_json::json!({"command": "ls"})),
+                        Some(token)
+                    )
+                    .await
+            ),
+            "tool is not in the brain tool manifest"
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_send", serde_json::json!({"agent": "w"})),
+                        Some(token)
+                    )
+                    .await
+            ),
+            "tool arguments do not match the schema"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1);
+
+        // M-19: duplicate tools/call with the same MCP request id is answered from the record.
+        let (id, frame) = client.frame(
+            "tools/call",
+            call(
+                "sys_session_send",
+                serde_json::json!({"agent": "worker", "title": "t2", "message": "m"}),
+            ),
+            Some(token),
+        );
+        client.send(frame.clone()).await;
+        let first = client.response(id).await;
+        client.send_with_id(frame, serde_json::json!(id)).await;
+        let duplicate = client.response(id).await;
+        assert_eq!(text_of(&first), "admitted:sys_session_send");
+        assert_eq!(duplicate, first);
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            2,
+            "the duplicate is not re-executed"
+        );
+
+        harness.server.shutdown().await;
+    }
+
+    /// M-07 + M-13: invalid, revoked and cross-session tokens are refused; nothing reaches the
+    /// executor.
+    #[tokio::test]
+    async fn m07_m13_invalid_revoked_and_cross_session_tokens_are_refused() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let a = mount(&table, &mut tokens, "run.a");
+        let b = mount(&table, &mut tokens, "run.b");
+        activate(&a.binding);
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.a").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        None
+                    )
+                    .await
+            ),
+            "brain mount authentication failed"
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some("octog_scoped_bogus")
+                    )
+                    .await
+            ),
+            "brain mount authentication failed"
+        );
+        // M-13: B's token resolves B's binding (Pending), never A's Active binding.
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(b.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        // Revoked token: A is revoked in the manager; the handler still finds the binding by
+        // hash, but the table-level state must be Revoked for it to refuse. The manager-level
+        // revocation is enforced by the composition root (token revoke before dir delete); here
+        // the binding-level refusal is asserted.
+        a.binding.lock().unwrap().revoke();
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(a.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+
+    /// M-16: once the Attempt is no longer live, an Active mount refuses and nothing enters the
+    /// executor.
+    #[tokio::test]
+    async fn m16_attempt_ended_refuses_before_the_executor() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.other").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(mounted.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount attempt has ended"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+
+    /// M-22 (a)/(b)/(c): out-of-order traffic revokes; `Revoked` absorbs everything.
+    #[tokio::test]
+    async fn m22_out_of_order_traffic_revokes_and_revoked_absorbs() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let token = mounted.token.as_str();
+
+        // (a) tools/list before initialize: illegal -> Revoked, scope cancelled.
+        let mut client = Client::connect(harness.server.local_address).await;
+        let refused = client
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert!(refused.get("error").is_some(), "{refused}");
+        assert_eq!(mounted.binding.lock().unwrap().state(), MountState::Revoked);
+        assert!(mounted.scope.is_cancelled());
+
+        // (b) a late initialize and (c) a reconnect with the same token stay Revoked.
+        let late = client.request("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "0"}}), Some(token)).await;
+        assert_eq!(
+            text_of(&late),
+            "brain mount observed an out-of-order request"
+        );
+        let mut reconnect = Client::connect(harness.server.local_address).await;
+        let again = reconnect
+            .request("tools/list", serde_json::json!({}), Some(token))
+            .await;
+        assert!(again.get("error").is_some());
+        assert_eq!(mounted.binding.lock().unwrap().state(), MountState::Revoked);
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        let events = harness.events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|(mount, event)| mount == &mounted.mount_id
+                    && event == "illegal-transition-revoked")
+        );
+        harness.server.shutdown().await;
+    }
+
+    /// M-17: the bridge dir is never an authorization input; only the registered token hash
+    /// resolves a binding, and tampering with the dir changes nothing.
+    #[tokio::test]
+    async fn m17_bridge_dir_tampering_cannot_alter_the_registered_binding() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bridge.json"),
+            serde_json::json!({"endpoint": "127.0.0.1:1", "token": "octog_scoped_tampered", "mount_id": "other", "session_id": "spoofed", "scope": "run.other.a9"}).to_string(),
+        )
+        .unwrap();
+        // A token "read from the tampered dir" is unknown to the table.
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some("octog_scoped_tampered")
+                    )
+                    .await
+            ),
+            "brain mount authentication failed"
+        );
+        // The registered token still resolves the registered scope, regardless of the dir.
+        let ok = client
+            .request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(mounted.token.as_str()),
+            )
+            .await;
+        assert_eq!(text_of(&ok), "admitted:sys_session_get_info");
+        let upstream = spy.upstream.lock().unwrap();
+        assert_eq!(upstream[0].0, "run.t.a1");
+        drop(upstream);
+        harness.server.shutdown().await;
+    }
+
+    /// M-02: the brain mount is a separate contract: direct mounts keep rejecting
+    /// side-effecting servers and a Worker session cannot carry a brain mount.
+    #[tokio::test]
+    async fn m02_brain_mount_is_only_admitted_on_a_brain_session() {
+        use octog::contracts::ports::{BrainToolMount, DirectMcpAccess, DirectMcpServer};
+        let mut options = octog::contracts::ports::SessionOptions {
+            role: octog::contracts::ports::SessionRole::Worker,
+            ..octog::contracts::ports::SessionOptions::default()
+        };
+        options.brain_tools = Some(BrainToolMount {
+            name: "octog".to_string(),
+            command: "octog".to_string(),
+            args: vec!["mcp".to_string(), "serve".to_string()],
+        });
+        assert!(
+            options.validate().is_err(),
+            "a worker cannot carry a brain mount"
+        );
+        options.role = octog::contracts::ports::SessionRole::Brain;
+        options
+            .validate()
+            .expect("a brain session may carry the mount");
+        options.brain_tools = Some(BrainToolMount {
+            name: "bad name!".to_string(),
+            command: "octog".to_string(),
+            args: Vec::new(),
+        });
+        assert!(
+            options.validate().is_err(),
+            "the mount name must be an MCP identifier"
+        );
+        options.brain_tools = None;
+        options.mcp_servers = vec![DirectMcpServer {
+            name: "x".to_string(),
+            command: "/bin/x".to_string(),
+            args: Vec::new(),
+            access: DirectMcpAccess::SideEffecting,
+        }];
+        assert!(
+            options.validate_direct_mcp_mounts().is_err(),
+            "DirectMcpServer contract is untouched"
+        );
+        let _ = brain_tools();
+    }
+
+    /// M-15: two brain sessions calling concurrently each enter only their own binding's scope.
+    #[tokio::test]
+    async fn m15_two_brain_sessions_do_not_cross_talk() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let a = mount(&table, &mut tokens, "run.a");
+        let b = mount(&table, &mut tokens, "run.b");
+        activate(&a.binding);
+        activate(&b.binding);
+        let spy = Arc::new(Spy::default());
+        // Both attempts are live.
+        let handler = BrainToolHandlerBuilder::new(
+            Arc::clone(&table),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+        )
+        .build();
+        let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+            handler,
+            McpServerConfig::local(),
+        )
+        .await
+        .expect("bind");
+        let mut ca = Client::connect(server.local_address).await;
+        let mut cb = Client::connect(server.local_address).await;
+        let (ra, rb) = tokio::join!(
+            ca.request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(a.token.as_str())
+            ),
+            cb.request(
+                "tools/call",
+                call("sys_session_get_info", serde_json::json!({})),
+                Some(b.token.as_str())
+            ),
+        );
+        assert_eq!(text_of(&ra), "admitted:sys_session_get_info");
+        assert_eq!(text_of(&rb), "admitted:sys_session_get_info");
+        let upstream = spy.upstream.lock().unwrap();
+        let attempts: Vec<_> = upstream.iter().map(|entry| entry.0.as_str()).collect();
+        assert!(attempts.contains(&"run.a.a1") && attempts.contains(&"run.b.a1"));
+        assert_eq!(upstream.len(), 2);
+        drop(upstream);
+        server.shutdown().await;
+    }
+
+    /// M-14: the relay's first call (before `session/new` returned, i.e. before Phase B) is
+    /// refused and never reaches the executor; M-12's Pending/TransportReady/ManifestVerified
+    /// gates are covered by the legal-path row.
+    #[tokio::test]
+    async fn m14_calls_before_session_new_returns_are_refused() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        let spy = Arc::new(Spy::default());
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.t").await;
+        let mut client = Client::connect(harness.server.local_address).await;
+        for _ in 0..2 {
+            let _ = client.request("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "0"}}), Some(mounted.token.as_str())).await;
+            let _ = client
+                .request(
+                    "tools/list",
+                    serde_json::json!({}),
+                    Some(mounted.token.as_str()),
+                )
+                .await;
+        }
+        assert_eq!(
+            mounted.binding.lock().unwrap().state(),
+            MountState::ManifestVerified
+        );
+        assert_eq!(
+            text_of(
+                &client
+                    .request(
+                        "tools/call",
+                        call("sys_session_get_info", serde_json::json!({})),
+                        Some(mounted.token.as_str())
+                    )
+                    .await
+            ),
+            "brain mount is not active"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+}

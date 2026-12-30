@@ -153,8 +153,14 @@ pub(super) fn session_request(
     capabilities: &SessionCapabilities,
     isolated: bool,
 ) -> NewSessionRequest {
-    let mut request = NewSessionRequest::new(PathBuf::from(&options.workdir))
-        .mcp_servers(options.mcp_servers.iter().map(mcp_server).collect());
+    // Direct mounts and the brain tool mount are two distinct sources that are both serialized
+    // into `mcp_servers`; neither can widen the other (octog/octog#107 v1.2 §3). The brain
+    // mount is appended after the direct mounts so a reader can tell them apart.
+    let mut servers: Vec<McpServer> = options.mcp_servers.iter().map(mcp_server).collect();
+    if let Some(mount) = &options.brain_tools {
+        servers.push(brain_tool_server(mount));
+    }
+    let mut request = NewSessionRequest::new(PathBuf::from(&options.workdir)).mcp_servers(servers);
     if isolated && let Some(meta) = super::config::session_metadata(options.permission_mode) {
         request = request.meta(meta);
     }
@@ -174,6 +180,15 @@ pub fn mcp_server(server: &crate::contracts::ports::DirectMcpServer) -> McpServe
     McpServer::Stdio(
         McpServerStdio::new(server.name.clone(), PathBuf::from(&server.command))
             .args(server.args.clone())
+            .env(Vec::<EnvVariable>::new()),
+    )
+}
+
+/// The brain tool mount in SDK form: stdio, no environment (the relay reads the bridge dir).
+pub fn brain_tool_server(mount: &crate::contracts::ports::BrainToolMount) -> McpServer {
+    McpServer::Stdio(
+        McpServerStdio::new(mount.name.clone(), PathBuf::from(&mount.command))
+            .args(mount.args.clone())
             .env(Vec::<EnvVariable>::new()),
     )
 }
@@ -448,5 +463,43 @@ mod tests {
         let request = new_session_request(&opts, &capabilities(Some(true)));
         let json = serde_json::to_value(&request).expect("serialize");
         assert!(json.get("systemPrompt").is_none());
+    }
+
+    /// M-01 (octog/octog#107 v1.2): the brain tool mount is serialized as exactly one stdio
+    /// entry after the direct mounts, and `launchDigest` covers it.
+    #[test]
+    fn m01_brain_tool_mount_serializes_into_mcp_servers_and_the_launch_digest() {
+        use crate::contracts::ports::BrainToolMount;
+        let mut mounted = options();
+        mounted.role = SessionRole::Brain;
+        mounted.brain_tools = Some(BrainToolMount {
+            name: "octog".to_string(),
+            command: "/bin/octog".to_string(),
+            args: vec!["mcp".to_string(), "serve".to_string()],
+        });
+        mounted
+            .validate()
+            .expect("brain mount is admitted on a brain session");
+        let request = new_session_request(&mounted, &capabilities(None));
+        let json = serde_json::to_value(&request).expect("serialize");
+        let servers = json["mcpServers"].as_array().expect("array");
+        assert_eq!(servers.len(), 2, "one direct mount plus one brain mount");
+        assert_eq!(servers[0]["name"], "fs");
+        assert_eq!(servers[1]["name"], "octog");
+        assert_eq!(servers[1]["command"], "/bin/octog");
+        assert_eq!(servers[1]["args"], serde_json::json!(["mcp", "serve"]));
+        assert_eq!(servers[1]["env"], serde_json::json!([]));
+
+        let mut bare = mounted.clone();
+        bare.brain_tools = None;
+        assert_ne!(
+            launch_digest(&request, Some("default")).unwrap(),
+            launch_digest(
+                &new_session_request(&bare, &capabilities(None)),
+                Some("default")
+            )
+            .unwrap(),
+            "the launch digest must cover the brain mount"
+        );
     }
 }

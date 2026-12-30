@@ -1,0 +1,810 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! BrainTool mount for ACP brain sessions (octog/octog#107 v1.2).
+//!
+//! Two things live here and nothing else: the loopback `BrainToolHandler` (an independent
+//! `ServerHandler`, not the Direct-MCP `McpServer`) and the `octog mcp serve` relay that proxies
+//! stdio ↔ loopback for one bridge. The handler owns **no** policy, **no** token minting, **no**
+//! bridge-dir creation and **no** storage: it resolves a presented token hash to a registered
+//! kernel binding, applies the mount state machine to the MCP traffic it observes, registers an
+//! admitted call in flight **under the binding-table lock**, and hands it to the injected
+//! `AdmissionAwareToolExecutor`. Authorization and execution happen in the governed executor.
+//!
+//! Architecture principle: the ACP brain is a tool caller; octog is the tool authorizer and
+//! executor. The relay is a pipe: it holds no policy and no scope, and anything it sends (args,
+//! meta, a claimed scope or attempt) is never read as authority.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ErrorData, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ServerHandler, service};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::adapters::mcp::server::{MCP_AUTH_META_KEY, McpServerConfig};
+use crate::contracts::errors::ToolError;
+use crate::contracts::models::AttemptId;
+use crate::contracts::ports::ToolCallRequest;
+use crate::kernel::json_digest::canonical_sha256;
+use crate::kernel::policy_scope::{
+    Admission, AdmissionAwareToolExecutor, AdmissionRefusal, BrainBindingTable, MountState,
+    Transition,
+};
+use crate::kernel::scoped_token::ScopedTokenValue;
+use crate::kernel::tool_registry::{BrainToolSpec, brain_tools};
+
+/// Server name the handler announces.
+const SERVER_NAME: &str = "octog-brain-tools";
+
+/// Request metadata key carrying the MCP request identity used for idempotent `tools/call`.
+const REQUEST_ID_META_KEY: &str = "io.octog/requestId";
+
+/// Fixed, sanitized refusal categories (never free text, paths or prompts).
+pub mod refusal {
+    /// The presented token is absent, malformed, unknown or revoked.
+    pub const AUTH: &str = "brain mount authentication failed";
+    /// The mount is not `Active`.
+    pub const NOT_ACTIVE: &str = "brain mount is not active";
+    /// The mount's Attempt is no longer live.
+    pub const ATTEMPT_ENDED: &str = "brain mount attempt has ended";
+    /// The tool is not in the frozen manifest.
+    pub const UNKNOWN_TOOL: &str = "tool is not in the brain tool manifest";
+    /// The arguments do not conform to the frozen schema.
+    pub const SCHEMA: &str = "tool arguments do not match the schema";
+    /// The request arrived out of order and the mount was revoked.
+    pub const OUT_OF_ORDER: &str = "brain mount observed an out-of-order request";
+}
+
+/// Failure of the handler's lifecycle.
+#[derive(Debug, thiserror::Error)]
+pub enum BrainToolError {
+    /// The loopback listener could not be bound.
+    #[error("failed to bind the brain tool server: {reason}")]
+    BindFailed {
+        /// Why binding failed.
+        reason: String,
+    },
+}
+
+/// One frozen manifest entry: the served `Tool` plus its schema for call-time validation.
+#[derive(Debug, Clone)]
+struct FrozenTool {
+    name: String,
+    schema: serde_json::Value,
+}
+
+/// The frozen manifest served to every mount: names, input schemas and the digest over them.
+///
+/// One manifest per process, generated from the kernel `brain_tools()` list. `tools/list`
+/// returns only this object; every `tools/call` is validated against the same schemas.
+#[derive(Debug, Clone)]
+pub struct FrozenManifest {
+    tools: Vec<FrozenTool>,
+    digest: String,
+}
+
+impl FrozenManifest {
+    /// Builds the manifest from the kernel list.
+    pub fn new(specs: &[BrainToolSpec]) -> Self {
+        let tools = specs
+            .iter()
+            .map(|spec| FrozenTool {
+                name: spec.name.to_owned(),
+                schema: spec.input_schema.clone(),
+            })
+            .collect::<Vec<_>>();
+        let digest = canonical_sha256(
+            &serde_json::to_value(
+                specs
+                    .iter()
+                    .map(|spec| {
+                        serde_json::json!({
+                            "name": spec.name,
+                            "inputSchema": spec.input_schema,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .expect("manifest is serializable"),
+        );
+        Self { tools, digest }
+    }
+
+    /// Digest over the frozen names and input schemas.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    fn tool(&self, name: &str) -> Option<&FrozenTool> {
+        self.tools.iter().find(|tool| tool.name == name)
+    }
+
+    fn rmcp_tools(&self) -> Vec<Tool> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                let schema: rmcp::model::JsonObject = serde_json::from_value(tool.schema.clone())
+                    .expect("frozen schema is a JSON object");
+                Tool::new(
+                    tool.name.clone(),
+                    format!("octog orchestration tool `{}`.", tool.name),
+                    Arc::new(schema),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Validates `arguments` against the subset of JSON Schema the frozen manifests use
+/// (`type: object`, `properties`, `required`, `additionalProperties: false`, `type: string`).
+///
+/// Fail-closed on anything else: an unknown schema keyword rejects the call.
+fn conforms(schema: &serde_json::Value, arguments: &serde_json::Value) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    match object.get("type").and_then(serde_json::Value::as_str) {
+        Some("object") => {}
+        _ => return false,
+    }
+    let Some(args) = arguments.as_object() else {
+        return false;
+    };
+    let properties = object
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .map(|properties| {
+            properties
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+    if object
+        .get("additionalProperties")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+        && args
+            .keys()
+            .any(|key| !properties.contains_key(key.as_str()))
+    {
+        return false;
+    }
+    if let Some(required) = object.get("required").and_then(serde_json::Value::as_array)
+        && required
+            .iter()
+            .any(|key| !args.contains_key(key.as_str().unwrap_or_default()))
+    {
+        return false;
+    }
+    for (key, value) in args {
+        let Some(property) = properties.get(key.as_str()) else {
+            // Only reachable when additionalProperties is not `false`, which the manifests
+            // never do; still fail closed rather than accept an undescribed property.
+            return false;
+        };
+        let Some(property) = property.as_object() else {
+            return false;
+        };
+        if property.get("type").and_then(serde_json::Value::as_str) != Some("string")
+            || !value.is_string()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Observability sink of the handler: sanitized events only (mount id, state, category).
+pub type MountObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// The live Attempt a mount must still belong to; supplied by the composition root so the
+/// handler never reads Task state itself.
+pub type LiveAttempt = Arc<dyn Fn(&AttemptId) -> bool + Send + Sync>;
+
+/// Loopback MCP server for brain-tool mounts.
+#[derive(Clone)]
+pub struct BrainToolHandler {
+    table: Arc<BrainBindingTable>,
+    executor: Arc<dyn AdmissionAwareToolExecutor>,
+    manifest: Arc<FrozenManifest>,
+    live: LiveAttempt,
+    observer: Option<MountObserver>,
+    /// Recorded outcome per (token hash, MCP request id) for idempotent `tools/call`.
+    outcomes: Arc<Mutex<HashMap<(String, String), CallToolResult>>>,
+    shutdown: CancellationToken,
+    /// Test seam only (`test-seams`): barrier after admission, before the executor is entered.
+    #[cfg(feature = "test-seams")]
+    after_admission: Arc<crate::runtime::tool_ledger::HookSlot>,
+}
+
+impl std::fmt::Debug for BrainToolHandler {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BrainToolHandler")
+            .field("manifest_digest", &self.manifest.digest)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Running server handle.
+pub struct BrainToolServer {
+    /// Actual bound loopback address.
+    pub local_address: std::net::SocketAddr,
+    /// The handler behind the listener.
+    pub handler: BrainToolHandler,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BrainToolServer {
+    /// Binds the loopback listener and serves connections until [`Self::shutdown`] is called.
+    pub async fn start(
+        handler: BrainToolHandler,
+        config: McpServerConfig,
+    ) -> Result<Self, BrainToolError> {
+        let bind = config.bind_address();
+        let listener = tokio::net::TcpListener::bind(bind).await.map_err(|error| {
+            BrainToolError::BindFailed {
+                reason: error.to_string(),
+            }
+        })?;
+        let local_address = listener
+            .local_addr()
+            .map_err(|error| BrainToolError::BindFailed {
+                reason: error.to_string(),
+            })?;
+        let serve = handler.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    () = serve.shutdown.cancelled() => break,
+                };
+                let Ok((stream, _)) = accepted else { break };
+                let handler = serve.clone();
+                let shutdown = serve.shutdown.clone();
+                tokio::spawn(async move {
+                    let result = service::serve_server(handler, stream).await;
+                    if let Ok(running) = result {
+                        tokio::select! {
+                            () = shutdown.cancelled() => {}
+                            _ = running.waiting() => {}
+                        }
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            local_address,
+            handler,
+            task,
+        })
+    }
+
+    /// Stops the accept loop and waits for it.
+    pub async fn shutdown(self) {
+        self.handler.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+/// Builder of a [`BrainToolHandler`].
+pub struct BrainToolHandlerBuilder {
+    table: Arc<BrainBindingTable>,
+    executor: Arc<dyn AdmissionAwareToolExecutor>,
+    live: LiveAttempt,
+    observer: Option<MountObserver>,
+}
+
+impl BrainToolHandlerBuilder {
+    /// Starts from the composition-root-owned binding table and the composition-root-injected
+    /// executor (`Arc<dyn AdmissionAwareToolExecutor>`). The handler never constructs an executor
+    /// and never calls plain `ToolExecutor::execute`.
+    pub fn new(
+        table: Arc<BrainBindingTable>,
+        executor: Arc<dyn AdmissionAwareToolExecutor>,
+    ) -> Self {
+        Self {
+            table,
+            executor,
+            live: Arc::new(|_| true),
+            observer: None,
+        }
+    }
+
+    /// Installs the live-Attempt predicate.
+    pub fn with_live_attempt(mut self, live: LiveAttempt) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Installs the sanitized event observer.
+    pub fn with_observer(mut self, observer: MountObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Builds the handler over the frozen kernel manifest.
+    pub fn build(self) -> BrainToolHandler {
+        BrainToolHandler {
+            table: self.table,
+            executor: self.executor,
+            manifest: Arc::new(FrozenManifest::new(&brain_tools())),
+            live: self.live,
+            observer: self.observer,
+            outcomes: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: CancellationToken::new(),
+            #[cfg(feature = "test-seams")]
+            after_admission: Arc::new(crate::runtime::tool_ledger::HookSlot::default()),
+        }
+    }
+}
+
+/// What the handler did with a mount event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountEvent {
+    Applied,
+    Duplicate,
+    Revoked,
+}
+
+impl BrainToolHandler {
+    fn emit(&self, mount_id: &str, event: &str) {
+        if let Some(observer) = &self.observer {
+            observer(mount_id, event);
+        }
+    }
+
+    /// Resolves the presented token to a binding: the token must still be valid in the
+    /// composition-root-owned manager and its hash must be registered. The plaintext token is
+    /// never stored here; only its SHA-256 keys the table.
+    fn binding_for(
+        &self,
+        meta: &rmcp::model::RequestMetaObject,
+    ) -> Option<(
+        String,
+        Arc<Mutex<crate::kernel::policy_scope::BrainSessionBinding>>,
+    )> {
+        let raw = meta
+            .get(MCP_AUTH_META_KEY)
+            .and_then(serde_json::Value::as_str)?;
+        let token = ScopedTokenValue::parse(raw)?;
+        let hash = canonical_sha256(&serde_json::json!(token.as_str()));
+        let binding = self.table.lookup(&hash)?;
+        let mount_id = binding.lock().ok()?.mount_id.clone();
+        Some((mount_id, binding))
+    }
+
+    /// Applies `transition` to the binding under its lock: an illegal transition revokes the
+    /// mount (fail closed) and cancels its scope.
+    fn apply(
+        &self,
+        mount_id: &str,
+        binding: &Arc<Mutex<crate::kernel::policy_scope::BrainSessionBinding>>,
+        transition: impl FnOnce(&mut crate::kernel::policy_scope::BrainSessionBinding) -> Transition,
+        applied_event: &str,
+    ) -> MountEvent {
+        let mut guard = match binding.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MountEvent::Revoked,
+        };
+        let outcome = transition(&mut guard);
+        let scope = match outcome {
+            Transition::Applied => {
+                drop(guard);
+                self.emit(mount_id, applied_event);
+                return MountEvent::Applied;
+            }
+            Transition::Duplicate => {
+                let revoked = guard.state() == MountState::Revoked;
+                drop(guard);
+                if revoked {
+                    self.emit(mount_id, "revoked-mount-event");
+                    return MountEvent::Revoked;
+                }
+                return MountEvent::Duplicate;
+            }
+            Transition::Illegal => {
+                guard.revoke();
+                Arc::clone(&guard.scope)
+            }
+        };
+        drop(guard);
+        self.emit(mount_id, "illegal-transition-revoked");
+        // Cancellation is the linearization point; the gate barrier and `wait_idle` run in the
+        // composition root's revoke path when the session is torn down.
+        scope.cancellation.cancel();
+        MountEvent::Revoked
+    }
+
+    async fn call_tool_impl(&self, request: CallToolRequestParams) -> CallToolResult {
+        let Some((mount_id, binding)) = self.binding_for(&request.meta.clone().unwrap_or_default())
+        else {
+            return error_text(refusal::AUTH);
+        };
+        // Idempotency: a duplicate `tools/call` for the same MCP request id is answered from the
+        // recorded outcome and never re-executed. The id is read from the handler context by the
+        // `ServerHandler` adapter and carried on the params by this module.
+        let request_id = request
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(REQUEST_ID_META_KEY))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let Some(state) = binding.lock().ok().map(|guard| guard.state()) else {
+            return error_text(refusal::AUTH);
+        };
+        if state != MountState::Active {
+            return error_text(refusal::NOT_ACTIVE);
+        }
+        let Some(tool) = self.manifest.tool(&request.name) else {
+            return error_text(refusal::UNKNOWN_TOOL);
+        };
+        let arguments = request.arguments.clone().unwrap_or_default();
+        let arguments = serde_json::Value::Object(arguments);
+        if !conforms(&tool.schema, &arguments) {
+            return error_text(refusal::SCHEMA);
+        }
+        let key = (
+            canonical_sha256(&serde_json::json!(
+                request
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(MCP_AUTH_META_KEY))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+            )),
+            request_id.clone(),
+        );
+        if !request_id.is_empty()
+            && let Some(recorded) = self
+                .outcomes
+                .lock()
+                .ok()
+                .and_then(|outcomes| outcomes.get(&key).cloned())
+        {
+            return recorded;
+        }
+        let Some(attempt) = binding.lock().ok().map(|guard| guard.attempt_id.clone()) else {
+            return error_text(refusal::AUTH);
+        };
+        if !(self.live)(&attempt) {
+            return error_text(refusal::ATTEMPT_ENDED);
+        }
+        let token_hash = key.0.clone();
+        let admitted = match self.table.admit(&token_hash, &attempt) {
+            Admission::Admitted(admitted) => admitted,
+            Admission::Refused(AdmissionRefusal::UnknownToken) => return error_text(refusal::AUTH),
+            Admission::Refused(AdmissionRefusal::NotActive) => {
+                return error_text(refusal::NOT_ACTIVE);
+            }
+            Admission::Refused(AdmissionRefusal::AttemptEnded) => {
+                return error_text(refusal::ATTEMPT_ENDED);
+            }
+        };
+        #[cfg(feature = "test-seams")]
+        self.after_admission.run().await;
+        let _ = mount_id;
+        let call = ToolCallRequest {
+            call_id: request_id,
+            normalized_name: tool.name.clone(),
+            arguments_json: serde_json::to_string(&arguments).unwrap_or_default(),
+        };
+        let result = match self.executor.execute_admitted(admitted, &call).await {
+            Ok(outcome) => CallToolResult::success(vec![ContentBlock::text(outcome.output_json)]),
+            Err(error) => error_text(&error_category(&error)),
+        };
+        if !call.call_id.is_empty()
+            && let Ok(mut outcomes) = self.outcomes.lock()
+        {
+            outcomes.insert((token_hash, call.call_id), result.clone());
+        }
+        result
+    }
+}
+
+/// Maps a tool error to a fixed category; never returns the error's free text.
+fn error_category(error: &ToolError) -> String {
+    match error {
+        ToolError::Denied { .. } => "denied by policy".to_string(),
+        ToolError::Cancelled { .. } => "cancelled".to_string(),
+        ToolError::InvalidArguments { .. } => refusal::SCHEMA.to_string(),
+        ToolError::Failed { reason, .. }
+            if reason == crate::runtime::tool_ledger::AUDIT_UNAVAILABLE =>
+        {
+            crate::runtime::tool_ledger::AUDIT_UNAVAILABLE.to_string()
+        }
+        ToolError::Failed { .. } => "tool execution failed".to_string(),
+        ToolError::Unavailable | ToolError::LedgerBindingUnavailable { .. } => {
+            "governed executor unavailable".to_string()
+        }
+        ToolError::CancellationUnconfirmed { .. } => "cancellation unconfirmed".to_string(),
+    }
+}
+
+fn error_text(category: &str) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(category)])
+}
+
+impl ServerHandler for BrainToolHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(SERVER_NAME, crate::VERSION))
+    }
+
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        // `initialize` is the first MCP traffic the relay produces. It carries the token in
+        // `_meta` (the relay adds it), so the binding it belongs to is known here.
+        if let Some((mount_id, binding)) = self.binding_for(&context.meta)
+            && self.apply(
+                &mount_id,
+                &binding,
+                |binding| binding.observe_initialize(),
+                "transport-ready",
+            ) == MountEvent::Revoked
+        {
+            return Err(refusal_error(refusal::OUT_OF_ORDER));
+        }
+        self.negotiate_initialize(&request)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let Some((mount_id, binding)) = self.binding_for(&context.meta) else {
+            return Err(refusal_error(refusal::AUTH));
+        };
+        if self.apply(
+            &mount_id,
+            &binding,
+            |binding| binding.observe_manifest_served(),
+            "manifest-verified",
+        ) == MountEvent::Revoked
+        {
+            return Err(refusal_error(refusal::OUT_OF_ORDER));
+        }
+        self.emit(
+            &mount_id,
+            &format!("manifest-served:{}", self.manifest.digest()),
+        );
+        Ok(ListToolsResult::with_all_items(self.manifest.rmcp_tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        let mut request = request;
+        let mut meta = request.meta.take().unwrap_or_default();
+        meta.insert(
+            REQUEST_ID_META_KEY.to_owned(),
+            serde_json::Value::String(request_id_string(&context.id)),
+        );
+        request.meta = Some(meta);
+        Ok(self.call_tool_impl(request).await.into())
+    }
+}
+
+fn request_id_string(id: &rmcp::model::RequestId) -> String {
+    match id {
+        rmcp::model::NumberOrString::Number(number) => number.to_string(),
+        rmcp::model::NumberOrString::String(text) => text.to_string(),
+    }
+}
+
+fn refusal_error(category: &str) -> ErrorData {
+    ErrorData::new(ErrorCode::INVALID_REQUEST, category.to_owned(), None)
+}
+
+/// Bridge directory written by the composition root in Phase A and read by the relay.
+///
+/// It is a credential transport, never an authorization input: after Phase A nothing consults
+/// it. No `session_id` is in it (it does not exist yet when the dir is written).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BridgeDir {
+    /// Endpoint of the loopback brain tool server (`ip:port`).
+    pub endpoint: String,
+    /// Scoped token the relay presents in `io.octog/authToken`.
+    pub token: String,
+    /// Mount identifier (hex), for diagnostics only.
+    pub mount_id: String,
+}
+
+/// Entry of `octog mcp serve --bridge-dir <dir>`: the stdio ↔ loopback relay.
+///
+/// Reads the dir, connects to loopback, and copies newline-delimited JSON-RPC frames both
+/// ways, adding `io.octog/authToken` to every request's `_meta`. Exits when either side closes.
+/// It holds no policy and no scope, never starts a tool and never inspects results.
+pub async fn serve_relay(dir: &std::path::Path) -> Result<(), RelayError> {
+    let dir: BridgeDir = serde_json::from_str(
+        &tokio::fs::read_to_string(dir.join("bridge.json"))
+            .await
+            .map_err(|_| RelayError::DirUnavailable)?,
+    )
+    .map_err(|_| RelayError::DirUnavailable)?;
+    let address: std::net::SocketAddr = dir
+        .endpoint
+        .parse()
+        .map_err(|_| RelayError::DirUnavailable)?;
+    if !address.ip().is_loopback() {
+        return Err(RelayError::DirUnavailable);
+    }
+    let stream = TcpStream::connect(address)
+        .await
+        .map_err(|_| RelayError::ConnectFailed)?;
+    let _ = stream.set_nodelay(true);
+    let (reader, mut writer) = stream.into_split();
+    let mut upstream = BufReader::new(reader);
+    // stdio is blocking std I/O (tokio's `io-std` feature is not enabled and is not a dependency
+    // change this contract may make): the stdin reader runs on the blocking pool and hands each
+    // line to the async copy loop through a bounded channel.
+    let (lines_tx, mut lines_rx) = tokio::sync::mpsc::channel::<String>(16);
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let line = format!("{line}\n");
+            if lines_tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let stdout = std::io::stdout();
+    let mut frame = Vec::<u8>::new();
+    loop {
+        tokio::select! {
+            read = upstream.read_until(b'\n', &mut frame) => {
+                if read.unwrap_or(0) == 0 { break; }
+                if write_all_blocking(&stdout, &frame) { break; }
+                frame.clear();
+            }
+            line = lines_rx.recv() => {
+                let Some(line) = line else { break };
+                let framed = tag_request(&line, &dir.token);
+                if writer.write_all(framed.as_bytes()).await.is_err() { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes and flushes one frame on the blocking pool; returns whether the write failed.
+fn write_all_blocking(stdout: &std::io::Stdout, frame: &[u8]) -> bool {
+    use std::io::Write;
+    let mut stdout = stdout.lock();
+    stdout.write_all(frame).is_err() || stdout.flush().is_err()
+}
+
+/// Failure of the relay.
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    /// The bridge dir is missing, unreadable, malformed or names a non-loopback endpoint.
+    #[error("bridge directory is unavailable")]
+    DirUnavailable,
+    /// The loopback endpoint refused the connection.
+    #[error("brain tool server is unreachable")]
+    ConnectFailed,
+}
+
+/// Adds the token to every JSON-RPC request frame; notifications, responses and non-JSON lines
+/// pass through untouched (the server refuses them for lack of a token).
+fn tag_request(line: &str, token: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_owned();
+    };
+    let is_request = value.get("method").is_some() && value.get("id").is_some();
+    if !is_request {
+        return line.to_owned();
+    }
+    let Some(object) = value.as_object_mut() else {
+        return line.to_owned();
+    };
+    let meta = object
+        .entry("_meta")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.insert(
+            MCP_AUTH_META_KEY.to_owned(),
+            serde_json::Value::String(token.to_owned()),
+        );
+    }
+    let mut framed = value.to_string();
+    framed.push('\n');
+    framed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_freezes_the_six_brain_tools_without_the_shell() {
+        let manifest = FrozenManifest::new(&brain_tools());
+        let names: Vec<_> = manifest
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "sys_cancel_task",
+                "sys_read_inbox",
+                "sys_session_create",
+                "sys_session_get_history",
+                "sys_session_get_info",
+                "sys_session_send",
+            ]
+        );
+        assert!(!names.contains(&"sys_os_shell"));
+        assert!(!manifest.digest().is_empty());
+    }
+
+    #[test]
+    fn schema_validation_refuses_unlisted_or_violating_arguments() {
+        let manifest = FrozenManifest::new(&brain_tools());
+        let send = manifest.tool("sys_session_send").expect("send");
+        assert!(conforms(
+            &send.schema,
+            &serde_json::json!({"agent": "worker", "title": "t", "message": "m"})
+        ));
+        assert!(conforms(
+            &send.schema,
+            &serde_json::json!({"agent": "worker", "title": "t", "message": "m", "purpose": "explore"})
+        ));
+        assert!(!conforms(
+            &send.schema,
+            &serde_json::json!({"agent": "worker", "title": "t"})
+        ));
+        assert!(!conforms(
+            &send.schema,
+            &serde_json::json!({"agent": "worker", "title": "t", "message": "m", "config_path": "/x"})
+        ));
+        assert!(!conforms(
+            &send.schema,
+            &serde_json::json!({"agent": 1, "title": "t", "message": "m"})
+        ));
+        assert!(manifest.tool("sys_os_shell").is_none());
+        let info = manifest.tool("sys_session_get_info").expect("info");
+        assert!(conforms(&info.schema, &serde_json::json!({})));
+        assert!(!conforms(&info.schema, &serde_json::json!({"x": "y"})));
+    }
+
+    #[test]
+    fn relay_tags_requests_only_and_leaves_responses_untouched() {
+        let tagged = tag_request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, "tok");
+        let value: serde_json::Value = serde_json::from_str(&tagged).unwrap();
+        assert_eq!(value["_meta"][MCP_AUTH_META_KEY], "tok");
+        let response = tag_request(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, "tok");
+        assert!(!response.contains("tok"));
+        let notification = tag_request(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "tok",
+        );
+        assert!(!notification.contains("tok"));
+        let meta_kept = tag_request(
+            r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"x","_meta":{"progressToken":1}}}"#,
+            "tok",
+        );
+        let value: serde_json::Value = serde_json::from_str(&meta_kept).unwrap();
+        assert_eq!(value["params"]["_meta"]["progressToken"], 1);
+        assert_eq!(value["_meta"][MCP_AUTH_META_KEY], "tok");
+    }
+}

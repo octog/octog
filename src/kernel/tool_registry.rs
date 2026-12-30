@@ -15,6 +15,103 @@ use crate::contracts::models::Track;
 use crate::contracts::permissions::PermissionLevel;
 use crate::kernel::tool_name::valid_segment;
 
+/// One entry of the frozen manifest the brain-tool mount serves (octog/octog#107 v1.2 §4, §5.2).
+///
+/// `input_schema` is a JSON Schema object the handler both serves on `tools/list` and validates
+/// every `tools/call` against; the two never diverge because they are the same frozen value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrainToolSpec {
+    /// Normalized tool name (`sys_*`); the bridge surfaces it as `mcp__<mount>__<name>`.
+    pub name: &'static str,
+    /// Human-readable description.
+    pub description: &'static str,
+    /// Canonical JSON serialization of the tool's JSON Schema input schema.
+    pub input_schema: serde_json::Value,
+}
+
+/// The six `sys_*` tools the brain-tool mount may expose, in `tool_names::ALL` order.
+///
+/// `sys_os_shell` is deliberately absent: it is never mounted on a brain (T3 forbids exposing
+/// a raw shell to the brain). Visibility is not authorization; every call is re-authorized
+/// against the live policy at call time.
+pub fn brain_tools() -> Vec<BrainToolSpec> {
+    let text = |property: &str| {
+        serde_json::json!({
+            "type": "string",
+            "description": property,
+        })
+    };
+    vec![
+        BrainToolSpec {
+            name: "sys_cancel_task",
+            description: "Cancel one descendant Task after its worker stop is confirmed.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "task_id": text("Task to cancel; must be a descendant of the caller.") },
+                "required": ["task_id"],
+                "additionalProperties": false,
+            }),
+        },
+        BrainToolSpec {
+            name: "sys_read_inbox",
+            description: "Read and consume the caller's unread orchestration inbox.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
+        },
+        BrainToolSpec {
+            name: "sys_session_create",
+            description: "Start a child from an operator-admitted agent id.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "agent": text("Declared agent to start."),
+                    "title": text("Slot title, unique within the parent."),
+                    "message": text("Message handed to the child."),
+                },
+                "required": ["agent", "title", "message"],
+                "additionalProperties": false,
+            }),
+        },
+        BrainToolSpec {
+            name: "sys_session_get_history",
+            description: "Event history of one descendant Task.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "task_id": text("Task whose history is read; must be a descendant of the caller.") },
+                "required": ["task_id"],
+                "additionalProperties": false,
+            }),
+        },
+        BrainToolSpec {
+            name: "sys_session_get_info",
+            description: "Readiness report: declared agents and the harness each resolves to.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
+        },
+        BrainToolSpec {
+            name: "sys_session_send",
+            description: "Send a message to a declared peer; creates the (parent, title) child slot.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "agent": text("Agent (peer) the child runs as."),
+                    "title": text("Slot title, unique within the parent."),
+                    "message": text("Message handed to the child."),
+                    "purpose": text("Purpose the dispatched child runs under: explore, search, review or implement."),
+                },
+                "required": ["agent", "title", "message"],
+                "additionalProperties": false,
+            }),
+        },
+    ]
+}
+
 /// Why a tool spec could not be registered.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ToolRegistryError {

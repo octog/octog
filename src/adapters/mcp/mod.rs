@@ -8,6 +8,7 @@
 //! checks required before a tool is exposed or executed.
 
 mod server;
+pub mod sys_tools;
 
 pub mod proxy;
 

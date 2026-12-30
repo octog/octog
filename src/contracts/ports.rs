@@ -64,6 +64,35 @@ pub struct DirectMcpServer {
     pub access: DirectMcpAccess,
 }
 
+/// octog-owned orchestration tools mounted on a brain session through the BrainTool relay
+/// (octog/octog#107 v1.2 §3).
+///
+/// Not a [`DirectMcpServer`]: this mount is state-mutating by design and is authorized by the
+/// governed executor, not by the mount class. The bridge sees one stdio MCP server named
+/// `name`; tool names surface as `mcp__<name>__<tool>`. The relay is octog's own subprocess and
+/// holds no policy, no scope and no list of tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrainToolMount {
+    /// Bridge-visible server name; must be a valid MCP identifier.
+    pub name: String,
+    /// Executable that starts the relay for one session (the running `octog`).
+    pub command: String,
+    /// Arguments that start the relay (`mcp serve --bridge-dir <dir>`).
+    pub args: Vec<String>,
+}
+
+/// Longest accepted MCP identifier segment (matches `kernel::tool_name`).
+const MAX_MCP_SEGMENT_LEN: usize = 64;
+
+/// Whether `segment` is a valid MCP identifier: ASCII alphanumeric, `_` or `-`, non-empty.
+fn valid_mcp_identifier(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= MAX_MCP_SEGMENT_LEN
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 /// Authority of a declarative agent session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
@@ -108,6 +137,10 @@ pub struct SessionOptions {
     /// Only read-only local servers pass [`SessionOptions::validate_direct_mcp_mounts`];
     /// side-effecting servers must go through the governed MCP proxy.
     pub mcp_servers: Vec<DirectMcpServer>,
+    /// octog-owned brain tool mount (octog/octog#107 v1.2). `Some` only for `SessionRole::Brain`;
+    /// a `Worker` session carrying it is a validation error. Serialized into `mcp_servers` in
+    /// addition to the direct mounts; the two sources never widen each other.
+    pub brain_tools: Option<BrainToolMount>,
     /// System prompt for the Session, applied by the Engine (RFC 0006 §1.4 capabilities).
     ///
     /// `None` lets the Engine use its own default. An Engine that cannot apply it ignores the
@@ -155,8 +188,33 @@ impl SessionOptions {
             )
             .into());
         }
+        self.validate_brain_tool_mount()
+            .map_err(AgentError::Permission)?;
         self.validate_direct_mcp_mounts()
             .map_err(AgentError::Permission)
+    }
+
+    /// Admits the brain tool mount only on a brain session, with a valid MCP identifier and a
+    /// non-empty command. Whether the command is the running `octog` executable is verified by
+    /// the composition root, which is the only layer allowed to resolve executables.
+    pub fn validate_brain_tool_mount(&self) -> Result<(), PermissionError> {
+        let Some(mount) = &self.brain_tools else {
+            return Ok(());
+        };
+        if self.role != SessionRole::Brain {
+            return Err(PermissionError::Denied {
+                tool: format!("mcp__{}__*", mount.name),
+                reason: "brain tool mount is only admitted on a brain session".to_string(),
+            });
+        }
+        if !valid_mcp_identifier(&mount.name) || mount.command.trim().is_empty() {
+            return Err(PermissionError::Denied {
+                tool: format!("mcp__{}__*", mount.name),
+                reason: "brain tool mount requires a valid MCP identifier name and a command"
+                    .to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Rejects every direct MCP mount that is not statically declared read-only and local.
@@ -202,6 +260,7 @@ impl Default for SessionOptions {
             effort: EffortTier::Low,
             model: None,
             mcp_servers: Vec::new(),
+            brain_tools: None,
             system_prompt: None,
             skills: Vec::new(),
         }
