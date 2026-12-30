@@ -482,11 +482,10 @@ impl BrainToolHandler {
         let mut reservation = None;
         if !request_id.is_empty() {
             match self.outcomes.reserve(&key).await {
-                Ok(settled) => {
+                Ok(()) => {
                     reservation = Some(Reservation {
                         outcomes: Arc::clone(&self.outcomes),
                         key: key.clone(),
-                        settled,
                     });
                 }
                 Err(Some(RecordedOutcome::Done(recorded))) => return recorded,
@@ -578,15 +577,13 @@ impl BrainToolHandler {
 struct Reservation {
     outcomes: Arc<OutcomeRecords>,
     key: (String, String),
-    settled: tokio::sync::watch::Sender<Option<CallToolResult>>,
 }
 
 impl Reservation {
     /// Replaces the reservation with the recorded outcome and wakes every waiting duplicate. A
     /// token torn down in the meantime gets no record back (teardown released its records).
     async fn record(self, result: CallToolResult) {
-        self.outcomes.record(&self.key, result.clone()).await;
-        let _ = self.settled.send(Some(result));
+        self.outcomes.record(&self.key, result).await;
     }
 }
 
@@ -624,10 +621,7 @@ impl Default for OutcomeRecords {
 impl OutcomeRecords {
     /// Reserves `key` for a new call. `Err(None)`: the token is torn down or the set is full
     /// (refuse). `Err(Some(recorded))`: the key already has a record (answer from it / wait).
-    async fn reserve(
-        &self,
-        key: &(String, String),
-    ) -> Result<tokio::sync::watch::Sender<Option<CallToolResult>>, Option<RecordedOutcome>> {
+    async fn reserve(&self, key: &(String, String)) -> Result<(), Option<RecordedOutcome>> {
         let mut state = self.state.lock().await;
         if state.forgotten.contains(&key.0) {
             return Err(None);
@@ -641,23 +635,32 @@ impl OutcomeRecords {
         let (settled, _) = tokio::sync::watch::channel(None);
         state
             .entries
-            .insert(key.clone(), RecordedOutcome::Running(settled.clone()));
-        Ok(settled)
+            .insert(key.clone(), RecordedOutcome::Running(settled));
+        Ok(())
     }
 
-    /// Records the settled outcome of `key`. A key whose token was torn down after the
-    /// reservation was made gets no record back: its running entry is dropped here (it is
-    /// dead weight that would hold capacity for good), and the caller still wakes its waiting
-    /// duplicates.
-    pub async fn record(&self, key: &(String, String), result: CallToolResult) {
+    /// Records the settled outcome of `key` and wakes every waiting duplicate with it.
+    /// Returns whether it was recorded. A key whose token was torn down after the
+    /// reservation was made gets no record back and its entry, if any, is dropped (dead
+    /// weight that would hold capacity for good): teardown already dropped the reservation's
+    /// sender, so a duplicate waiting on it sees the channel closed and is answered
+    /// `NOT_ACTIVE`, never the revoked token's outcome.
+    pub async fn record(&self, key: &(String, String), result: CallToolResult) -> bool {
         let mut state = self.state.lock().await;
         if state.forgotten.contains(&key.0) {
             state.entries.remove(key);
-            return;
+            return false;
+        }
+        match state.entries.get(key) {
+            Some(RecordedOutcome::Running(settled)) => {
+                let _ = settled.send(Some(result.clone()));
+            }
+            Some(RecordedOutcome::Done(_)) | None => {}
         }
         state
             .entries
             .insert(key.clone(), RecordedOutcome::Done(result));
+        true
     }
 
     /// A record set bounded to `capacity` entries (the default is
@@ -669,14 +672,46 @@ impl OutcomeRecords {
         }
     }
 
-    /// Probes [`Self::reserve`] without exposing the watch sender: the caller must not settle
-    /// a `Reserved` verdict itself except through the handler.
-    pub async fn probe_reserve(&self, key: &(String, String)) -> ReserveVerdict {
-        match self.reserve(key).await {
-            Ok(_) => ReserveVerdict::Reserved,
+    /// Reserves `key` without exposing the watch sender: the sender stays with the record
+    /// set, the caller gets a receiver to observe the settlement. For tests of the record
+    /// set only; the handler reserves through the private [`Self::reserve`].
+    pub async fn reserve_observed(
+        &self,
+        key: &(String, String),
+    ) -> Result<tokio::sync::watch::Receiver<Option<CallToolResult>>, ReserveVerdict> {
+        let verdict = match self.reserve(key).await {
+            Ok(()) => ReserveVerdict::Reserved,
             Err(Some(RecordedOutcome::Done(_))) => ReserveVerdict::Done,
             Err(Some(RecordedOutcome::Running(_))) => ReserveVerdict::Running,
             Err(None) => ReserveVerdict::Refused,
+        };
+        let receiver = {
+            let state = self.state.lock().await;
+            match state.entries.get(key) {
+                Some(RecordedOutcome::Running(settled)) => settled.subscribe(),
+                _ => tokio::sync::watch::channel(None).1,
+            }
+        };
+        match verdict {
+            ReserveVerdict::Reserved | ReserveVerdict::Running => Ok(receiver),
+            ReserveVerdict::Done | ReserveVerdict::Refused => Err(verdict),
+        }
+    }
+
+    /// What [`Self::reserve`] would decide for `key` right now, without reserving it: a
+    /// side-effect-free probe for tests of the record set.
+    pub async fn probe_reserve(&self, key: &(String, String)) -> ReserveVerdict {
+        let state = self.state.lock().await;
+        match state.entries.get(key) {
+            Some(RecordedOutcome::Done(_)) => ReserveVerdict::Done,
+            Some(RecordedOutcome::Running(_)) => ReserveVerdict::Running,
+            None if state.forgotten.contains(&key.0)
+                || state.entries.len()
+                    >= self.capacity.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                ReserveVerdict::Refused
+            }
+            None => ReserveVerdict::Reserved,
         }
     }
 
@@ -710,7 +745,7 @@ impl OutcomeRecords {
 /// What [`OutcomeRecords::reserve`] decided for a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveVerdict {
-    /// The key was reserved; the caller owns its settlement.
+    /// The key is free and the set has room: a reserve would succeed.
     Reserved,
     /// The key already has a settled outcome.
     Done,

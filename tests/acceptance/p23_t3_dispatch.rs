@@ -1966,24 +1966,39 @@ mod brain_mount {
             canonical_sha256(&serde_json::json!("t1")),
             "req-1".to_owned(),
         );
-        assert_eq!(outcomes.probe_reserve(&key).await, ReserveVerdict::Reserved);
+        assert_eq!(
+            outcomes.probe_reserve(&key).await,
+            ReserveVerdict::Reserved,
+            "a probe never reserves"
+        );
+        let mut waiter = outcomes.reserve_observed(&key).await.expect("reserved");
         outcomes.forget_token(&key.0).await;
         assert!(
             !outcomes.holds(&key).await,
             "teardown dropped the reservation"
-        );
-        outcomes
-            .record(&key, octog::adapters::mcp::sys_tools::call_text("late"))
-            .await;
-        assert!(
-            !outcomes.holds(&key).await,
-            "the late settlement wrote nothing back"
         );
         assert_eq!(
             outcomes.probe_reserve(&key).await,
             ReserveVerdict::Refused,
             "a forgotten token is refused"
         );
+        assert!(
+            !outcomes
+                .record(&key, octog::adapters::mcp::sys_tools::call_text("late"))
+                .await,
+            "the late settlement was not recorded"
+        );
+        assert!(
+            !outcomes.holds(&key).await,
+            "the late settlement wrote nothing back"
+        );
+        // Teardown dropped the reservation's sender: the waiting duplicate sees the channel
+        // closed and the handler answers it `NOT_ACTIVE`, never the revoked token's outcome.
+        assert!(
+            waiter.changed().await.is_err(),
+            "the waiter is released without the revoked token's outcome"
+        );
+        assert!(waiter.borrow().is_none());
         let next = (
             canonical_sha256(&serde_json::json!("t2")),
             "req-1".to_owned(),
