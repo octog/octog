@@ -481,47 +481,36 @@ impl BrainToolHandler {
         );
         let mut reservation = None;
         if !request_id.is_empty() {
-            let mut outcomes = self.outcomes.lock().await;
-            if outcomes.get(&key).is_none()
-                && outcomes.len()
-                    >= self
-                        .outcomes
-                        .capacity
-                        .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                // Fail closed: a settled record is never evicted while its mount may still
-                // replay the id, so a full set refuses the call instead of risking a second
-                // execution. Teardown of a mount releases its records.
-                return error_text(refusal::CAPACITY);
-            }
-            match outcomes.get(&key) {
-                Some(RecordedOutcome::Done(recorded)) => return recorded.clone(),
-                Some(RecordedOutcome::Running(settled)) => {
+            match self.outcomes.reserve(&key).await {
+                Ok(settled) => {
+                    reservation = Some(Reservation {
+                        outcomes: Arc::clone(&self.outcomes),
+                        key: key.clone(),
+                        settled,
+                    });
+                }
+                Err(Some(RecordedOutcome::Done(recorded))) => return recorded,
+                Err(Some(RecordedOutcome::Running(settled))) => {
                     // A concurrent duplicate of a running call waits for its outcome and
                     // never reaches the executor a second time.
                     let mut receiver = settled.subscribe();
-                    drop(outcomes);
                     loop {
                         if let Some(recorded) = receiver.borrow_and_update().clone() {
                             return recorded;
                         }
                         if receiver.changed().await.is_err() {
-                            // The first call ended without a record (cancelled or dropped):
+                            // The first call ended without a record (the set released it):
                             // this duplicate is not answered from a record, and must not
                             // execute either.
                             return error_text(refusal::NOT_ACTIVE);
                         }
                     }
                 }
-                None => {
-                    let (settled, _) = tokio::sync::watch::channel(None);
-                    outcomes.insert(key.clone(), RecordedOutcome::Running(settled.clone()));
-                    reservation = Some(OutcomeGuard {
-                        outcomes: Arc::clone(&self.outcomes),
-                        key: key.clone(),
-                        settled,
-                        recorded: false,
-                    });
+                Err(None) => {
+                    // The token is torn down or the set is full: fail closed. A settled
+                    // record is never evicted while its mount may still replay the id, so a
+                    // full set refuses the call instead of risking a second execution.
+                    return error_text(refusal::CAPACITY);
                 }
             }
         }
@@ -534,12 +523,16 @@ impl BrainToolHandler {
         let token_hash = key.0.clone();
         let admitted = match self.table.admit(&token_hash, &attempt) {
             Admission::Admitted(admitted) => admitted,
-            Admission::Refused(AdmissionRefusal::UnknownToken) => return error_text(refusal::AUTH),
-            Admission::Refused(AdmissionRefusal::NotActive) => {
-                return error_text(refusal::NOT_ACTIVE);
-            }
-            Admission::Refused(AdmissionRefusal::AttemptEnded) => {
-                return error_text(refusal::ATTEMPT_ENDED);
+            Admission::Refused(refusal) => {
+                let result = error_text(match refusal {
+                    AdmissionRefusal::UnknownToken => refusal::AUTH,
+                    AdmissionRefusal::NotActive => refusal::NOT_ACTIVE,
+                    AdmissionRefusal::AttemptEnded => refusal::ATTEMPT_ENDED,
+                });
+                if let Some(reservation) = reservation {
+                    reservation.record(result.clone()).await;
+                }
+                return result;
             }
         };
         #[cfg(feature = "test-seams")]
@@ -550,54 +543,46 @@ impl BrainToolHandler {
             normalized_name: tool.name.clone(),
             arguments_json: serde_json::to_string(&arguments).unwrap_or_default(),
         };
-        let result = match self.executor.execute_admitted(admitted, &call).await {
-            Ok(outcome) => CallToolResult::success(vec![ContentBlock::text(outcome.output_json)]),
-            Err(error) => error_text(&error_category(&error)),
-        };
-        if let Some(reservation) = reservation {
-            reservation.record(result.clone()).await;
-        }
-        result
+        // The governed call and its record run in a task of their own: when the MCP client
+        // disconnects and this handler future is dropped, the executor's task still runs to its
+        // outcome (the in-flight guard lives there), and this task still records it. The
+        // reservation is never released on a dropped handler, so a retry of the same id waits
+        // for the record instead of executing a second time.
+        let executor = Arc::clone(&self.executor);
+        let settlement = tokio::spawn(async move {
+            let result = match executor.execute_admitted(admitted, &call).await {
+                Ok(outcome) => {
+                    CallToolResult::success(vec![ContentBlock::text(outcome.output_json)])
+                }
+                Err(error) => error_text(&error_category(&error)),
+            };
+            if let Some(reservation) = reservation {
+                reservation.record(result.clone()).await;
+            }
+            result
+        });
+        settlement
+            .await
+            .unwrap_or_else(|_| error_text(refusal::NOT_ACTIVE))
     }
 }
 
-/// A reservation of one `(token hash, request id)`; records the outcome on completion, or
-/// releases the key when dropped without one (the call did not reach a result).
-struct OutcomeGuard {
+/// A reservation of one `(token hash, request id)`: the task that runs the call records the
+/// outcome through it when the call settles. It has no drop-time release: the reservation is
+/// only ever settled by `record`, which runs in the call's own task and so survives a dropped
+/// handler.
+struct Reservation {
     outcomes: Arc<OutcomeRecords>,
     key: (String, String),
     settled: tokio::sync::watch::Sender<Option<CallToolResult>>,
-    recorded: bool,
 }
 
-impl OutcomeGuard {
-    /// Replaces the reservation with the recorded outcome and wakes every waiting duplicate.
-    async fn record(mut self, result: CallToolResult) {
-        self.outcomes
-            .lock()
-            .await
-            .insert(self.key.clone(), RecordedOutcome::Done(result.clone()));
-        self.recorded = true;
+impl Reservation {
+    /// Replaces the reservation with the recorded outcome and wakes every waiting duplicate. A
+    /// token torn down in the meantime gets no record back (teardown released its records).
+    async fn record(self, result: CallToolResult) {
+        self.outcomes.record(&self.key, result.clone()).await;
         let _ = self.settled.send(Some(result));
-    }
-}
-
-impl Drop for OutcomeGuard {
-    /// A call that ended without a result (cancellation, handler drop) releases its key so a
-    /// retry is not answered from a record that does not exist; the map entry (and with it the
-    /// sender) goes away, which ends every waiting duplicate.
-    fn drop(&mut self) {
-        if self.recorded {
-            return;
-        }
-        let key = self.key.clone();
-        let outcomes = Arc::clone(&self.outcomes);
-        let remove = async move {
-            outcomes.lock().await.remove(&key);
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(remove);
-        }
     }
 }
 
@@ -608,37 +593,82 @@ const RECORDED_OUTCOMES_CAP: usize = 4096;
 /// Idempotency records shared by the handler and the mount: the handler reserves and records,
 /// the mount forgets a token's records at teardown.
 pub struct OutcomeRecords {
-    entries: tokio::sync::Mutex<HashMap<(String, String), RecordedOutcome>>,
+    /// Records and the forgotten-token set share one lock, so "teardown forgets a token" and
+    /// "a settlement records its outcome" are ordered: either the record lands first and the
+    /// teardown drops it, or the teardown lands first and the settlement writes nothing.
+    state: tokio::sync::Mutex<RecordState>,
     capacity: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct RecordState {
+    entries: HashMap<(String, String), RecordedOutcome>,
+    /// Tokens whose mount was torn down. Bounded like the records; the binding state refuses
+    /// a call of a torn-down token regardless of this set.
+    forgotten: std::collections::HashSet<String>,
 }
 
 impl Default for OutcomeRecords {
     fn default() -> Self {
         Self {
-            entries: tokio::sync::Mutex::new(HashMap::new()),
+            state: tokio::sync::Mutex::new(RecordState::default()),
             capacity: std::sync::atomic::AtomicUsize::new(RECORDED_OUTCOMES_CAP),
         }
     }
 }
 
 impl OutcomeRecords {
-    async fn lock(
+    /// Reserves `key` for a new call. `Err(None)`: the token is torn down or the set is full
+    /// (refuse). `Err(Some(recorded))`: the key already has a record (answer from it / wait).
+    async fn reserve(
         &self,
-    ) -> tokio::sync::MutexGuard<'_, HashMap<(String, String), RecordedOutcome>> {
-        self.entries.lock().await
+        key: &(String, String),
+    ) -> Result<tokio::sync::watch::Sender<Option<CallToolResult>>, Option<RecordedOutcome>> {
+        let mut state = self.state.lock().await;
+        if state.forgotten.contains(&key.0) {
+            return Err(None);
+        }
+        if let Some(recorded) = state.entries.get(key) {
+            return Err(Some(recorded.clone()));
+        }
+        if state.entries.len() >= self.capacity.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(None);
+        }
+        let (settled, _) = tokio::sync::watch::channel(None);
+        state
+            .entries
+            .insert(key.clone(), RecordedOutcome::Running(settled.clone()));
+        Ok(settled)
     }
 
-    /// Drops every record of a revoked token: the token can no longer authenticate a call, so
-    /// its records are dead weight.
+    /// Records the settled outcome of `key`, unless its token was torn down meanwhile.
+    async fn record(&self, key: &(String, String), result: CallToolResult) {
+        let mut state = self.state.lock().await;
+        if state.forgotten.contains(&key.0) {
+            return;
+        }
+        state
+            .entries
+            .insert(key.clone(), RecordedOutcome::Done(result));
+    }
+
+    /// Drops every record of a revoked token and marks it forgotten: the token can no longer
+    /// authenticate a call, so its records are dead weight and a late settlement writes none
+    /// back. A running reservation is left to settle on its own (its record is then dropped).
     pub async fn forget_token(&self, token_hash: &str) {
-        self.entries
-            .lock()
-            .await
+        let mut state = self.state.lock().await;
+        if state.forgotten.len() >= RECORDED_OUTCOMES_CAP {
+            state.forgotten.clear();
+        }
+        state.forgotten.insert(token_hash.to_owned());
+        state
+            .entries
             .retain(|(hash, _), outcome| hash != token_hash || outcome.is_running());
     }
 }
 
 /// Whether a `tools/call` for one key is still executing or has settled.
+#[derive(Clone)]
 enum RecordedOutcome {
     Running(tokio::sync::watch::Sender<Option<CallToolResult>>),
     Done(CallToolResult),
@@ -811,10 +841,10 @@ pub async fn serve_relay(dir: &std::path::Path) -> Result<(), RelayError> {
                 let written = tokio::task::spawn_blocking(move || {
                     write_all_blocking(&std::io::stdout(), &frame)
                 })
-                .await
-                .unwrap_or(true);
-                if written {
-                    break;
+                .await;
+                match written {
+                    Ok(false) => {}
+                    Ok(true) | Err(_) => return Err(RelayError::WriteFailed),
                 }
             }
             line = lines_rx.recv() => {
@@ -844,6 +874,9 @@ pub enum RelayError {
     /// The loopback endpoint refused the connection.
     #[error("brain tool server is unreachable")]
     ConnectFailed,
+    /// A frame could not be written to stdout (the bridge closed or never read it).
+    #[error("bridge stdout is unavailable")]
+    WriteFailed,
 }
 
 /// Adds the token to every JSON-RPC request frame; notifications, responses and non-JSON lines
