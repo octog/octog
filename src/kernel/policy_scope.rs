@@ -534,9 +534,14 @@ impl RevokeOutcome {
 /// linearization: `revoke()` sets `Revoked` and cancels the scope **under the lock**, so the set
 /// of calls that may still register is closed when the lock is released. The plaintext token is
 /// never a key; only its SHA-256. A revoked binding's key is never re-registered.
-#[derive(Default)]
 pub struct BrainBindingTable {
     bindings: Mutex<std::collections::HashMap<String, Arc<Mutex<BrainSessionBinding>>>>,
+}
+
+impl Default for BrainBindingTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for BrainBindingTable {
@@ -554,7 +559,9 @@ impl std::fmt::Debug for BrainBindingTable {
 impl BrainBindingTable {
     /// Creates an empty table.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            bindings: Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     /// Registers a binding under `token_hash`. A key that already exists (even revoked) is
@@ -644,7 +651,20 @@ impl BrainBindingTable {
     /// already `Revoked`, still runs the barrier and the wait (an in-flight call admitted before
     /// the first revoke may still be running), and returns the same unsettled entries.
     pub async fn revoke(&self, mount_id: &str) -> Option<RevokeOutcome> {
-        let binding = self.by_mount_id(mount_id)?;
+        let binding = {
+            let bindings = self
+                .bindings
+                .lock()
+                .expect("binding table lock is not poisoned");
+            bindings
+                .iter()
+                .find(|(_, handle)| {
+                    handle
+                        .lock()
+                        .is_ok_and(|binding| binding.mount_id == mount_id)
+                })
+                .map(|(_, handle)| Arc::clone(handle))?
+        };
         let (scope, mount_cancellation, newly_revoked) = {
             // Step 1 and 2 under one table lock: close registration, then cancel.
             let bindings = self
