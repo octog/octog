@@ -532,6 +532,12 @@ impl RevokeOutcome {
 /// complete binding or its scope.
 const REVOKED_BINDING_CAP: usize = 4096;
 
+/// Stored signal used to hand a completed revoke outcome to duplicate callers.
+type RevokeSignal = tokio::sync::watch::Sender<Option<RevokeOutcome>>;
+
+/// Receiver half of the completed revoke outcome handoff.
+type RevokeReceiver = tokio::sync::watch::Receiver<Option<RevokeOutcome>>;
+
 impl BrainBindingTable {
     /// Synchronously publishes the tombstone and final outcome after `wait_idle`; the binding is
     /// unreachable in `bindings` by then. Concurrent duplicates find either the binding and join
@@ -583,7 +589,8 @@ pub struct BrainBindingTable {
     bindings: Mutex<std::collections::HashMap<String, Arc<Mutex<BrainSessionBinding>>>>,
     revoked: Mutex<std::collections::HashSet<String>>,
     revoked_outcomes: Mutex<std::collections::HashMap<String, RevokeOutcome>>,
-    pending_revokes: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
+    pending_revokes:
+        Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<Option<RevokeOutcome>>>>,
 }
 
 impl Default for BrainBindingTable {
@@ -617,28 +624,30 @@ impl BrainBindingTable {
 
     /// Claims the single revoke completion for one token. A duplicate waits for the owner to
     /// publish its outcome, so it never observes the active/tombstone handoff window.
-    fn claim_revoke(&self, token_hash: &str) -> (bool, Arc<tokio::sync::Notify>) {
+    fn claim_revoke(&self, token_hash: &str) -> (Option<RevokeSignal>, Option<RevokeReceiver>) {
         let mut pending = self
             .pending_revokes
             .lock()
             .expect("pending revoke lock is not poisoned");
         match pending.entry(token_hash.to_owned()) {
-            std::collections::hash_map::Entry::Occupied(entry) => (false, Arc::clone(entry.get())),
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                (None, Some(entry.get().subscribe()))
+            }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let notify = Arc::new(tokio::sync::Notify::new());
-                entry.insert(Arc::clone(&notify));
-                (true, notify)
+                let (sender, _) = tokio::sync::watch::channel(None);
+                entry.insert(sender.clone());
+                (Some(sender), None)
             }
         }
     }
 
-    /// Removes the completion claim after its outcome is published.
-    fn finish_revoke(&self, token_hash: &str, notify: &tokio::sync::Notify) {
+    /// Publishes the outcome and removes the completion claim.
+    fn finish_revoke(&self, token_hash: &str, sender: &RevokeSignal, outcome: &RevokeOutcome) {
+        let _ = sender.send(Some(outcome.clone()));
         self.pending_revokes
             .lock()
             .expect("pending revoke lock is not poisoned")
             .remove(token_hash);
-        notify.notify_waiters();
     }
 
     /// Registers a binding under `token_hash`. A key that already exists (even revoked) is
@@ -783,19 +792,16 @@ impl BrainBindingTable {
                 .cloned();
             return cached;
         };
-        let (owner, notify) = self.claim_revoke(&token_hash);
-        if !owner {
+        let (sender, receiver) = self.claim_revoke(&token_hash);
+        if let Some(mut receiver) = receiver {
             loop {
-                let cached = self
-                    .revoked_outcomes
-                    .lock()
-                    .expect("revoked outcome lock is not poisoned")
-                    .get(&token_hash)
-                    .cloned();
-                if let Some(outcome) = cached {
+                if let Some(outcome) = receiver.borrow_and_update().clone() {
                     return Some(outcome);
                 }
-                notify.notified().await;
+                receiver
+                    .changed()
+                    .await
+                    .expect("revoke owner outlives its duplicates");
             }
         }
         let (scope, mount_cancellation, newly_revoked) = {
@@ -829,7 +835,7 @@ impl BrainBindingTable {
             unsettled: unsettled.clone(),
         };
         self.publish_revocation(&token_hash, &outcome);
-        self.finish_revoke(&token_hash, &notify);
+        self.finish_revoke(&token_hash, sender.as_ref().unwrap(), &outcome);
         let _ = mount_cancellation;
         Some(outcome)
     }
