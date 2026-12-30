@@ -987,6 +987,17 @@ fn two_child_replies() -> Vec<Reply> {
     ]
 }
 
+/// Fixture replies for a run that dispatches two children, is woken once by a failure
+/// while a sibling is live, re-parks, and summarizes after the last child settles (#136).
+fn fail_fast_replies() -> Vec<Reply> {
+    let mut replies = two_child_replies();
+    replies.insert(
+        2,
+        Reply::Sse(vec![text("sibling failed, waiting for the other")]),
+    );
+    replies
+}
+
 async fn compose_two_children(
     fx: &Fixture,
     launcher: Arc<MixedExitLauncher>,
@@ -1013,7 +1024,7 @@ async fn compose_two_children(
 /// sibling is live, and the root re-parks with the first park's deadline.
 #[tokio::test]
 async fn f07_f08_failed_worker_wakes_the_root_which_reparks_with_a_running_sibling() {
-    let fx = fixture(two_child_replies()).await;
+    let fx = fixture(fail_fast_replies()).await;
     let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
     let composition = compose_two_children(&fx, launcher.clone()).await;
     let cancellation = CancellationToken::new();
@@ -1025,16 +1036,18 @@ async fn f07_f08_failed_worker_wakes_the_root_which_reparks_with_a_running_sibli
     ));
     let first_deadline = async {
         loop {
-            if let Some(root) = root_id(&fx).await {
-                let deadline: i64 = scalar_of(
-                    &fx,
+            let deadline = match root_id(&fx).await {
+                Some(root) => sqlx::query_scalar::<_, i64>(
                     "SELECT deadline_millis FROM parent_waits WHERE parent_task_id = ?",
-                    &root,
                 )
-                .await;
-                if deadline > 0 {
-                    break deadline;
-                }
+                .bind(&root)
+                .fetch_optional(&fx.pool)
+                .await
+                .expect("deadline"),
+                None => None,
+            };
+            if let Some(deadline) = deadline {
+                break deadline;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1113,7 +1126,7 @@ async fn f07_f08_failed_worker_wakes_the_root_which_reparks_with_a_running_sibli
 /// once the last sibling settles, the root wakes once more, reads both results and completes.
 #[tokio::test]
 async fn f08_root_wakes_when_the_last_sibling_completes_after_a_failure() {
-    let fx = fixture(two_child_replies()).await;
+    let fx = fixture(fail_fast_replies()).await;
     let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
     let composition = compose_two_children(&fx, Arc::clone(&launcher)).await;
     let mut run = std::pin::pin!(run_root(
@@ -1191,7 +1204,7 @@ async fn f08_root_wakes_when_the_last_sibling_completes_after_a_failure() {
 /// completes with both results and exactly one root Task.
 #[tokio::test]
 async fn f08_root_wakes_when_every_sibling_failed() {
-    let fx = fixture(two_child_replies()).await;
+    let fx = fixture(fail_fast_replies()).await;
     let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
     let composition = compose_two_children(&fx, Arc::clone(&launcher)).await;
     let mut run = std::pin::pin!(run_root(
