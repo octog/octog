@@ -2160,6 +2160,64 @@ mod brain_mount {
         harness.server.shutdown().await;
     }
 
+    /// A duplicate revoke that arrives while the first is waiting for its admitted call must
+    /// observe the same outcome. It must not fall into the gap between the binding leaving the
+    /// active table and the tombstone/outcome being published.
+    #[tokio::test]
+    async fn m22d_duplicate_revoke_waits_for_the_first_outcome() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.t");
+        activate(&mounted.binding);
+        let token_hash = canonical_sha256(&serde_json::json!(mounted.token.as_str()));
+
+        let in_flight = mounted.scope.enter_in_flight();
+
+        let first = tokio::spawn({
+            let table = Arc::clone(&table);
+            let mount_id = mounted.mount_id.clone();
+            async move { table.revoke(&mount_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !first.is_finished(),
+            "(i) the first revoke waits for the admitted call"
+        );
+        let second = tokio::spawn({
+            let table = Arc::clone(&table);
+            let mount_id = mounted.mount_id.clone();
+            async move { table.revoke(&mount_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !second.is_finished(),
+            "(ii) the duplicate joins the first revoke instead of returning None"
+        );
+        assert_eq!(
+            table
+                .lookup(&token_hash)
+                .expect("binding")
+                .lock()
+                .unwrap()
+                .state(),
+            MountState::Revoked,
+            "(iii) cancellation has already closed admission"
+        );
+        drop(in_flight);
+        let outcome = first.await.unwrap().expect("mount");
+        let duplicate = second.await.unwrap().expect("mount");
+        assert_eq!(duplicate.revoked, outcome.revoked, "same revocation ledger");
+        assert!(
+            !outcome.revoked.is_empty(),
+            "the first call owns the outcome"
+        );
+        assert!(
+            outcome.complete(),
+            "the seam call settled without audit failure"
+        );
+        assert_eq!(table.revoked_len(), 1, "(iv) one tombstone is published");
+    }
+
     /// M-17: the bridge dir is never an authorization input; only the registered token hash
     /// resolves a binding, and tampering with the dir changes nothing.
     #[tokio::test]

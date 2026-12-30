@@ -532,6 +532,47 @@ impl RevokeOutcome {
 /// complete binding or its scope.
 const REVOKED_BINDING_CAP: usize = 4096;
 
+impl BrainBindingTable {
+    /// Synchronously publishes the tombstone and final outcome after `wait_idle`; the binding is
+    /// unreachable in `bindings` by then. Concurrent duplicates find either the binding and join
+    /// its wait, or the published outcome — never a window where both are absent.
+    fn publish_revocation(&self, token_hash: &str, outcome: &RevokeOutcome) {
+        let mut bindings = self
+            .bindings
+            .lock()
+            .expect("binding table lock is not poisoned");
+        let mut revoked = self
+            .revoked
+            .lock()
+            .expect("revoked tombstone lock is not poisoned");
+        let mut revoked_outcomes = self
+            .revoked_outcomes
+            .lock()
+            .expect("revoked outcome lock is not poisoned");
+        bindings.remove(token_hash);
+        if revoked.len() >= REVOKED_BINDING_CAP
+            && let Some(oldest) = revoked.iter().next().cloned()
+        {
+            revoked.remove(&oldest);
+        }
+        revoked.insert(token_hash.to_owned());
+        match revoked_outcomes.get_mut(token_hash) {
+            Some(existing) => {
+                existing.revoked.extend(outcome.revoked.iter().cloned());
+                existing.unsettled.extend(outcome.unsettled.iter().cloned());
+            }
+            None => {
+                if revoked_outcomes.len() >= REVOKED_BINDING_CAP
+                    && let Some(oldest) = revoked_outcomes.keys().next().cloned()
+                {
+                    revoked_outcomes.remove(&oldest);
+                }
+                revoked_outcomes.insert(token_hash.to_owned(), outcome.clone());
+            }
+        }
+    }
+}
+
 /// Process-wide binding table keyed by token hash.
 ///
 /// One synchronous lock guards every read of `state`, every transition and the Revoke
@@ -542,6 +583,7 @@ pub struct BrainBindingTable {
     bindings: Mutex<std::collections::HashMap<String, Arc<Mutex<BrainSessionBinding>>>>,
     revoked: Mutex<std::collections::HashSet<String>>,
     revoked_outcomes: Mutex<std::collections::HashMap<String, RevokeOutcome>>,
+    pending_revokes: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl Default for BrainBindingTable {
@@ -569,7 +611,34 @@ impl BrainBindingTable {
             bindings: Mutex::new(std::collections::HashMap::new()),
             revoked: Mutex::new(std::collections::HashSet::new()),
             revoked_outcomes: Mutex::new(std::collections::HashMap::new()),
+            pending_revokes: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Claims the single revoke completion for one token. A duplicate waits for the owner to
+    /// publish its outcome, so it never observes the active/tombstone handoff window.
+    fn claim_revoke(&self, token_hash: &str) -> (bool, Arc<tokio::sync::Notify>) {
+        let mut pending = self
+            .pending_revokes
+            .lock()
+            .expect("pending revoke lock is not poisoned");
+        match pending.entry(token_hash.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => (false, Arc::clone(entry.get())),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let notify = Arc::new(tokio::sync::Notify::new());
+                entry.insert(Arc::clone(&notify));
+                (true, notify)
+            }
+        }
+    }
+
+    /// Removes the completion claim after its outcome is published.
+    fn finish_revoke(&self, token_hash: &str, notify: &tokio::sync::Notify) {
+        self.pending_revokes
+            .lock()
+            .expect("pending revoke lock is not poisoned")
+            .remove(token_hash);
+        notify.notify_waiters();
     }
 
     /// Registers a binding under `token_hash`. A key that already exists (even revoked) is
@@ -714,6 +783,21 @@ impl BrainBindingTable {
                 .cloned();
             return cached;
         };
+        let (owner, notify) = self.claim_revoke(&token_hash);
+        if !owner {
+            loop {
+                let cached = self
+                    .revoked_outcomes
+                    .lock()
+                    .expect("revoked outcome lock is not poisoned")
+                    .get(&token_hash)
+                    .cloned();
+                if let Some(outcome) = cached {
+                    return Some(outcome);
+                }
+                notify.notified().await;
+            }
+        }
         let (scope, mount_cancellation, newly_revoked) = {
             // Step 1 and 2 under one table lock: close registration, then cancel.
             let bindings = self
@@ -737,24 +821,6 @@ impl BrainBindingTable {
             .into_iter()
             .map(|entry| (mount_id.to_owned(), entry))
             .collect();
-        self.bindings
-            .lock()
-            .expect("binding table lock is not poisoned")
-            .remove(&token_hash);
-        let mut revoked_outcomes = self
-            .revoked_outcomes
-            .lock()
-            .expect("revoked binding lock is not poisoned");
-        let mut revoked = self
-            .revoked
-            .lock()
-            .expect("revoked tombstone lock is not poisoned");
-        if revoked.len() >= REVOKED_BINDING_CAP
-            && let Some(oldest) = revoked.iter().next().cloned()
-        {
-            revoked.remove(&oldest);
-        }
-        revoked.insert(token_hash.clone());
         let outcome = RevokeOutcome {
             revoked: newly_revoked
                 .then(|| mount_id.to_owned())
@@ -762,21 +828,8 @@ impl BrainBindingTable {
                 .collect(),
             unsettled: unsettled.clone(),
         };
-        match revoked_outcomes.get_mut(&token_hash) {
-            Some(existing) => {
-                existing.revoked.extend(outcome.revoked.clone());
-                existing.unsettled.extend(outcome.unsettled.clone());
-            }
-            None => {
-                if revoked_outcomes.len() >= REVOKED_BINDING_CAP
-                    && let Some(oldest) = revoked_outcomes.keys().next().cloned()
-                {
-                    revoked_outcomes.remove(&oldest);
-                }
-                revoked_outcomes.insert(token_hash, outcome.clone());
-            }
-        }
-        drop(revoked);
+        self.publish_revocation(&token_hash, &outcome);
+        self.finish_revoke(&token_hash, &notify);
         let _ = mount_cancellation;
         Some(outcome)
     }
