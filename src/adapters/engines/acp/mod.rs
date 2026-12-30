@@ -518,6 +518,7 @@ impl AgentSession for AcpSession {
                 session = %self.session_id,
                 "the close request could not be delivered within the shutdown budget"
             );
+            self.teardown_brain_mount().await;
             return Ok(());
         }
         if timeout_at(deadline, reply_rx).await.is_err() {

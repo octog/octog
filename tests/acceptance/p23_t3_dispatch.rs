@@ -2128,7 +2128,14 @@ mod brain_mount {
             .await;
         assert!(refused.get("error").is_some(), "{refused}");
         assert_eq!(mounted.binding.lock().unwrap().state(), MountState::Revoked);
-        assert!(mounted.scope.is_cancelled());
+        assert!(
+            mounted
+                .binding
+                .lock()
+                .unwrap()
+                .mount_cancellation
+                .is_cancelled()
+        );
 
         // (b) a late initialize and (c) a reconnect with the same token stay Revoked.
         let late = client.request("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "0"}}), Some(token)).await;
@@ -3537,7 +3544,12 @@ lines.on('line', async line => {
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
-            mounted.scope.is_cancelled(),
+            mounted
+                .binding
+                .lock()
+                .unwrap()
+                .mount_cancellation
+                .is_cancelled(),
             "cancel() completed while the upstream is blocked"
         );
         assert!(!revoke.is_finished(), "revoke blocks at the write guard");

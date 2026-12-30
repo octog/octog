@@ -272,7 +272,9 @@ impl BrainToolServer {
                     accepted = listener.accept() => accepted,
                     () = serve.shutdown.cancelled() => break,
                 };
-                let Ok((stream, _)) = accepted else { break };
+                let Ok((stream, _)) = accepted else {
+                    continue;
+                };
                 let handler = serve.clone();
                 let shutdown = serve.shutdown.clone();
                 tokio::spawn(async move {
@@ -417,7 +419,7 @@ impl BrainToolHandler {
             Err(_) => return MountEvent::Revoked,
         };
         let outcome = transition(&mut guard);
-        let scope = match outcome {
+        let mount_cancellation = match outcome {
             Transition::Applied => {
                 drop(guard);
                 self.emit(mount_id, applied_event);
@@ -434,14 +436,14 @@ impl BrainToolHandler {
             }
             Transition::Illegal => {
                 guard.revoke();
-                Arc::clone(&guard.scope)
+                guard.mount_cancellation.clone()
             }
         };
         drop(guard);
         self.emit(mount_id, "illegal-transition-revoked");
         // Cancellation is the linearization point; the gate barrier and `wait_idle` run in the
         // composition root's revoke path when the session is torn down.
-        scope.cancellation.cancel();
+        mount_cancellation.cancel();
         MountEvent::Revoked
     }
 
@@ -477,7 +479,7 @@ impl BrainToolHandler {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
             )),
-            request_id.to_owned(),
+            canonical_sha256(&serde_json::json!([request_id, tool.name, arguments,])),
         );
         let mut reservation = None;
         if !request_id.is_empty() {
@@ -555,7 +557,11 @@ impl BrainToolHandler {
         let settlement = tokio::spawn(async move {
             let result = match executor.execute_admitted(admitted, &call).await {
                 Ok(outcome) => {
-                    CallToolResult::success(vec![ContentBlock::text(outcome.output_json)])
+                    if outcome.ok {
+                        CallToolResult::success(vec![ContentBlock::text(outcome.output_json)])
+                    } else {
+                        CallToolResult::error(vec![ContentBlock::text(outcome.output_json)])
+                    }
                 }
                 Err(error) => error_text(&error_category(&error)),
             };
@@ -746,7 +752,12 @@ impl OutcomeRecords {
     pub async fn forget_token(&self, token_hash: &str) {
         let mut state = self.state.lock().await;
         if state.forgotten.len() >= RECORDED_OUTCOMES_CAP {
-            state.forgotten.clear();
+            // Never resurrect a previously forgotten token: eviction only drops the oldest
+            // mark, and a late settlement for an evicted hash is still refused by the binding
+            // state (`binding_for` rejects a revoked token before `reserve`).
+            if let Some(oldest) = state.forgotten.iter().next().cloned() {
+                state.forgotten.remove(&oldest);
+            }
         }
         state.forgotten.insert(token_hash.to_owned());
         state.entries.retain(|(hash, _), _| hash != token_hash);
@@ -816,13 +827,15 @@ impl ServerHandler for BrainToolHandler {
         context.peer.set_peer_info(request.clone());
         // `initialize` is the first MCP traffic the relay produces. It carries the token in
         // `_meta` (the relay adds it), so the binding it belongs to is known here.
-        if let Some((mount_id, binding)) = self.binding_for(&context.meta)
-            && self.apply(
-                &mount_id,
-                &binding,
-                |binding| binding.observe_initialize(),
-                "transport-ready",
-            ) == MountEvent::Revoked
+        let Some((mount_id, binding)) = self.binding_for(&context.meta) else {
+            return Err(refusal_error(refusal::AUTH));
+        };
+        if self.apply(
+            &mount_id,
+            &binding,
+            |binding| binding.observe_initialize(),
+            "transport-ready",
+        ) == MountEvent::Revoked
         {
             return Err(refusal_error(refusal::OUT_OF_ORDER));
         }

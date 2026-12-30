@@ -1330,6 +1330,8 @@ pub async fn run_root(
             reason: "no brain tool mount was wired".to_string(),
         })?
         .clone();
+    // A placeholder mount is only a trigger for the driver's Phase A: the real bridge dir
+    // and arguments are supplied by `BrainMount::phase_a` before `session/new` is sent.
     let mounted = relay_mount(&mount.relay_command, &mount.bridge_root.join("unbound"));
     options.brain_tools = Some(mounted);
     mount.admit_attempt(&root.attempt_id);
@@ -1911,9 +1913,10 @@ async fn build_persistent_with_registry(
         std::env::current_exe().map_err(|error| StorageError::InvalidConfiguration {
             reason: format!("brain tool relay cannot be resolved: {error}"),
         })?;
+    let chat_tokens = Arc::new(std::sync::Mutex::new(ScopedTokenManager::new()));
     let brain_mount = Arc::new(
         BrainMount::start(
-            Arc::new(std::sync::Mutex::new(ScopedTokenManager::new())),
+            Arc::clone(&chat_tokens),
             governed.clone() as Arc<dyn AdmissionAwareToolExecutor>,
             config.data_dir().join("brain-mounts"),
             relay_command,
@@ -1988,11 +1991,12 @@ async fn build_persistent_with_registry(
     // startup. Subsequent readiness probes read at most one task.
     task_ledger.task_summary(&[]).await?;
     let approvals = SqliteApprovalRepository::new(pool.clone());
+    let chat_tokens = Arc::new(std::sync::Mutex::new(ScopedTokenManager::new()));
     composition.approval_control = Some(
         ApprovalControl::new(
             approvals.clone(),
             task_ledger.clone(),
-            Arc::new(std::sync::Mutex::new(ScopedTokenManager::new())),
+            Arc::clone(&chat_tokens),
         )
         .with_ask_timeout_millis(timeouts.approval_millis),
     );

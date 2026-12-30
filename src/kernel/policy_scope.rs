@@ -348,6 +348,10 @@ pub struct BrainSessionBinding {
     pub session_id: Option<String>,
     /// The root Attempt's scope; the only scope a brain call may run under.
     pub scope: Arc<ToolExecutionScope>,
+    /// Mount-scoped cancellation derived from the root Attempt's scope. `revoke()` cancels
+    /// this token instead of the shared run token, so teardown stops brain calls without
+    /// cancelling the whole `octog run`.
+    pub mount_cancellation: CancellationToken,
     state: MountState,
     initialize_observed: bool,
     manifest_served: bool,
@@ -362,12 +366,14 @@ impl BrainSessionBinding {
         attempt_id: AttemptId,
         scope: Arc<ToolExecutionScope>,
     ) -> Self {
+        let mount_cancellation = scope.cancellation.child_token();
         Self {
             mount_id,
             root_task_id,
             attempt_id,
             session_id: None,
             scope,
+            mount_cancellation,
             state: MountState::Pending,
             initialize_observed: false,
             manifest_served: false,
@@ -641,9 +647,10 @@ impl BrainBindingTable {
             let was_revoked = guard.state == MountState::Revoked;
             guard.revoke();
             let scope = Arc::clone(&guard.scope);
+            let mount_cancellation = guard.mount_cancellation.clone();
             drop(guard);
             drop(bindings);
-            scope.cancellation.cancel();
+            mount_cancellation.cancel();
             (scope, !was_revoked)
         };
         scope.revoke_barrier().await;
@@ -858,7 +865,13 @@ mod tests {
         binding.observe_manifest_served();
         binding.bind_session("sid");
         table.register("h", binding).expect("register");
-        let scope = table.lookup("h").unwrap().lock().unwrap().scope.clone();
+        let mount_cancellation = table
+            .lookup("h")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .mount_cancellation
+            .clone();
         let Admission::Admitted(call) = table.admit("h", &AttemptId::new("run.t.a1")) else {
             panic!("admit");
         };
@@ -868,7 +881,7 @@ mod tests {
         });
         let revoke = tokio::spawn(async move { table.revoke("m1").await });
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        assert!(scope.is_cancelled());
+        assert!(mount_cancellation.is_cancelled());
         assert!(
             !revoke.is_finished(),
             "revoke must not return while a registered call is pending"
