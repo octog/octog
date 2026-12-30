@@ -2189,48 +2189,9 @@ lines.on('line', async line => {
         harness: &DriverHarness,
         scenario: &str,
     ) -> Result<String, String> {
-        use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig, preset};
-        use octog::contracts::ports::{ExecutionEnginePort, SessionOptions, SessionRole};
-        use octog::kernel::permission::DenyAllTools;
-        let scope = Arc::new(ToolExecutionScope::new(
-            TaskId::new("run.d"),
-            AttemptId::new("run.d.a1"),
-            SessionId::new(""),
-            Track::Chat,
-            ".".to_owned(),
-            String::new(),
-            None,
-            CancellationToken::new(),
-        ));
-        harness.mount.admit_attempt(&scope.attempt_id);
-        let log = harness.log.display().to_string();
-        let engine = AcpEngine::new(
-            preset::CLAUDE_CODE.engine_id,
-            AcpEngineConfig::new("node", harness.root.path()).args(["-e", BRIDGE, scenario, &log]),
-            Arc::new(DenyAllTools),
-        )
-        .expect("engine")
-        .with_brain_mount(
-            harness.mount.clone() as Arc<dyn octog::adapters::engines::acp::BrainMountHooks>
-        );
-        let options = SessionOptions {
-            role: SessionRole::Brain,
-            workdir: harness.root.path().display().to_string(),
-            // The driver replaces the entry in Phase A; this only asks for the mount.
-            brain_tools: Some(octog::adapters::mcp::sys_tools::relay_mount(
-                std::path::Path::new("unbound"),
-                std::path::Path::new("/unbound"),
-            )),
-            ..SessionOptions::default()
-        };
-        octog::kernel::policy_scope::with_tool_scope(scope, async {
-            engine
-                .create_session(options)
-                .await
-                .map(|session| session.session_id().to_owned())
-        })
-        .await
-        .map_err(|error| error.to_string())
+        connect_brain(harness, scenario)
+            .await
+            .map(|(_, session_id)| session_id)
     }
 
     /// Creates the brain session and keeps the `AgentSession` (happy-path rows prompt it).
@@ -2537,6 +2498,318 @@ lines.on('line', async line => {
             );
             assert!(!transcript.contains("prompt:"), "{scenario}: no prompt");
             harness.mount.shutdown().await;
+        }
+    }
+
+    /// A hook barrier: blocks the governed task at `point` until released (std channel, the
+    /// hook runs on the blocking pool), and signals when the task has entered the hook.
+    struct Seam {
+        entered: Arc<tokio::sync::Notify>,
+        release: Option<std::sync::mpsc::Sender<()>>,
+        _registration: octog::runtime::tool_ledger::HookRegistration,
+    }
+
+    impl Seam {
+        fn release(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    #[cfg(feature = "test-seams")]
+    fn seam(point: octog::runtime::tool_ledger::HookPoint) -> Seam {
+        use octog::runtime::tool_ledger::register_hook;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let registration = register_hook(point, {
+            let entered = Arc::clone(&entered);
+            Arc::new(move || {
+                entered.notify_one();
+                let receiver = release_rx.lock().unwrap().take();
+                if let Some(receiver) = receiver {
+                    let _ = receiver.recv_timeout(Duration::from_secs(10));
+                }
+            })
+        })
+        .expect("hook slot free");
+        Seam {
+            entered,
+            release: Some(release_tx),
+            _registration: registration,
+        }
+    }
+
+    /// M-25 matrix cells (handler path), each with Revoke forced at one injection point:
+    /// (ii) allowing, after the `Executing` commit before the gate read guard -> `Cancelled`,
+    /// no upstream; (iv) allowing, after the upstream returned before the terminal commit
+    /// -> real `Succeeded` row, committed before `revoke()` returns; (ii-D) denying after
+    /// `Deny` before the audit write -> no operation row, the audit row commits before
+    /// `revoke()` returns; (ii-D) denying with a forced audit failure -> `audit_unsettled`,
+    /// `revoke()` returns `RevokeIncomplete` without hanging, never `Ok`.
+    #[cfg_attr(not(feature = "test-seams"), ignore)]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the seam lock serializes the hook rows by design"
+    )]
+    async fn m25_revoke_interleaved_with_ledger_writes_matrix() {
+        use octog::runtime::tool_ledger::HookPoint;
+        let _guard = SEAM_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // (ii) allowing: after the Executing commit, before the gate read guard.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(BlockingUpstream::default());
+            let executor = governed(
+                Arc::new(AllowAll),
+                ledger.clone(),
+                upstream.clone() as Arc<dyn ToolExecutor>,
+            );
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterExecutingCommit);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(ii) the task reached the post-commit point");
+            assert_eq!(
+                ledger.starts.lock().unwrap().len(),
+                1,
+                "Executing row exists"
+            );
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!revoke.is_finished(), "(ii) revoke waits for the call");
+            seam.release();
+            let outcome = revoke.await.unwrap().expect("mount");
+            assert!(outcome.complete());
+            assert_eq!(
+                upstream.started.load(Ordering::SeqCst),
+                0,
+                "(ii) no upstream"
+            );
+            let finishes = ledger.finishes.lock().unwrap();
+            assert!(
+                finishes
+                    .iter()
+                    .any(|(_, outcome)| *outcome == OperationOutcome::Cancelled),
+                "(ii) Cancelled terminal row: {finishes:?}"
+            );
+            drop(finishes);
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+
+        // (iv) allowing: after the upstream returned, before the terminal commit.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(CountingUpstream::default());
+            let executor = governed(
+                Arc::new(AllowAll),
+                ledger.clone(),
+                upstream.clone() as Arc<dyn ToolExecutor>,
+            );
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterUpstreamReturn);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(iv) the task returned from the upstream");
+            assert_eq!(
+                upstream.calls.load(Ordering::SeqCst),
+                1,
+                "(iv) upstream ran"
+            );
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !revoke.is_finished(),
+                "(iv) revoke waits for the terminal row"
+            );
+            seam.release();
+            let outcome = revoke.await.unwrap().expect("mount");
+            assert!(outcome.complete());
+            let finishes = ledger.finishes.lock().unwrap();
+            assert_eq!(finishes.len(), 1, "(iv) exactly one terminal row");
+            assert!(
+                finishes
+                    .iter()
+                    .any(|(_, outcome)| *outcome == OperationOutcome::Succeeded),
+                "(iv) the real Succeeded row: {finishes:?}"
+            );
+            drop(finishes);
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+
+        // (ii-D) denying: after Deny, before the audit write; the audit row commits first.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(CountingUpstream::default());
+            let executor = governed(
+                Arc::new(DenyAll),
+                ledger.clone(),
+                upstream.clone() as Arc<dyn ToolExecutor>,
+            );
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterDenyBeforeAudit);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(ii-D) the task reached the pre-audit point");
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !revoke.is_finished(),
+                "(ii-D) revoke waits for the audit row"
+            );
+            seam.release();
+            let outcome = revoke.await.unwrap().expect("mount");
+            assert!(outcome.complete(), "(ii-D) the audit row settled");
+            assert!(ledger.starts.lock().unwrap().is_empty(), "no operation row");
+            assert_eq!(
+                ledger.denials.lock().unwrap().len(),
+                1,
+                "audit row committed"
+            );
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+
+        // (ii-D) denying with a forced audit failure.
+        {
+            let table = Arc::new(BrainBindingTable::new());
+            let mut tokens = ScopedTokenManager::new();
+            let mounted = mount(&table, &mut tokens, "run.t");
+            activate(&mounted.binding);
+            let ledger = Arc::new(MemoryLedger::default());
+            let upstream = Arc::new(CountingUpstream::default());
+            let sink_calls = Arc::new(AtomicUsize::new(0));
+            let sink: octog::runtime::tool_ledger::AuditSink = {
+                let sink_calls = Arc::clone(&sink_calls);
+                Arc::new(move |_row| {
+                    let calls = Arc::clone(&sink_calls);
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err(StorageError::Unavailable {
+                            reason: "injected".to_string(),
+                        })
+                    })
+                })
+            };
+            let executor: Arc<dyn AdmissionAwareToolExecutor> = Arc::new(
+                octog::runtime::tool_ledger::LedgerBoundToolExecutor::new_with_audit_sink(
+                    Arc::new(DenyAll),
+                    ledger.clone(),
+                    upstream.clone() as Arc<dyn ToolExecutor>,
+                    sink,
+                ),
+            );
+            let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            let mut client = Client::connect(server.local_address).await;
+            let mut seam = seam(HookPoint::AfterDenyBeforeAudit);
+            let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
+            tokio::time::timeout(Duration::from_secs(5), seam.entered.notified())
+                .await
+                .expect("(ii-D failure) the task reached the pre-audit point");
+            let revoke = tokio::spawn({
+                let table = Arc::clone(&table);
+                let mount_id = mounted.mount_id.clone();
+                async move { table.revoke(&mount_id).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !revoke.is_finished(),
+                "(ii-D failure) revoke waits for the call to settle"
+            );
+            seam.release();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), revoke)
+                .await
+                .expect("(ii-D failure) revoke never hangs")
+                .unwrap()
+                .expect("mount");
+            assert!(
+                !outcome.complete(),
+                "(ii-D failure) RevokeIncomplete, never Ok: {outcome:?}"
+            );
+            assert_eq!(sink_calls.load(Ordering::SeqCst), 1, "sink called once");
+            assert!(ledger.denials.lock().unwrap().is_empty(), "real store zero");
+            assert!(ledger.starts.lock().unwrap().is_empty(), "no operation row");
+            assert_eq!(mounted.scope.in_flight_count(), 0, "the guard was released");
+            let _ = client.response(id).await;
+            server.shutdown().await;
+        }
+    }
+
+    /// Upstream that returns at once and counts calls (M-25 (iv)/(ii-D)).
+    #[derive(Default)]
+    struct CountingUpstream {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for CountingUpstream {
+        async fn execute(&self, _request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: "{}".to_owned(),
+            })
         }
     }
 
