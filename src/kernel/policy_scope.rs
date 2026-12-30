@@ -340,7 +340,6 @@ pub enum Transition {
 }
 
 /// One brain session's mount binding.
-#[derive(Clone)]
 pub struct BrainSessionBinding {
     /// Random 128-bit mount identifier (hex).
     pub mount_id: String,
@@ -514,7 +513,7 @@ pub enum Admission {
 }
 
 /// Outcome of [`BrainBindingTable::revoke`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RevokeOutcome {
     /// `mount_id`s whose bindings were revoked by this call (empty when already revoked).
     pub revoked: Vec<String>,
@@ -542,7 +541,7 @@ const REVOKED_BINDING_CAP: usize = 4096;
 pub struct BrainBindingTable {
     bindings: Mutex<std::collections::HashMap<String, Arc<Mutex<BrainSessionBinding>>>>,
     revoked: Mutex<std::collections::HashSet<String>>,
-    revoked_states: Mutex<std::collections::HashMap<String, BrainSessionBinding>>,
+    revoked_outcomes: Mutex<std::collections::HashMap<String, RevokeOutcome>>,
 }
 
 impl Default for BrainBindingTable {
@@ -569,7 +568,7 @@ impl BrainBindingTable {
         Self {
             bindings: Mutex::new(std::collections::HashMap::new()),
             revoked: Mutex::new(std::collections::HashSet::new()),
-            revoked_states: Mutex::new(std::collections::HashMap::new()),
+            revoked_outcomes: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -605,11 +604,27 @@ impl BrainBindingTable {
             .get(token_hash)
             .cloned()
             .or_else(|| {
-                self.revoked_states
+                self.revoked
                     .lock()
-                    .expect("revoked binding lock is not poisoned")
-                    .get(token_hash)
-                    .map(|state| Arc::new(Mutex::new(state.clone())))
+                    .expect("revoked tombstone lock is not poisoned")
+                    .contains(token_hash)
+                    .then(|| {
+                        Arc::new(Mutex::new(BrainSessionBinding::new(
+                            "revoked".to_owned(),
+                            TaskId::new("revoked"),
+                            AttemptId::new("revoked.a"),
+                            Arc::new(ToolExecutionScope::new(
+                                TaskId::new("revoked"),
+                                AttemptId::new("revoked.a"),
+                                SessionId::new("revoked"),
+                                Track::Chat,
+                                "revoked".to_owned(),
+                                "revoked".to_owned(),
+                                None,
+                                CancellationToken::new(),
+                            )),
+                        )))
+                    })
             })
     }
 
@@ -673,7 +688,7 @@ impl BrainBindingTable {
     /// already `Revoked`, still runs the barrier and the wait (an in-flight call admitted before
     /// the first revoke may still be running), and returns the same unsettled entries.
     pub async fn revoke(&self, mount_id: &str) -> Option<RevokeOutcome> {
-        let (binding, token_hash) = {
+        let found = {
             let bindings = self
                 .bindings
                 .lock()
@@ -685,9 +700,19 @@ impl BrainBindingTable {
                         .lock()
                         .is_ok_and(|binding| binding.mount_id == mount_id)
                 })
-                .map(|(hash, handle)| (Arc::clone(handle), hash.clone()))?
+                .map(|(hash, handle)| (hash.clone(), Arc::clone(handle)))
         };
-        let (scope, mount_cancellation, newly_revoked, revoked_binding) = {
+        let Some((token_hash, binding)) = found else {
+            let cached = self
+                .revoked_outcomes
+                .lock()
+                .expect("revoked outcome lock is not poisoned")
+                .values()
+                .find(|outcome| outcome.revoked.iter().any(|revoked| revoked == mount_id))
+                .cloned();
+            return cached;
+        };
+        let (scope, mount_cancellation, newly_revoked) = {
             // Step 1 and 2 under one table lock: close registration, then cancel.
             let bindings = self
                 .bindings
@@ -698,20 +723,24 @@ impl BrainBindingTable {
             guard.revoke();
             let scope = Arc::clone(&guard.scope);
             let mount_cancellation = guard.mount_cancellation.clone();
-            let revoked_binding = guard.clone();
             drop(guard);
             drop(bindings);
             mount_cancellation.cancel();
-            (scope, mount_cancellation, !was_revoked, revoked_binding)
+            (scope, mount_cancellation, !was_revoked)
         };
         scope.revoke_barrier().await;
         scope.wait_idle().await;
+        let unsettled: Vec<(String, AuditUnsettled)> = scope
+            .audit_unsettled()
+            .into_iter()
+            .map(|entry| (mount_id.to_owned(), entry))
+            .collect();
         self.bindings
             .lock()
             .expect("binding table lock is not poisoned")
             .remove(&token_hash);
-        let mut revoked_states = self
-            .revoked_states
+        let mut revoked_outcomes = self
+            .revoked_outcomes
             .lock()
             .expect("revoked binding lock is not poisoned");
         let mut revoked = self
@@ -724,19 +753,23 @@ impl BrainBindingTable {
             revoked.remove(&oldest);
         }
         revoked.insert(token_hash.clone());
-        if revoked_states.len() >= REVOKED_BINDING_CAP
-            && let Some(oldest) = revoked_states.keys().next().cloned()
+        if revoked_outcomes.len() >= REVOKED_BINDING_CAP
+            && let Some(oldest) = revoked_outcomes.keys().next().cloned()
         {
-            revoked_states.remove(&oldest);
+            revoked_outcomes.remove(&oldest);
         }
-        revoked_states.insert(token_hash, revoked_binding);
+        revoked_outcomes.insert(
+            token_hash,
+            RevokeOutcome {
+                revoked: newly_revoked
+                    .then(|| mount_id.to_owned())
+                    .into_iter()
+                    .collect(),
+                unsettled: unsettled.clone(),
+            },
+        );
         drop(revoked);
         let _ = mount_cancellation;
-        let unsettled = scope
-            .audit_unsettled()
-            .into_iter()
-            .map(|entry| (mount_id.to_owned(), entry))
-            .collect();
         Some(RevokeOutcome {
             revoked: newly_revoked
                 .then(|| mount_id.to_owned())
