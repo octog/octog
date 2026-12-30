@@ -1000,10 +1000,11 @@ async fn regression_http_parent_cancel_preserves_an_unconfirmed_dispatch() {
     assert_eq!(op, "Executing");
 }
 
-/// #128: cancelling one child records its outcome but does not wake the parent while a
-/// sibling is still outstanding; the parent wakes once the last descendant settles.
+/// #128 / #136: cancelling one child records a `cancelled` entry, never a `failed` one, and
+/// does not wake the parent while a sibling is still outstanding; the parent wakes once the
+/// last descendant settles.
 #[tokio::test]
-async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
+async fn regression_http_child_cancel_is_recorded_and_wakes_the_parent_only_once() {
     use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
     use octog::contracts::models::TaskId;
     use octog::contracts::orchestration::{AgentInbox, InboxDelivery, InboxKind};
@@ -1032,12 +1033,15 @@ async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
         ["cancelled", "queued", "completed", "waiting_children"]
     );
     let inbox: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id='parent' AND kind='failed'",
+        "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id='parent' AND kind='cancelled'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(inbox, 1, "the cancellation is recorded at once");
+    assert_eq!(
+        inbox, 1,
+        "the cancellation is recorded at once as cancelled"
+    );
     let wakes: Vec<String> = sqlx::query_scalar(
         "SELECT parent_attempt_id FROM parent_wakes WHERE parent_task_id='parent'",
     )
@@ -1100,9 +1104,12 @@ async fn review_queued_parent_requires_review_when_a_descendant_stop_is_unconfir
         })
         .await
         .unwrap();
-    // #128: the failed child is recorded, but the parent is not woken while its
-    // sibling `a` still has an executing dispatch.
-    assert!(!woken);
+    // #136: a failure wakes the parent even while its sibling `a` still has an executing
+    // dispatch; the unconfirmed stop of `a` is what suspends the cancel, not the wake.
+    assert!(
+        woken,
+        "a failed child wakes the parent while a sibling is live"
+    );
 
     // A retry must preserve the same suspension and evidence.
     let app = router(&mut service);
