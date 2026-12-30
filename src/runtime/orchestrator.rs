@@ -171,7 +171,26 @@ impl Orchestrator {
             };
         }
 
-        let session = match self.sessions.create_session(request.options.clone()).await {
+        // The turn scope exists before the Session: the brain-tool mount (octog/octog#107
+        // v1.2) registers its binding under the very scope the governed calls later run in,
+        // and the mount's Phase A runs inside `create_session`. The ACP `session_id` is bound
+        // to the scope by Phase B, before the mount can admit a call.
+        let cancellation = request.cancellation.clone();
+        let scope = Arc::new(ToolExecutionScope::new(
+            request.task_id,
+            request.attempt_id,
+            SessionId::new(""),
+            request.options.track,
+            request.options.workdir.clone(),
+            request.snapshot_hash,
+            request.approval_id,
+            cancellation.clone(),
+        ));
+        let session = match with_tool_scope(Arc::clone(&scope), async {
+            self.sessions.create_session(request.options.clone()).await
+        })
+        .await
+        {
             Ok(session) => session,
             Err(error) => {
                 return TurnResult {
@@ -187,19 +206,9 @@ impl Orchestrator {
                 tool_calls: Vec::new(),
             };
         }
-
-        let session_id = SessionId::new(session.session_id());
-        let cancellation = request.cancellation.clone();
-        let scope = Arc::new(ToolExecutionScope::new(
-            request.task_id,
-            request.attempt_id,
-            session_id,
-            request.options.track,
-            request.options.workdir.clone(),
-            request.snapshot_hash,
-            request.approval_id,
-            cancellation.clone(),
-        ));
+        // Engines without a brain-tool mount never run Phase B; the scope carries the real
+        // Session id before the prompt (and therefore before any governed call).
+        scope.bind_session_id(session.session_id());
 
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let drain = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });

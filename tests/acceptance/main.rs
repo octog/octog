@@ -8,6 +8,8 @@
 mod p23_approval_timeout;
 mod p23_run_readiness;
 mod p23_surface_isolation;
+#[path = "p23_t3_dispatch.rs"]
+mod p23_t3_dispatch;
 
 #[path = "../sensitive_output_boundary/support/mod.rs"]
 pub mod boundary_support;

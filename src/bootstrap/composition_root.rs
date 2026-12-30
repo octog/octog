@@ -26,6 +26,7 @@ use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReas
 use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Source, cached_bridge};
 use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
 use crate::adapters::engines::acp::{AcpEngine, plugin, preset};
+use crate::adapters::engines::acp::{BrainMountHooks, MountedBrain};
 use crate::adapters::engines::engine_selector::EngineSelector;
 use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
@@ -33,6 +34,7 @@ use crate::adapters::engines::registry::EngineCatalog;
 use crate::adapters::gates::cargo::CargoGateRunner;
 use crate::adapters::http::operation_review::{self, ReviewHost, ReviewSubmit};
 use crate::adapters::http::{ProcessIdentity, ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
+use crate::adapters::mcp::sys_tools::{BrainMount, relay_mount};
 use crate::adapters::mcp::{McpServerSpec, McpToolProxy};
 use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
 use crate::adapters::signals::address::ValidatingResolver;
@@ -80,6 +82,7 @@ use crate::contracts::readiness::ReadinessEvidence;
 use crate::contracts::reconciliation::{CandidateSource, ExternalBinding, SideEffectVerifier};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
+use crate::kernel::policy_scope::AdmissionAwareToolExecutor;
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::kernel::scoped_token::ScopedTokenManager;
 use crate::kernel::tool_registry::InternalToolRegistry;
@@ -700,6 +703,10 @@ pub struct Composition {
     /// The production `SubTaskOrchestrator` behind the `sys_*` tools, so the `octog run`
     /// success path can bind its root Task through the same governed component.
     subtask_orchestrator: Option<SubTaskOrchestratorHandle>,
+    /// Brain-tool mount lifecycle (octog/octog#107 v1.2): the loopback server, the binding
+    /// table and the `BrainMountHooks` every ACP engine was given. Present when persistence
+    /// was wired and the loopback listener could be bound.
+    brain_mount: Option<Arc<BrainMount>>,
 }
 
 /// Debug wrapper for the production `SubTaskOrchestrator` over the SQLite stores.
@@ -1057,6 +1064,11 @@ impl Composition {
         self.tool_permission.as_ref().map(|handle| &handle.0)
     }
 
+    /// The brain-tool mount lifecycle, when one was assembled.
+    pub fn brain_mount(&self) -> Option<&Arc<BrainMount>> {
+        self.brain_mount.as_ref()
+    }
+
     /// Phase 23-A governed tool executor, present when persistence was wired.
     pub fn tool_executor(&self) -> Option<&Arc<dyn ToolExecutor>> {
         self.tool_executor.as_ref().map(|handle| &handle.0)
@@ -1137,6 +1149,7 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         tool_executor: None,
         review: None,
         subtask_orchestrator: None,
+        brain_mount: None,
     }
 }
 
@@ -1308,6 +1321,18 @@ pub async fn run_root(
     let root = orchestration.bind_root(goal, &snapshot_hash).await?;
     let mut options = brain;
     options.workdir = options.workdir.trim().to_string();
+    // BrainTool mount (octog/octog#107 v1.2): the brain session carries the mount, so every
+    // `sys_*` call the bridge makes enters through the governed executor. A run without a
+    // mount is refused: a brain that cannot reach the executor must not be driven.
+    let mount = composition
+        .brain_mount()
+        .ok_or_else(|| StorageError::Unavailable {
+            reason: "no brain tool mount was wired".to_string(),
+        })?
+        .clone();
+    let mounted = relay_mount(&mount.relay_command, &mount.bridge_root.join("unbound"));
+    options.brain_tools = Some(mounted);
+    mount.admit_attempt(&root.attempt_id);
     let first = orchestrator
         .run_turn(
             TurnRequest::new(
@@ -1324,6 +1349,7 @@ pub async fn run_root(
         Ok(output) => output,
         Err(error) => {
             let reason = format!("brain turn failed: {error}");
+            mount.end_attempt(&root.attempt_id);
             orchestration
                 .fail_root(&root.task_id, &error_class(&error))
                 .await?;
@@ -1333,6 +1359,10 @@ pub async fn run_root(
             });
         }
     };
+    mount.end_attempt(&root.attempt_id);
+    if let Some(parked) = park_if_audit_unsettled(&orchestration, &mount, &root).await? {
+        return Ok(parked);
+    }
     let dispatched = first
         .tool_calls
         .iter()
@@ -1376,6 +1406,7 @@ pub async fn run_root(
             &orchestrator,
             &root,
             resumed,
+            &mount,
             goal,
             options,
             snapshot_hash,
@@ -1403,6 +1434,7 @@ pub async fn run_root(
             &orchestrator,
             &root,
             resumed,
+            &mount,
             goal,
             options,
             snapshot_hash,
@@ -1454,6 +1486,7 @@ pub async fn run_root(
         &orchestrator,
         &root,
         resumed,
+        &mount,
         goal,
         options,
         snapshot_hash,
@@ -1470,11 +1503,13 @@ async fn summary_turn(
     orchestrator: &Arc<Orchestrator>,
     root: &crate::runtime::orchestration::ToolExecutionIdentity,
     resumed: crate::runtime::orchestration::ToolExecutionIdentity,
+    mount: &BrainMount,
     goal: &str,
     options: SessionOptions,
     snapshot_hash: String,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<RunOutcome, StorageError> {
+    mount.admit_attempt(&resumed.attempt_id);
     let second = orchestrator
         .run_turn(
             TurnRequest::new(
@@ -1487,6 +1522,10 @@ async fn summary_turn(
             .with_cancellation(cancellation),
         )
         .await;
+    mount.end_attempt(&resumed.attempt_id);
+    if let Some(parked) = park_if_audit_unsettled(orchestration, mount, root).await? {
+        return Ok(parked);
+    }
     let summary = match second.output {
         Ok(summary) => summary,
         Err(error) => {
@@ -1514,6 +1553,23 @@ type RunOrchestration = SubTaskOrchestrator<
     crate::adapters::storage::sqlite::orchestration::SqliteParentWaitRepository,
     SqliteTaskLedger,
 >;
+
+/// Parks the root after a brain turn when its mount was revoked with an unsettled denial
+/// audit (octog/octog#107 v1.2 §5.5). Returns the parked outcome, if any.
+async fn park_if_audit_unsettled(
+    orchestration: &Arc<RunOrchestration>,
+    mount: &BrainMount,
+    root: &crate::runtime::orchestration::ToolExecutionIdentity,
+) -> Result<Option<RunOutcome>, StorageError> {
+    if mount.take_unsettled() == 0 {
+        return Ok(None);
+    }
+    let parked = orchestration.park_root_for_audit(&root.task_id).await?;
+    Ok(parked.then(|| RunOutcome::Blocked {
+        task_id: root.task_id.clone(),
+        reason: "brain tool mount revoked with an unsettled denial audit".to_string(),
+    }))
+}
 
 /// Ends the run when the root left the wait in a state other than a clean wake.
 ///
@@ -1833,11 +1889,33 @@ async fn build_persistent_with_registry(
         orchestration.clone(),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
     ));
-    let governed_executor: Arc<dyn ToolExecutor> = Arc::new(LedgerBoundToolExecutor::new(
+    let governed: Arc<LedgerBoundToolExecutor> = Arc::new(LedgerBoundToolExecutor::new(
         permission_handler.clone(),
         Arc::new(operation_ledger.clone()) as Arc<dyn ToolOperationLedger>,
         upstream,
     ));
+    let governed_executor: Arc<dyn ToolExecutor> = governed.clone();
+    // BrainTool mount (octog/octog#107 v1.2 §5.3, §8): one loopback server per composition,
+    // served by the very `LedgerBoundToolExecutor` instance every other caller uses (M-11:
+    // object identity, never a second executor). A relay binary cannot be resolved is a
+    // wiring defect, reported as an invalid configuration before any Session exists.
+    let relay_command =
+        std::env::current_exe().map_err(|error| StorageError::InvalidConfiguration {
+            reason: format!("brain tool relay cannot be resolved: {error}"),
+        })?;
+    let brain_mount = Arc::new(
+        BrainMount::start(
+            Arc::new(std::sync::Mutex::new(ScopedTokenManager::new())),
+            governed.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+            config.data_dir().join("brain-mounts"),
+            relay_command,
+        )
+        .await
+        .map_err(|error| StorageError::InvalidConfiguration {
+            reason: format!("brain tool server cannot start: {error}"),
+        })?,
+    );
+    let brain_hooks: Arc<dyn BrainMountHooks> = brain_mount.clone();
     let registry = match registry {
         Some(registry) => registry,
         None => build_registry_with(
@@ -1845,6 +1923,7 @@ async fn build_persistent_with_registry(
             permission_handler.clone(),
             governed_executor.clone(),
             Some(Arc::new(operation_ledger.clone())),
+            brain_hooks.clone(),
         ),
     };
     let mut composition = build_with_registry(config, registry);
@@ -2128,6 +2207,7 @@ async fn build_persistent_with_registry(
     composition.tool_permission = Some(PermissionHandle(permission_handler));
     composition.tool_executor = Some(ToolExecutorHandle(governed_executor));
     composition.subtask_orchestrator = Some(SubTaskOrchestratorHandle(orchestration));
+    composition.brain_mount = Some(brain_mount);
     if let Some(inputs) = core_inputs.as_ref() {
         composition.review = Some(ReviewCoordinatorHandle(Arc::new(ReviewCoordinator::new(
             Arc::new(GitReviewSnapshots::new(
@@ -2421,6 +2501,15 @@ const OUTBOX_PUBLISHER_TIMING: crate::runtime::outbox_publisher::PublisherTiming
         max_backoff: Duration::from_secs(30),
     };
 
+/// Runs the `octog mcp serve --bridge-dir <dir>` stdio ↔ loopback relay (octog/octog#107
+/// v1.2 §8). This is the only adapter call the CLI subcommand makes; the relay holds no
+/// policy and no scope.
+pub async fn serve_brain_tool_relay(
+    dir: &std::path::Path,
+) -> Result<(), crate::adapters::mcp::sys_tools::RelayError> {
+    crate::adapters::mcp::sys_tools::serve_relay(dir).await
+}
+
 /// Engines this phase can offer.
 ///
 /// The model-provider engine is a separate change; when it lands it is registered here and
@@ -2431,7 +2520,29 @@ fn build_registry(config: &Config) -> EngineCatalog {
         Arc::new(DenyAllTools),
         Arc::new(LedgerBoundToolExecutor::closed()),
         None,
+        Arc::new(NoBrainMount),
     )
+}
+
+/// Hooks of a composition without a brain-tool mount (no persistence): a brain session that
+/// asks for the mount is refused, never served by an unmounted relay (fail-closed).
+struct NoBrainMount;
+
+#[async_trait::async_trait]
+impl BrainMountHooks for NoBrainMount {
+    async fn phase_a(&self, _options: &SessionOptions) -> Result<MountedBrain, AgentError> {
+        Err(AgentError::Engine(EngineError::Admission(
+            ReadinessReason::AttestationFailed,
+        )))
+    }
+
+    async fn phase_b(&self, _mounted: &MountedBrain, _session_id: &str) -> Result<(), AgentError> {
+        Err(AgentError::Engine(EngineError::Admission(
+            ReadinessReason::AttestationFailed,
+        )))
+    }
+
+    async fn teardown(&self, _mounted: &MountedBrain) {}
 }
 
 fn build_registry_with(
@@ -2439,9 +2550,10 @@ fn build_registry_with(
     permission: Arc<dyn PermissionHandler>,
     tools: Arc<dyn ToolExecutor>,
     ledger: Option<Arc<dyn ToolOperationLedger>>,
+    brain_mount: Arc<dyn BrainMountHooks>,
 ) -> EngineCatalog {
     let mut registry = EngineCatalog::new();
-    for engine in registered_engines(config, permission, tools, ledger) {
+    for engine in registered_engines(config, permission, tools, ledger, brain_mount) {
         // A duplicate or malformed id can only come from this file, so failing loudly is correct.
         registry
             .register(engine)
@@ -2464,6 +2576,7 @@ fn registered_engines(
     permission: Arc<dyn PermissionHandler>,
     tools: Arc<dyn ToolExecutor>,
     ledger: Option<Arc<dyn ToolOperationLedger>>,
+    brain_mount: Arc<dyn BrainMountHooks>,
 ) -> Vec<Arc<dyn ExecutionEnginePort>> {
     let mut engines: Vec<Arc<dyn ExecutionEnginePort>> = preset::PRESETS
         .iter()
@@ -2473,6 +2586,9 @@ fn registered_engines(
                     if let Some(ledger) = &ledger {
                         engine = engine.with_denial_ledger(ledger.clone());
                     }
+                    // A session without `brain_tools` never calls the hooks (M-02), so every
+                    // ACP engine may carry them; workers are unaffected.
+                    engine = engine.with_brain_mount(Arc::clone(&brain_mount));
                     Some(Arc::new(engine.for_service()) as Arc<dyn ExecutionEnginePort>)
                 }
                 Err(error) => {

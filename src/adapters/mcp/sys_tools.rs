@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ErrorData, Implementation,
@@ -28,16 +29,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::adapters::engines::acp::{BrainMountHooks, MountedBrain};
 use crate::adapters::mcp::server::{MCP_AUTH_META_KEY, McpServerConfig};
-use crate::contracts::errors::ToolError;
+use crate::contracts::errors::{AgentError, EngineError, ToolError};
+use crate::contracts::harness::ReadinessReason;
 use crate::contracts::models::AttemptId;
-use crate::contracts::ports::ToolCallRequest;
+use crate::contracts::ports::{SessionOptions, ToolCallRequest};
 use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::policy_scope::{
     Admission, AdmissionAwareToolExecutor, AdmissionRefusal, BrainBindingTable, MountState,
     Transition,
 };
-use crate::kernel::scoped_token::ScopedTokenValue;
+use crate::kernel::scoped_token::{ScopedTokenManager, ScopedTokenValue};
 use crate::kernel::tool_registry::{BrainToolSpec, brain_tools};
 
 /// Server name the handler announces.
@@ -219,7 +222,7 @@ pub struct BrainToolHandler {
     shutdown: CancellationToken,
     /// Test seam only (`test-seams`): barrier after admission, before the executor is entered.
     #[cfg(feature = "test-seams")]
-    after_admission: Arc<crate::runtime::tool_ledger::HookSlot>,
+    after_admission: Arc<crate::kernel::policy_scope::test_seam::HookSlot>,
 }
 
 impl std::fmt::Debug for BrainToolHandler {
@@ -339,7 +342,7 @@ impl BrainToolHandlerBuilder {
             outcomes: Arc::new(Mutex::new(HashMap::new())),
             shutdown: CancellationToken::new(),
             #[cfg(feature = "test-seams")]
-            after_admission: Arc::new(crate::runtime::tool_ledger::HookSlot::default()),
+            after_admission: Arc::new(crate::kernel::policy_scope::test_seam::HookSlot::default()),
         }
     }
 }
@@ -355,7 +358,7 @@ enum MountEvent {
 impl BrainToolHandler {
     /// Test seam only (`test-seams`): the handler-side `after_admission` slot.
     #[cfg(feature = "test-seams")]
-    pub fn after_admission(&self) -> &crate::runtime::tool_ledger::HookSlot {
+    pub fn after_admission(&self) -> &crate::kernel::policy_scope::test_seam::HookSlot {
         &self.after_admission
     }
 
@@ -516,9 +519,9 @@ fn error_category(error: &ToolError) -> String {
         ToolError::Cancelled { .. } => "cancelled".to_string(),
         ToolError::InvalidArguments { .. } => refusal::SCHEMA.to_string(),
         ToolError::Failed { reason, .. }
-            if reason == crate::runtime::tool_ledger::AUDIT_UNAVAILABLE =>
+            if reason == crate::kernel::policy_scope::AUDIT_UNAVAILABLE =>
         {
-            crate::runtime::tool_ledger::AUDIT_UNAVAILABLE.to_string()
+            crate::kernel::policy_scope::AUDIT_UNAVAILABLE.to_string()
         }
         ToolError::Failed { .. } => "tool execution failed".to_string(),
         ToolError::Unavailable | ToolError::LedgerBindingUnavailable { .. } => {
@@ -731,6 +734,277 @@ fn tag_request(line: &str, token: &str) -> String {
     let mut framed = value.to_string();
     framed.push('\n');
     framed
+}
+
+/// Composition-root-owned lifecycle of the brain-tool mount (octog/octog#107 v1.2 §5.3).
+///
+/// Phase A runs under the turn's tool scope (the driver is called inside `create_session`,
+/// which `Orchestrator::run_turn` wraps in `with_tool_scope`): it mints the scoped token,
+/// registers the binding (`Pending`) under that scope and writes the bridge dir the relay
+/// reads. Phase B binds the `session_id` and requires `ManifestVerified`. Teardown revokes
+/// (state, `cancel()`, barrier, `wait_idle`), then the token and the dir; a cleanup failure is
+/// a sanitized `mount-cleanup-failed` event and never fails the caller.
+pub struct BrainMount {
+    /// Shared binding table the handler resolves tokens against.
+    pub table: Arc<BrainBindingTable>,
+    /// Scoped token manager the run path shares with the chat tokens.
+    pub tokens: Arc<Mutex<ScopedTokenManager>>,
+    /// Loopback server started once per composition; taken by `shutdown`.
+    pub server: Mutex<Option<BrainToolServer>>,
+    /// Loopback listener bound (cancelled by `shutdown`).
+    pub bound: CancellationToken,
+    /// Root under which one bridge dir per mount is written.
+    pub bridge_root: std::path::PathBuf,
+    /// Command of the relay (`octog mcp serve`), from `current_exe`.
+    pub relay_command: std::path::PathBuf,
+    /// Attempts that are currently live roots; a call whose binding attempt is not live is
+    /// refused before the executor.
+    pub live_attempts: Arc<Mutex<std::collections::HashSet<AttemptId>>>,
+    /// Mounts revoked with an unsettled denial audit since the last [`Self::take_unsettled`].
+    unsettled: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Debug for BrainMount {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BrainMount")
+            .field("bound", &self.bound.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BrainMount {
+    /// Starts the loopback server once, serving `executor` through the frozen manifest.
+    pub async fn start(
+        tokens: Arc<Mutex<ScopedTokenManager>>,
+        executor: Arc<dyn AdmissionAwareToolExecutor>,
+        bridge_root: std::path::PathBuf,
+        relay_command: std::path::PathBuf,
+    ) -> Result<Self, BrainToolError> {
+        let table = Arc::new(BrainBindingTable::new());
+        let live_attempts = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let live = {
+            let live_attempts = Arc::clone(&live_attempts);
+            Arc::new(move |attempt: &AttemptId| {
+                live_attempts
+                    .lock()
+                    .map(|attempts| attempts.contains(attempt))
+                    .unwrap_or(false)
+            }) as LiveAttempt
+        };
+        let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor)
+            .with_live_attempt(live)
+            .build();
+        let server = BrainToolServer::start(handler, McpServerConfig::local())
+            .await
+            .map_err(|_| BrainToolError::BindFailed {
+                reason: "loopback bind failed".to_owned(),
+            })?;
+        Ok(Self {
+            table,
+            tokens,
+            bound: CancellationToken::new(),
+            bridge_root,
+            relay_command,
+            live_attempts,
+            unsettled: std::sync::atomic::AtomicUsize::new(0),
+            server: Mutex::new(Some(server)),
+        })
+    }
+
+    /// Takes the count of mounts revoked with an unsettled denial audit (resets it).
+    pub fn take_unsettled(&self) -> usize {
+        self.unsettled.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The loopback address the bridge dirs point at.
+    pub fn local_address(&self) -> std::net::SocketAddr {
+        self.server
+            .lock()
+            .ok()
+            .and_then(|server| server.as_ref().map(|server| server.local_address))
+            .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    /// Marks a root Attempt live for the mount (called by the run path before the turn).
+    pub fn admit_attempt(&self, attempt: &AttemptId) {
+        if let Ok(mut attempts) = self.live_attempts.lock() {
+            attempts.insert(attempt.clone());
+        }
+    }
+
+    /// Ends a root Attempt: no further call of a binding under it is admitted.
+    pub fn end_attempt(&self, attempt: &AttemptId) {
+        if let Ok(mut attempts) = self.live_attempts.lock() {
+            attempts.remove(attempt);
+        }
+    }
+
+    /// Stops the loopback listener.
+    pub async fn shutdown(&self) {
+        self.bound.cancel();
+        let server = self.server.lock().ok().and_then(|mut server| server.take());
+        if let Some(server) = server {
+            server.shutdown().await;
+        }
+    }
+
+    /// Every mount failure is one sanitized readiness class: the bridge cannot reach the
+    /// governed executor, so the brain is not admitted.
+    fn refuse() -> AgentError {
+        AgentError::Engine(EngineError::Admission(ReadinessReason::AttestationFailed))
+    }
+}
+
+/// Builds the stdio mount entry the driver serializes into `session/new`.
+pub fn relay_mount(
+    relay_command: &std::path::Path,
+    bridge_dir: &std::path::Path,
+) -> crate::contracts::ports::BrainToolMount {
+    crate::contracts::ports::BrainToolMount {
+        name: "octog_brain_tools".to_owned(),
+        command: relay_command.display().to_string(),
+        args: vec![
+            "mcp".to_owned(),
+            "serve".to_owned(),
+            "--bridge-dir".to_owned(),
+            bridge_dir.display().to_string(),
+        ],
+    }
+}
+
+#[async_trait::async_trait]
+impl BrainMountHooks for BrainMount {
+    async fn phase_a(&self, _options: &SessionOptions) -> Result<MountedBrain, AgentError> {
+        if self.bound.is_cancelled() {
+            return Err(Self::refuse());
+        }
+        let Some(scope) = crate::kernel::policy_scope::current_tool_scope() else {
+            return Err(Self::refuse());
+        };
+        let token = self
+            .tokens
+            .lock()
+            .map(|mut tokens| tokens.issue_chat(MOUNT_TOKEN_TTL))
+            .map_err(|_| Self::refuse())?;
+        let mount_id = random_hex(MOUNT_ID_BYTES);
+        let binding = crate::kernel::policy_scope::BrainSessionBinding::new(
+            mount_id.clone(),
+            scope.task_id.clone(),
+            scope.attempt_id.clone(),
+            scope,
+        );
+        let hash = canonical_sha256(&serde_json::json!(token.as_str()));
+        self.table
+            .register(&hash, binding)
+            .map_err(|_| Self::refuse())?;
+        let bridge_dir = self.bridge_root.join(&mount_id);
+        let written = write_bridge_dir(
+            &bridge_dir,
+            &BridgeDir {
+                endpoint: self.local_address().to_string(),
+                token: token.as_str().to_owned(),
+                mount_id: mount_id.clone(),
+            },
+        )
+        .await;
+        if written.is_err() {
+            // Registration is rolled back: a mount without its bridge dir must never be
+            // resolvable by a token.
+            let _ = self.table.revoke(&mount_id).await;
+            if let Ok(mut tokens) = self.tokens.lock() {
+                tokens.revoke(&token);
+            }
+            return Err(Self::refuse());
+        }
+        Ok(MountedBrain {
+            mount: relay_mount(&self.relay_command, &bridge_dir),
+            mount_id,
+        })
+    }
+
+    async fn phase_b(&self, mounted: &MountedBrain, session_id: &str) -> Result<(), AgentError> {
+        let binding = self
+            .table
+            .by_mount_id(&mounted.mount_id)
+            .ok_or_else(Self::refuse)?;
+        // Bounded wait for `ManifestVerified`: the relay connects and lists tools right after
+        // the bridge spawns it; a bridge that never does is not a usable brain.
+        let deadline = tokio::time::Instant::now() + MANIFEST_WAIT;
+        loop {
+            let state = binding
+                .lock()
+                .map(|guard| guard.state())
+                .unwrap_or(MountState::Revoked);
+            match state {
+                MountState::ManifestVerified | MountState::Active => break,
+                MountState::Revoked => return Err(Self::refuse()),
+                MountState::Pending | MountState::TransportReady => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Self::refuse());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        let applied = binding
+            .lock()
+            .map(|mut guard| guard.bind_session(session_id))
+            .unwrap_or(Transition::Illegal);
+        if applied == Transition::Illegal {
+            return Err(Self::refuse());
+        }
+        Ok(())
+    }
+
+    async fn teardown(&self, mounted: &crate::adapters::engines::acp::MountedBrain) {
+        let outcome = self.table.revoke(&mounted.mount_id).await;
+        if let Some(outcome) = outcome.filter(|outcome| !outcome.complete()) {
+            self.unsettled.fetch_add(
+                outcome.unsettled.len().max(1),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            tracing::error!(
+                mount = %mounted.mount_id,
+                unsettled = outcome.unsettled.len(),
+                "mount-cleanup-failed: a denial audit write is unsettled"
+            );
+        }
+        let bridge_dir = self.bridge_root.join(&mounted.mount_id);
+        let removed = tokio::fs::remove_dir_all(&bridge_dir).await;
+        if removed.is_err() && bridge_dir.exists() {
+            tracing::error!(mount = %mounted.mount_id, "mount-cleanup-failed: bridge dir kept");
+        }
+    }
+}
+
+/// Lifetime of a mount token: one brain turn never runs longer than the handshake plus the
+/// prompt; the token is revoked at teardown anyway.
+const MOUNT_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Bound on the Phase B wait for the bridge to list the manifest.
+const MANIFEST_WAIT: Duration = Duration::from_secs(30);
+const MOUNT_ID_BYTES: usize = 16;
+
+fn random_hex(bytes: usize) -> String {
+    let mut buffer = vec![0_u8; bytes];
+    getrandom::fill(&mut buffer).expect("operating-system CSPRNG is unavailable");
+    buffer.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Writes `bridge.json` into a fresh per-mount directory (fail-closed: no symlink following,
+/// no reuse of an existing directory).
+async fn write_bridge_dir(dir: &std::path::Path, bridge: &BridgeDir) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(dir.parent().unwrap_or(dir)).await?;
+    tokio::fs::create_dir(dir).await?;
+    let json = serde_json::to_vec(bridge).map_err(std::io::Error::other)?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o700);
+    let mut file = options.open(dir.join("bridge.json")).await?;
+    use tokio::io::AsyncWriteExt;
+    file.write_all(&json).await?;
+    file.flush().await
 }
 
 #[cfg(test)]

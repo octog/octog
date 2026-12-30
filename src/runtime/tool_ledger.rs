@@ -26,13 +26,15 @@ use crate::contracts::ports::{
 };
 use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::policy::blast_radius_action;
+pub use crate::kernel::policy_scope::AUDIT_UNAVAILABLE;
+#[cfg(feature = "test-seams")]
+pub use crate::kernel::policy_scope::test_seam::{
+    HookSlot, HookSlotOccupied, HookSlotRegistration,
+};
 use crate::kernel::policy_scope::{
     AdmissionAwareToolExecutor, AdmittedToolCall, AuditUnsettled, ToolCallRecord,
     ToolExecutionScope, current_tool_scope,
 };
-
-/// Fixed reason category of a refusal whose durable audit write failed.
-pub const AUDIT_UNAVAILABLE: &str = "permission audit unavailable";
 
 /// Governed executor that refuses calls without a durable operation binding.
 ///
@@ -310,7 +312,7 @@ impl GovernedState {
         let tool = request.normalized_name.clone();
         test_hook::before_permission_decision().await;
         let permission_request = PermissionRequest {
-            session_id: scope.session_id.clone(),
+            session_id: scope.session_id(),
             task_id: Some(scope.task_id.clone()),
             track: scope.track,
             normalized_tool_name: tool.clone(),
@@ -355,7 +357,7 @@ impl GovernedState {
             operation_id: operation_id.clone(),
             task_id: scope.task_id.clone(),
             attempt_id: scope.attempt_id.clone(),
-            session_id: scope.session_id.as_str().to_string(),
+            session_id: scope.session_id().as_str().to_string(),
             tool_name: tool.clone(),
             args_hash,
             idempotency_key: None,
@@ -693,58 +695,6 @@ mod test_hook {
             run(HookPoint::BeforeTerminalCommit).await
         }
 
-        /// A handler-side hook slot (`after_admission` in the brain tool handler), independent
-        /// of the executor's fixed points but with the same RAII registration rule.
-        #[derive(Default)]
-        pub struct HookSlot(Mutex<Option<Hook>>);
-
-        impl std::fmt::Debug for HookSlot {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.debug_struct("HookSlot").finish_non_exhaustive()
-            }
-        }
-
-        impl HookSlot {
-            /// Installs `hook` until the returned guard is dropped; fails when occupied.
-            pub fn register(
-                &self,
-                hook: Hook,
-            ) -> Result<HookSlotRegistration<'_>, HookSlotOccupied> {
-                let mut guard = self.0.lock().expect("hook slot lock is not poisoned");
-                if guard.is_some() {
-                    return Err(HookSlotOccupied);
-                }
-                *guard = Some(hook);
-                drop(guard);
-                Ok(HookSlotRegistration { slot: self })
-            }
-
-            /// Runs the installed hook, if any.
-            pub async fn run(&self) {
-                let hook = self.0.lock().ok().and_then(|guard| guard.clone());
-                if let Some(hook) = hook {
-                    tokio::task::spawn_blocking(move || hook()).await.ok();
-                }
-            }
-        }
-
-        /// The slot already holds a hook.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct HookSlotOccupied;
-
-        /// Clears its slot on drop.
-        pub struct HookSlotRegistration<'a> {
-            slot: &'a HookSlot,
-        }
-
-        impl Drop for HookSlotRegistration<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut guard) = self.slot.0.lock() {
-                    *guard = None;
-                }
-            }
-        }
-
         /// Installs `hook` at `point` until the returned guard is dropped.
         ///
         /// Fails when the slot is already occupied, so two tests can never share a barrier.
@@ -777,9 +727,7 @@ mod test_hook {
 }
 
 #[cfg(feature = "test-seams")]
-pub use test_hook::{
-    Hook, HookPoint, HookRegistration, HookSlot, HookSlotOccupied, register as register_hook,
-};
+pub use test_hook::{Hook, HookPoint, HookRegistration, register as register_hook};
 
 fn record(
     scope: &ToolExecutionScope,
@@ -807,7 +755,7 @@ pub(crate) fn canonical_scope_hash(scope: &ToolExecutionScope) -> String {
 }
 
 pub(crate) fn canonical_session_hash(scope: &ToolExecutionScope) -> String {
-    canonical_sha256(&serde_json::json!(scope.session_id.as_str()))
+    canonical_sha256(&serde_json::json!(scope.session_id().as_str()))
 }
 
 pub(crate) fn canonical_input_hash(arguments_json: &str) -> String {

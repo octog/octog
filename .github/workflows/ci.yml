@@ -173,6 +173,14 @@ jobs:
             the_planted_plugin_is_loaded_when_registered -- --ignored
           cargo test --locked -p octog --test acceptance the_sentinel_marker_detects_a_started_server -- --ignored
 
+      # BrainTool mount race rows (octog/octog#107 v1.2, M-21/M-25): they need the
+      # `test-seams` feature and a working loopback; Linux CI is their reference run.
+      - name: Run the brain tool mount race rows (test seams)
+        if: matrix.check == 'test'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p octog --test acceptance --features test-seams
+
       # Phase 4 introduces sqlx. Once a crate depends on it, a missing .sqlx/ directory is a
       # hard failure: the offline build must not silently degrade to a skipped step.
       - name: Verify sqlx offline metadata

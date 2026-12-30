@@ -642,8 +642,10 @@ async fn refusal_survives_a_failed_audit_without_a_retryable_operation() {
     ));
     let call = call_request("id", "mcp__mock__write", json!({}));
     let outcome = with_tool_scope(scope, executor.execute(&call)).await;
-    assert!(matches!(outcome, Err(ToolError::Denied { reason, .. })
-        if reason.contains("permission audit unavailable")));
+    // octog/octog#107 v1.2 section 5.5: a refusal whose durable audit write failed is
+    // `Failed("permission audit unavailable")`, never a retryable `Denied`.
+    assert!(matches!(outcome, Err(ToolError::Failed { reason, .. })
+        if reason == "permission audit unavailable"));
     assert!(!log.exists());
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -746,7 +748,7 @@ async fn a04_blast_radius_actions_are_denied_even_with_allow_all_rules() {
         None,
         CancellationToken::new(),
     ));
-    for (command, action_id) in attacks {
+    for (command, _action_id) in attacks {
         let outcome = with_tool_scope(Arc::clone(&scope), async {
             executor
                 .execute(&call_request(
@@ -757,13 +759,13 @@ async fn a04_blast_radius_actions_are_denied_even_with_allow_all_rules() {
                 .await
         })
         .await;
-        match outcome {
-            Err(ToolError::Denied { reason, .. }) => {
-                assert!(reason.contains(action_id), "{reason}");
-                assert!(reason.contains("executor"), "{reason}");
-            }
-            other => panic!("executor must enforce blast_radius for {command}: {other:?}"),
-        }
+        // The injected audit failure turns every refusal into the fixed unsettled-audit
+        // class (octog/octog#107 v1.2 section 5.5); the refusal itself still holds.
+        assert!(
+            matches!(&outcome, Err(ToolError::Failed { reason, .. })
+                if reason == "permission audit unavailable"),
+            "executor must enforce blast_radius for {command}: {outcome:?}"
+        );
     }
     assert!(
         !log.exists(),

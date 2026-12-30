@@ -13,7 +13,7 @@ use super::composition_root::{
     run_root, validate_agent_directory,
 };
 
-const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal>";
+const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal>\n       octog mcp serve --bridge-dir <dir>";
 const EXIT_USAGE: u8 = 2;
 
 struct Validate {
@@ -47,6 +47,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Validate> {
 /// Bad syntax exits with 2, validation failures with 1, and valid declarations with 0.
 pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut args = args.peekable();
+    if args.peek().is_some_and(|arg| arg == "mcp") {
+        return serve_relay(args);
+    }
     if args.peek().is_some_and(|arg| arg == "run") {
         args.next();
         let (Some(root), Some(goal), None) = (args.next(), args.next(), args.next()) else {
@@ -101,6 +104,42 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         Ok(report) => print_report(report),
         Err(error) => {
             eprintln!("Validation failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `octog mcp serve --bridge-dir <dir>`: dispatch only (octog/octog#107 v1.2 §8). The stdio
+/// ↔ loopback relay lives in the MCP adapter; nothing about MCP, authorization or tool
+/// execution is decided here. The relay is spawned by an ACP bridge with `env_clear()`, so it
+/// reads no configuration: the bridge dir is its only input.
+fn serve_relay(mut args: std::iter::Peekable<impl Iterator<Item = OsString>>) -> ExitCode {
+    let (Some(sub), Some(flag), Some(dir), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(EXIT_USAGE);
+    };
+    if sub != "serve" || flag != "--bridge-dir" || dir.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("relay failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(super::composition_root::serve_brain_tool_relay(
+        std::path::Path::new(&dir),
+    )) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("relay failed: {error}");
             ExitCode::FAILURE
         }
     }

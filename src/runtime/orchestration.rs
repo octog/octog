@@ -1674,6 +1674,38 @@ where
         Ok(())
     }
 
+    /// Parks the root Task in `NeedsHumanCheck` when a brain-tool mount was revoked with an
+    /// unsettled denial audit (octog/octog#107 v1.2 §5.5 `RevokeIncomplete`): the operator
+    /// must reconcile the refusal by hand before the root may continue. Only a `Running` root
+    /// is parked; any other status is left exactly as it is.
+    pub async fn park_root_for_audit(
+        &self,
+        root_task_id: &TaskId,
+    ) -> Result<bool, crate::contracts::errors::StorageError> {
+        let now = (self.clock)();
+        let task = self.tasks.get(root_task_id).await?;
+        if task.status != TaskStatus::Running {
+            return Ok(false);
+        }
+        self.tasks
+            .commit_transition(crate::contracts::ports::TaskTransition {
+                task_id: root_task_id.clone(),
+                from: TaskStatus::Running,
+                to: TaskStatus::NeedsHumanCheck,
+                event_kind: "brain_mount_audit_unsettled".to_string(),
+                event_payload: serde_json::json!({
+                    "reason": "a denial audit write of the brain tool mount is unsettled"
+                })
+                .to_string(),
+                outbox_event_id: format!("brain-mount-audit-unsettled-{root_task_id}-{now}"),
+                outbox_topic: "task.orchestration".to_string(),
+                timestamp_millis: now,
+            })
+            .await?;
+        self.subtasks.end_attempt(root_task_id, now).await?;
+        Ok(true)
+    }
+
     /// The non-terminal children of one parent, with their lineage.
     pub async fn pending_children(
         &self,

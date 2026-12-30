@@ -50,8 +50,10 @@ pub struct ToolExecutionScope {
     pub task_id: TaskId,
     /// Attempt that owns the calls.
     pub attempt_id: AttemptId,
-    /// Session that issues the calls.
-    pub session_id: SessionId,
+    /// Session that issues the calls. The ACP `session_id` exists only after `session/new`
+    /// returned, i.e. after the brain-tool mount's Phase A ran under this scope, so the value
+    /// is bound in Phase B through [`Self::bind_session_id`] before any call is admitted.
+    session_id: Mutex<SessionId>,
     /// Track the Session belongs to.
     pub track: Track,
     /// Working directory the calls run in.
@@ -90,7 +92,7 @@ impl ToolExecutionScope {
         Self {
             task_id,
             attempt_id,
-            session_id,
+            session_id: Mutex::new(session_id),
             track,
             workdir,
             snapshot_hash,
@@ -101,6 +103,24 @@ impl ToolExecutionScope {
             idle: Notify::new(),
             upstream_gate: RwLock::new(()),
             audit_unsettled: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The bound Session id.
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Binds the ACP `session_id` the bridge returned. Idempotent: once bound the identity
+    /// is fixed and later calls are ignored.
+    pub fn bind_session_id(&self, session_id: &str) {
+        if let Ok(mut guard) = self.session_id.lock()
+            && guard.as_str().is_empty()
+        {
+            *guard = SessionId::new(session_id);
         }
     }
 
@@ -415,6 +435,7 @@ impl BrainSessionBinding {
             }
             MountState::ManifestVerified => {
                 self.session_id = Some(session_id.to_owned());
+                self.scope.bind_session_id(session_id);
                 self.session_bound = true;
                 self.state = MountState::Active;
                 Transition::Applied
@@ -658,6 +679,62 @@ impl BrainBindingTable {
 /// Keeps a weak handle to a registered binding so handlers can transition it without owning the
 /// table.
 pub type BindingHandle = Weak<Mutex<BrainSessionBinding>>;
+
+/// Fixed reason category of a refusal whose durable audit write failed.
+pub const AUDIT_UNAVAILABLE: &str = "permission audit unavailable";
+
+/// Test seam (`test-seams` feature) of the admission path: a single-slot hook the brain tool
+/// handler runs after admission and before the governed executor is entered. Compiled out of
+/// production builds; it never changes production order.
+#[cfg(feature = "test-seams")]
+pub mod test_seam {
+    use std::sync::{Arc, Mutex};
+
+    /// Hook closure a test installs; it may block to act as a barrier.
+    pub type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    /// A handler-side hook slot, with the executor hooks' RAII registration rule.
+    #[derive(Default)]
+    pub struct HookSlot(Mutex<Option<Hook>>);
+
+    impl HookSlot {
+        /// Installs `hook` until the returned guard is dropped; fails when occupied.
+        pub fn register(&self, hook: Hook) -> Result<HookSlotRegistration<'_>, HookSlotOccupied> {
+            let mut guard = self.0.lock().expect("hook slot lock is not poisoned");
+            if guard.is_some() {
+                return Err(HookSlotOccupied);
+            }
+            *guard = Some(hook);
+            drop(guard);
+            Ok(HookSlotRegistration { slot: self })
+        }
+
+        /// Runs the installed hook, if any, on the blocking pool.
+        pub async fn run(&self) {
+            let hook = self.0.lock().ok().and_then(|guard| guard.clone());
+            if let Some(hook) = hook {
+                tokio::task::spawn_blocking(move || hook()).await.ok();
+            }
+        }
+    }
+
+    /// The slot already holds a hook.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct HookSlotOccupied;
+
+    /// Clears its slot on drop.
+    pub struct HookSlotRegistration<'a> {
+        pub(crate) slot: &'a HookSlot,
+    }
+
+    impl Drop for HookSlotRegistration<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.slot.0.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
