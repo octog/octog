@@ -1465,12 +1465,37 @@ where
         &self,
         root: &ToolExecutionIdentity,
     ) -> Result<ParkOutcome, crate::contracts::errors::StorageError> {
+        self.park_root_with_deadline(root, (self.clock)().saturating_add(self.ask_timeout_millis))
+            .await
+    }
+
+    /// Re-parks a root that was woken by a child failure and still has non-terminal
+    /// descendants (RFC §2.1 boundary bullet). Enforcement point: the wait deadline is
+    /// the one persisted by the previous park, never `now + ask_timeout`, so repeated
+    /// failures cannot defer the `NeedsHumanCheck` valve (#136 A-09). The root must be
+    /// `Running` and the attempt must be the one the caller opened for the resumed turn.
+    pub async fn repark_root(
+        &self,
+        resumed: &ToolExecutionIdentity,
+    ) -> Result<ParkOutcome, crate::contracts::errors::StorageError> {
+        let deadline = match self.waits.wait(&resumed.task_id).await? {
+            Some(wait) => wait.deadline_millis,
+            None => (self.clock)().saturating_add(self.ask_timeout_millis),
+        };
+        self.park_root_with_deadline(resumed, deadline).await
+    }
+
+    async fn park_root_with_deadline(
+        &self,
+        root: &ToolExecutionIdentity,
+        deadline_millis: u64,
+    ) -> Result<ParkOutcome, crate::contracts::errors::StorageError> {
         self.waits
             .park(
                 ParentWait {
                     parent_task_id: root.task_id.clone(),
                     parent_attempt_id: root.attempt_id.clone(),
-                    deadline_millis: (self.clock)().saturating_add(self.ask_timeout_millis),
+                    deadline_millis,
                 },
                 (self.clock)(),
             )
@@ -1729,6 +1754,25 @@ where
         self.subtasks.lineage(child).await
     }
 
+    /// Whether any descendant of `parent` is still non-terminal, at any depth. Mirrors the
+    /// storage-side `has_pending_descendants` that gates the wake, so the run path decides
+    /// a re-park on the same predicate the store uses to wake (RFC §2.1).
+    pub async fn has_pending_descendants(
+        &self,
+        parent: &TaskId,
+    ) -> Result<bool, crate::contracts::errors::StorageError> {
+        let mut frontier = vec![parent.clone()];
+        while let Some(node) = frontier.pop() {
+            for child in self.subtasks.children(&node).await? {
+                if !self.tasks.get(&child.task_id).await?.status.is_terminal() {
+                    return Ok(true);
+                }
+                frontier.push(child.task_id);
+            }
+        }
+        Ok(false)
+    }
+
     /// The allocated worktree path of one child (`ensure` is idempotent, so this returns
     /// the recorded path without creating a second worktree).
     pub async fn worktree_of(
@@ -1865,7 +1909,8 @@ where
         };
         let kind = match status {
             TaskStatus::Completed => InboxKind::Completed,
-            TaskStatus::Failed | TaskStatus::Cancelled => InboxKind::Failed,
+            TaskStatus::Failed => InboxKind::Failed,
+            TaskStatus::Cancelled => InboxKind::Cancelled,
             TaskStatus::NeedsHumanCheck => InboxKind::NeedsHumanCheck,
             _ => return Ok(false),
         };

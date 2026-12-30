@@ -21,8 +21,8 @@ use octog::contracts::agent_spec::{
 use octog::contracts::errors::{StorageError, TaskError};
 use octog::contracts::models::{AttemptId, OperationId, SessionId, TaskId, TaskStatus, Track};
 use octog::contracts::orchestration::{
-    AgentResolver, ChildWorktrees, FencedWrite, LaunchCommand, LaunchedWorker, Purpose,
-    StandingAuthorization, SubTaskRepository, WakeOutcome, WorkerLauncher,
+    AgentResolver, ChildWorktrees, FencedWrite, LaunchCommand, LaunchedWorker, ParkOutcome,
+    Purpose, StandingAuthorization, SubTaskRepository, WakeOutcome, WorkerLauncher,
 };
 use octog::contracts::ports::{
     CreateTaskRequest, OperationOutcome, TaskRepository, ToolCallRequest, ToolExecutor,
@@ -715,29 +715,34 @@ async fn regression_remaining_child_wakes_the_current_parent_attempt() {
             .await
             .unwrap()
     );
+    let first_deadline: i64 = sqlx::query_scalar(
+        "SELECT deadline_millis FROM parent_waits WHERE parent_task_id='parent'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE tasks SET status='failed' WHERE id='parent-a'")
-        .execute(&h.pool)
-        .await
-        .unwrap();
-    // #128: a failed child is recorded at once but must not wake the parent while its
-    // sibling is still outstanding.
-    assert!(
-        !h.orchestrator
-            .on_child_terminal(&a, TaskStatus::Failed)
-            .await
-            .unwrap(),
-        "a failure with an outstanding sibling does not wake the parent"
-    );
-    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
-    sqlx::query("UPDATE tasks SET status='failed' WHERE id='parent-b'")
         .execute(&h.pool)
         .await
         .unwrap();
     assert!(
         h.orchestrator
+            .on_child_terminal(&a, TaskStatus::Failed)
+            .await
+            .unwrap(),
+        "a failure wakes the parent while its sibling is still outstanding (#136)"
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='parent-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        !h.orchestrator
             .on_child_terminal(&b, TaskStatus::Failed)
             .await
-            .unwrap()
+            .unwrap(),
+        "the batch wake for this attempt already happened: coalesced"
     );
     assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
 
@@ -771,6 +776,16 @@ async fn regression_remaining_child_wakes_the_current_parent_attempt() {
             .park_parent(&identity("parent", "second"))
             .await
             .unwrap()
+    );
+    let second_deadline: i64 = sqlx::query_scalar(
+        "SELECT deadline_millis FROM parent_waits WHERE parent_task_id='parent'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(
+        second_deadline >= first_deadline,
+        "a fresh park may not shorten the first deadline"
     );
     assert!(
         !h.orchestrator
@@ -828,6 +843,51 @@ async fn regression_remaining_child_wakes_the_current_parent_attempt() {
     .await
     .unwrap();
     assert_eq!(wakes, ["first", "second"]);
+}
+
+/// #136 A-09: a re-park keeps the deadline persisted by the previous park; it never
+/// computes `now + ask_timeout`, so repeated failures cannot defer the timeout valve.
+#[tokio::test]
+async fn repark_root_keeps_the_persisted_deadline() {
+    let h = harness(6).await;
+    sqlx::query(
+        "INSERT INTO tasks (id, status, updated_at, created_at) VALUES ('root','running',0,0)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES ('rs',0)")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+         VALUES ('ratt','root','rs','wake',0)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // The previous park persisted this deadline; the fixed harness clock reads 1_000, so
+    // `now + ask_timeout` would be a strictly larger number.
+    sqlx::query(
+        "INSERT INTO parent_waits (parent_task_id, parent_attempt_id, deadline_millis, created_at_millis)
+         VALUES ('root','ratt',1_234,0)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let root = identity("root", "ratt");
+    assert_eq!(
+        h.orchestrator.repark_root(&root).await.unwrap(),
+        ParkOutcome::Parked
+    );
+    let deadline: i64 =
+        sqlx::query_scalar("SELECT deadline_millis FROM parent_waits WHERE parent_task_id='root'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(deadline, 1_234, "the re-park kept the first deadline");
+    assert_eq!(status(&h, "root").await, TaskStatus::WaitingChildren);
 }
 
 // Advance only while the probe is in flight, after all concurrent SQLite writes.
@@ -922,9 +982,8 @@ async fn parked_parent_with_worker(stays_alive: bool) -> (Harness, Arc<Notify>, 
     (h, probing, stopped)
 }
 
-/// #128: while the cancelled child is still being stopped, a sibling's terminal
-/// notification is recorded but does not wake the parked parent, and the cancellation
-/// still finishes cleanly.
+/// #136: while the cancelled child is still being stopped, a sibling's failure wakes the
+/// parked parent (RFC section 2.1 row 2), and the cancellation still finishes cleanly.
 #[tokio::test]
 async fn review_parent_cancel_finishes_while_a_sibling_reports_during_stop() {
     let (h, probing, stopped) = parked_parent_with_worker(false).await;
@@ -938,13 +997,13 @@ async fn review_parent_cancel_finishes_while_a_sibling_reports_during_stop() {
             .await
             .unwrap();
         assert!(
-            !h.orchestrator
+            h.orchestrator
                 .on_child_terminal(&TaskId::new("parent-b"), TaskStatus::Failed)
                 .await
                 .unwrap(),
-            "the parked parent is not woken while the cancelled child is still being stopped"
+            "the failure wakes the parent even while the cancelled child is still being stopped"
         );
-        assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+        assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
         stopped.notify_one();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {

@@ -1008,13 +1008,14 @@ async fn compose_two_children(
     composition
 }
 
-/// F-07: one hanging worker must not stop another exited worker from being fenced.
-/// F-08: the failed child must not wake the root while its sibling is still executing.
+/// #136 A-01 / F-07 / F-08: one hanging worker must not stop another exited worker from
+/// being fenced; the failed child wakes the root at once, the brain turn runs while the
+/// sibling is live, and the root re-parks with the first park's deadline.
 #[tokio::test]
-async fn f07_f08_failed_worker_is_fenced_but_does_not_wake_a_root_with_a_running_sibling() {
+async fn f07_f08_failed_worker_wakes_the_root_which_reparks_with_a_running_sibling() {
     let fx = fixture(two_child_replies()).await;
     let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
-    let composition = compose_two_children(&fx, launcher).await;
+    let composition = compose_two_children(&fx, launcher.clone()).await;
     let cancellation = CancellationToken::new();
     let mut run = std::pin::pin!(run_root(
         &composition,
@@ -1022,22 +1023,45 @@ async fn f07_f08_failed_worker_is_fenced_but_does_not_wake_a_root_with_a_running
         "locate sample_total",
         cancellation.clone(),
     ));
-    let parked = async {
+    let first_deadline = async {
+        loop {
+            if let Some(root) = root_id(&fx).await {
+                let deadline: i64 = scalar_of(
+                    &fx,
+                    "SELECT deadline_millis FROM parent_waits WHERE parent_task_id = ?",
+                    &root,
+                )
+                .await;
+                if deadline > 0 {
+                    break deadline;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let re_parked = async {
         loop {
             if let Some(state) = two_child_state(&fx).await
                 && state.failed_inbox == 1
                 && state.root_status == TaskStatus::WaitingChildren
+                && scalar_of(
+                    &fx,
+                    "SELECT COUNT(*) FROM parent_wakes WHERE parent_task_id = ?",
+                    &state.root,
+                )
+                .await
+                    == 1
             {
                 break state;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let deadline = tokio::time::sleep(Duration::from_secs(3));
-    let state = tokio::select! {
+    let (first_deadline, state) = tokio::select! {
         outcome = &mut run => panic!("the run must stay parked while a worker hangs: {outcome:?}"),
-        state = parked => state,
-        () = deadline => panic!("the failed worker was not recorded while the root stayed parked"),
+        both = async { tokio::join!(first_deadline, re_parked) } => both,
+        () = tokio::time::sleep(Duration::from_secs(3)) =>
+            panic!("the failed worker did not wake the root while its sibling hangs"),
     };
     let failed = &state.children[1];
     assert_eq!(status(&fx, failed).await, TaskStatus::Failed);
@@ -1057,6 +1081,26 @@ async fn f07_f08_failed_worker_is_fenced_but_does_not_wake_a_root_with_a_running
         "the hanging sibling keeps its executing dispatch"
     );
     assert_eq!(state.completed_inbox, 0);
+    let re_parked_deadline: i64 = scalar_of(
+        &fx,
+        "SELECT deadline_millis FROM parent_waits WHERE parent_task_id = ?",
+        &state.root,
+    )
+    .await;
+    assert_eq!(
+        re_parked_deadline, first_deadline,
+        "the re-park kept the first park's deadline"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM attempts WHERE task_id = ? AND ended_at IS NOT NULL",
+            &state.root
+        )
+        .await,
+        2,
+        "the first turn and the failure-woken turn have both ended"
+    );
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
     assert!(
@@ -1065,7 +1109,8 @@ async fn f07_f08_failed_worker_is_fenced_but_does_not_wake_a_root_with_a_running
     );
 }
 
-/// F-08: once the last sibling settles, the root wakes, reads both results and completes.
+/// #136 A-15 / F-08: a completed child does not wake the root while its sibling is live;
+/// once the last sibling settles, the root wakes once more, reads both results and completes.
 #[tokio::test]
 async fn f08_root_wakes_when_the_last_sibling_completes_after_a_failure() {
     let fx = fixture(two_child_replies()).await;
@@ -1077,11 +1122,18 @@ async fn f08_root_wakes_when_the_last_sibling_completes_after_a_failure() {
         "locate sample_total",
         CancellationToken::new(),
     ));
-    let both_terminal = async {
+    let re_parked = async {
         loop {
             if let Some(state) = two_child_state(&fx).await
                 && status(&fx, &state.children[1]).await == TaskStatus::Failed
                 && state.root_status == TaskStatus::WaitingChildren
+                && scalar_of(
+                    &fx,
+                    "SELECT COUNT(*) FROM parent_wakes WHERE parent_task_id = ?",
+                    &state.root,
+                )
+                .await
+                    == 1
             {
                 launcher.release_hanging(true);
                 break state;
@@ -1090,13 +1142,14 @@ async fn f08_root_wakes_when_the_last_sibling_completes_after_a_failure() {
         }
     };
     let state = tokio::select! {
-        outcome = &mut run => panic!("the root woke before the hanging sibling settled: {outcome:?}"),
-        state = both_terminal => state,
-        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("the failed child was not recorded"),
+        outcome = &mut run => panic!("the root must re-park before the sibling settles: {outcome:?}"),
+        state = re_parked => state,
+        () = tokio::time::sleep(Duration::from_secs(3)) =>
+            panic!("the failed child did not wake the root once and re-park it"),
     };
     let outcome = tokio::time::timeout(Duration::from_secs(3), run)
         .await
-        .expect("the released sibling completes and wakes the root");
+        .expect("the released sibling completes and wakes the root again");
     let RunOutcome::Completed { summary, task_id } = outcome.expect("run") else {
         panic!("the root completes after every child is terminal");
     };
@@ -1121,8 +1174,21 @@ async fn f08_root_wakes_when_the_last_sibling_completes_after_a_failure() {
         .await,
         1
     );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM parent_wakes WHERE parent_task_id = ?",
+            &state.root,
+        )
+        .await,
+        2,
+        "one wake for the failure, one for the completed sibling"
+    );
 }
-/// F-08: two failures are both recorded before the root wakes.
+
+/// #136 A-02: the first failure wakes the root while its sibling is live; the brain turn
+/// runs and the root re-parks; the second failure wakes it again and the same call
+/// completes with both results and exactly one root Task.
 #[tokio::test]
 async fn f08_root_wakes_when_every_sibling_failed() {
     let fx = fixture(two_child_replies()).await;
@@ -1134,11 +1200,18 @@ async fn f08_root_wakes_when_every_sibling_failed() {
         "locate sample_total",
         CancellationToken::new(),
     ));
-    let first_failure = async {
+    let re_parked = async {
         loop {
             if let Some(state) = two_child_state(&fx).await
                 && state.failed_inbox == 1
                 && state.root_status == TaskStatus::WaitingChildren
+                && scalar_of(
+                    &fx,
+                    "SELECT COUNT(*) FROM parent_wakes WHERE parent_task_id = ?",
+                    &state.root,
+                )
+                .await
+                    == 1
             {
                 break state;
             }
@@ -1146,22 +1219,41 @@ async fn f08_root_wakes_when_every_sibling_failed() {
         }
     };
     let state = tokio::select! {
-        outcome = &mut run => panic!("the root woke before the second failure: {outcome:?}"),
-        state = first_failure => state,
-        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("the first failure was not recorded"),
+        outcome = &mut run => panic!("the root must re-park before the second failure: {outcome:?}"),
+        state = re_parked => state,
+        () = tokio::time::sleep(Duration::from_secs(3)) =>
+            panic!("the first failure did not wake the root and re-park it"),
     };
-    assert_eq!(state.root_status, TaskStatus::WaitingChildren);
     assert_eq!(status(&fx, &state.children[1]).await, TaskStatus::Failed);
     launcher.release_hanging(false);
     let outcome = tokio::time::timeout(Duration::from_secs(3), run)
         .await
-        .expect("the second failure wakes the root");
+        .expect("the second failure wakes the re-parked root");
     let RunOutcome::Completed { summary, task_id } = outcome.expect("run") else {
         panic!("the root completes after every child is terminal");
     };
     assert_eq!(task_id.as_str(), state.root);
     assert_eq!(summary, "two children summarized");
     assert_eq!(status(&fx, &state.children[0]).await, TaskStatus::Failed);
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM parent_wakes WHERE parent_task_id = ?",
+            &state.root,
+        )
+        .await,
+        2,
+        "one wake per parked Attempt: two wakes for two failures"
+    );
+    assert_eq!(
+        scalar(
+            &fx,
+            "SELECT COUNT(*) FROM tasks WHERE id IN (SELECT parent_task_id FROM subtasks)",
+        )
+        .await,
+        1,
+        "exactly one root Task across the whole run"
+    );
     assert_eq!(
         scalar_of(
             &fx,

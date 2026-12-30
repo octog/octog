@@ -335,8 +335,11 @@ pub struct InboxEntry {
 pub enum InboxKind {
     /// Child completed.
     Completed,
-    /// Child failed.
+    /// Child failed. Wakes a parked parent at once (RFC §2.1 row 2).
     Failed,
+    /// Child was cancelled. Recorded at once, but wakes the parent only once every
+    /// descendant is terminal, like `Completed`.
+    Cancelled,
     /// Child needs a human; does not wake the parent.
     NeedsHumanCheck,
     /// Recovery or orchestration notice (for example a crashed dispatch).
@@ -349,6 +352,7 @@ impl InboxKind {
         match self {
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
             Self::NeedsHumanCheck => "needs_human_check",
             Self::Notice => "notice",
         }
@@ -359,6 +363,7 @@ impl InboxKind {
         [
             Self::Completed,
             Self::Failed,
+            Self::Cancelled,
             Self::NeedsHumanCheck,
             Self::Notice,
         ]
@@ -367,10 +372,15 @@ impl InboxKind {
     }
 
     /// Whether this entry wakes a parked parent. `NeedsHumanCheck` and `Notice` do not.
-    /// A waking kind still wakes only once every descendant is terminal: a failure is
-    /// recorded at once but never resumes the parent while a sibling worker is live.
+    /// `Failed` wakes at once, even while a sibling worker is live (RFC §2.1 row 2);
+    /// `Completed` and `Cancelled` wake only once every descendant is terminal (row 4).
     pub const fn wakes_parent(self) -> bool {
         matches!(self, Self::Completed | Self::Failed)
+    }
+
+    /// Whether this entry wakes the parent without waiting for the other descendants.
+    pub const fn wakes_immediately(self) -> bool {
+        matches!(self, Self::Failed)
     }
 }
 

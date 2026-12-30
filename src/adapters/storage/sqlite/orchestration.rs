@@ -1101,14 +1101,15 @@ impl SqliteAgentInbox {
 
         // A retry must neither lose a wake after a failed Outbox write nor wake a later
         // attempt with an old failure. Only a newly inserted entry can trigger a wake.
-        // A failed child does not wake the parent early: the entry is persisted at once,
-        // but the parent resumes only once every descendant is terminal, so sibling
-        // workers keep their exit observers until they have reported (#128).
+        // A failed child wakes the parent at once (RFC §2.1 row 2); the run path re-parks
+        // it after the brain turn while sibling workers are still live (#136). Every other
+        // waking kind waits until every descendant is terminal (row 4).
         let parent = &delivery.parent_task_id;
         let mut woken = false;
         if allow_wake
             && delivery.kind.wakes_parent()
-            && !has_pending_descendants(&mut tx, parent).await?
+            && (delivery.kind.wakes_immediately()
+                || !has_pending_descendants(&mut tx, parent).await?)
         {
             let attempt = sqlx::query_scalar::<_, String>(
                 "SELECT w.parent_attempt_id FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id
@@ -1387,7 +1388,7 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
         let settled = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM agent_inbox
              WHERE parent_task_id = ? AND consumed_at_millis IS NULL
-               AND kind IN ('completed','failed'))",
+               AND kind IN ('completed','failed','cancelled'))",
         )
         .bind(parent_task_id.as_str())
         .fetch_one(&mut *tx)

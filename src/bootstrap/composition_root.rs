@@ -1408,7 +1408,7 @@ pub async fn run_root(
         let resumed = orchestration
             .open_root_attempt(&root.task_id, &snapshot_hash)
             .await?;
-        return summary_turn(
+        return match summary_turn(
             &orchestration,
             &orchestrator,
             &root,
@@ -1419,41 +1419,22 @@ pub async fn run_root(
             snapshot_hash,
             cancellation,
         )
-        .await;
-    }
-    let parked = orchestration.park_root(&root).await?;
-    if parked != ParkOutcome::Parked {
-        // The root did not park (a child already moved it, or it is no longer `Running`):
-        // never wait on it.
-        let status = orchestration
-            .await_wake(&root, cancellation.clone())
-            .await?;
-        return finish_unparked(&orchestration, &root, status).await;
-    }
-    // Close the park / completion race: a child that finished before the park delivered
-    // its entry to a `Running` root and so never woke it.
-    if orchestration.reconcile_wake(&root).await? == WakeOutcome::Woken {
-        let resumed = orchestration
-            .rewake_root(&root.task_id, &snapshot_hash)
-            .await?;
-        return summary_turn(
-            &orchestration,
-            &orchestrator,
-            &root,
-            resumed,
-            &mount,
-            goal,
-            options,
-            snapshot_hash,
-            cancellation,
-        )
-        .await;
+        .await?
+        {
+            // No live child was left, so the turn cannot end with pending descendants.
+            TurnOutcome::Finished(outcome) => Ok(outcome),
+            TurnOutcome::StillWaiting(_) => Err(StorageError::Corrupt {
+                reason: "root has pending descendants after every child launch failed".to_string(),
+            }),
+        };
     }
     // Observe real worker exits and turn them into fenced child completions. The
     // observers are released (not cancelled) when the run ends, so a worker that is
     // still live after a timeout or a cancellation keeps its completion path: when it
     // later exits, the detached observer still performs the fenced `complete_child`
     // instead of leaving an `Executing` dispatch for restart reconciliation (#128).
+    // They are created once for the invocation and survive every wake / re-park cycle
+    // (#136 A-14): a wake never cancels a live observer and a re-park never duplicates one.
     let workers = Arc::new(workers);
     let observers: Vec<_> = workers
         .iter()
@@ -1474,36 +1455,82 @@ pub async fn run_root(
             })
         })
         .collect();
-    let status = orchestration
-        .await_wake(&root, cancellation.clone())
-        .await?;
-    if status != TaskStatus::Queued {
-        // A timeout leaves live workers behind: their detached observers keep running
-        // and reconcile each exit. A run cancellation stops them through the child token.
-        drop(observers);
-        return finish_unparked(&orchestration, &root, status).await;
+    // One invocation owns the root until a terminal status, the wait deadline or
+    // cancellation (#136). A child failure wakes the root at once (RFC §2.1 row 2); when
+    // the resumed brain turn ends with live descendants the root re-parks with its
+    // original deadline and the same loop keeps waiting. Every park, first or repeated,
+    // is followed by `reconcile_wake` so a notification delivered while the root was
+    // `Running` is never lost (A-04).
+    let mut parked = orchestration.park_root(&root).await?;
+    loop {
+        if parked != ParkOutcome::Parked {
+            // The root did not park (a child already moved it, or it is no longer
+            // `Running`): never wait on it.
+            let status = orchestration
+                .await_wake(&root, cancellation.clone())
+                .await?;
+            drop(observers);
+            return finish_unparked(&orchestration, &root, status).await;
+        }
+        // Close the park / completion race: a child that finished before the park
+        // delivered its entry to a `Running` root and so never woke it.
+        let woken = orchestration.reconcile_wake(&root).await? == WakeOutcome::Woken;
+        if !woken {
+            let status = orchestration
+                .await_wake(&root, cancellation.clone())
+                .await?;
+            if status != TaskStatus::Queued {
+                // A timeout leaves live workers behind: their detached observers keep
+                // running and reconcile each exit. A run cancellation stops them through
+                // the child token.
+                drop(observers);
+                return finish_unparked(&orchestration, &root, status).await;
+            }
+        }
+        let resumed = orchestration
+            .rewake_root(&root.task_id, &snapshot_hash)
+            .await?;
+        match summary_turn(
+            &orchestration,
+            &orchestrator,
+            &root,
+            resumed,
+            &mount,
+            goal,
+            options.clone(),
+            snapshot_hash.clone(),
+            cancellation.clone(),
+        )
+        .await?
+        {
+            TurnOutcome::Finished(outcome) => {
+                drop(observers);
+                return Ok(outcome);
+            }
+            TurnOutcome::StillWaiting(resumed) => {
+                // Descendants are still live: re-park with the persisted deadline, never
+                // `now + ask_timeout` (A-09). `ParkOutcome::Parked` is the only accepted
+                // result; anything else falls to the next iteration's not-parked branch.
+                parked = orchestration.repark_root(&resumed).await?;
+            }
+        }
     }
-    // Every descendant is terminal: every observer has already settled.
-    drop(observers);
-    let resumed = orchestration
-        .rewake_root(&root.task_id, &snapshot_hash)
-        .await?;
-    summary_turn(
-        &orchestration,
-        &orchestrator,
-        &root,
-        resumed,
-        &mount,
-        goal,
-        options,
-        snapshot_hash,
-        cancellation,
-    )
-    .await
 }
 
-/// Runs the summary turn on `resumed` and completes the root, or fails the root when the
-/// turn errors.
+/// What a resumed brain turn leaves behind.
+enum TurnOutcome {
+    /// The root reached a terminal status, the wait deadline, or a parked-for-audit stop;
+    /// carry the `RunOutcome` to the caller.
+    Finished(RunOutcome),
+    /// The turn ended while descendants are still non-terminal: the identity of the
+    /// Attempt that ran it, for the caller to re-park under the persisted deadline.
+    StillWaiting(crate::runtime::orchestration::ToolExecutionIdentity),
+}
+
+/// Runs the summary turn on `resumed`. When every descendant is terminal it completes
+/// the root; while any descendant is still live it returns `StillWaiting` instead of
+/// attempting a terminal transition, so the ledger guard is never asked to arbitrate a
+/// race the run path can settle itself (#136).
 #[allow(clippy::too_many_arguments)]
 async fn summary_turn(
     orchestration: &Arc<RunOrchestration>,
@@ -1515,7 +1542,7 @@ async fn summary_turn(
     options: SessionOptions,
     snapshot_hash: String,
     cancellation: tokio_util::sync::CancellationToken,
-) -> Result<RunOutcome, StorageError> {
+) -> Result<TurnOutcome, StorageError> {
     mount.admit_attempt(&resumed.attempt_id);
     let second = orchestrator
         .run_turn(
@@ -1531,7 +1558,7 @@ async fn summary_turn(
         .await;
     mount.end_attempt(&resumed.attempt_id);
     if let Some(parked) = park_if_audit_unsettled(orchestration, mount, root).await? {
-        return Ok(parked);
+        return Ok(TurnOutcome::Finished(parked));
     }
     let summary = match second.output {
         Ok(summary) => summary,
@@ -1540,17 +1567,20 @@ async fn summary_turn(
             orchestration
                 .fail_root(&root.task_id, &error_class(&error))
                 .await?;
-            return Ok(RunOutcome::Failed {
+            return Ok(TurnOutcome::Finished(RunOutcome::Failed {
                 task_id: Some(root.task_id.clone()),
                 reason,
-            });
+            }));
         }
     };
+    if orchestration.has_pending_descendants(&root.task_id).await? {
+        return Ok(TurnOutcome::StillWaiting(resumed));
+    }
     orchestration.complete_root(&root.task_id, &summary).await?;
-    Ok(RunOutcome::Completed {
+    Ok(TurnOutcome::Finished(RunOutcome::Completed {
         task_id: root.task_id.clone(),
         summary,
-    })
+    }))
 }
 
 /// The production `SubTaskOrchestrator` type the run path drives.

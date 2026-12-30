@@ -713,6 +713,101 @@ async fn c12_inbox_delivery_is_idempotent() {
     );
 }
 
+/// #136 (RFC section 2.1 rows 2 and 4): a failed child wakes a parked parent at once while
+/// a sibling is live; a completed or cancelled child does not; a duplicate failed delivery
+/// never wakes twice.
+#[tokio::test]
+async fn c12_failed_child_wakes_a_parked_parent_with_a_live_sibling() {
+    let (pool, _temp) = pool().await;
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    let waits = SqliteParentWaitRepository::new(pool.clone());
+    let subtasks = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    for title in ["live", "done"] {
+        subtasks
+            .create_child(CreateChildRequest {
+                lineage: lineage(&format!("child-{title}"), "parent", "att", title, "acp:pi"),
+                quota_limit: 6,
+                timestamp_millis: 1,
+            })
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='child-live'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        waits
+            .park(
+                ParentWait {
+                    parent_task_id: TaskId::new("parent"),
+                    parent_attempt_id: AttemptId::new("att"),
+                    deadline_millis: 5_000,
+                },
+                10,
+            )
+            .await
+            .unwrap(),
+        ParkOutcome::Parked
+    );
+    let delivery = |kind: InboxKind| InboxDelivery {
+        parent_task_id: TaskId::new("parent"),
+        key: format!("child-done-{}", kind.as_str()),
+        child_task_id: TaskId::new("child-done"),
+        kind,
+        timestamp_millis: 20,
+    };
+
+    for non_waking in [InboxKind::Completed, InboxKind::Cancelled] {
+        sqlx::query("UPDATE tasks SET status='waiting_children' WHERE id='parent'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !inbox.deliver_and_wake(delivery(non_waking)).await.unwrap(),
+            "{non_waking:?} with a live sibling must not wake the parent"
+        );
+        assert_eq!(status(&pool, "parent").await, "waiting_children");
+    }
+
+    sqlx::query("UPDATE tasks SET status='waiting_children' WHERE id='parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM parent_wakes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(wakes, 0, "no wake was recorded for the non-waking kinds");
+    assert!(
+        inbox
+            .deliver_and_wake(delivery(InboxKind::Failed))
+            .await
+            .unwrap(),
+        "a failure wakes the parent while its sibling is live"
+    );
+    assert_eq!(status(&pool, "parent").await, "queued");
+    sqlx::query("UPDATE tasks SET status='waiting_children' WHERE id='parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !inbox
+            .deliver_and_wake(delivery(InboxKind::Failed))
+            .await
+            .unwrap(),
+        "a duplicate failed delivery is recorded once and never wakes twice"
+    );
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM agent_inbox WHERE parent_task_id='parent' ORDER BY kind",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kinds, ["cancelled", "completed", "failed"]);
+}
+
 /// C-20: every orchestration write of one parent gets a monotonic sequence; inbox reads
 /// observe a prefix (a completion never appears without its child creation).
 #[tokio::test]
