@@ -2105,6 +2105,7 @@ lines.on('line', async line => {
             note('servers:' + servers.map(server => server.name).join(','));
             const server = servers[0];
             if (!server) { note('no-server'); return send({id, error:{code:-32602, message:'no mcpServers'}}); }
+            if (scenario === 'new-timeout') { note('silent:new'); return; }
             startRelay(server);
             if (scenario !== 'relay-exits') { handshake(); }
             return send({id, result:{sessionId}});
@@ -2339,6 +2340,82 @@ lines.on('line', async line => {
         harness.mount.shutdown().await;
     }
 
+    /// Regression for the handshake-failure teardown: `session/new` times out after Phase A
+    /// registered the mount. The session is refused and the mount is fully torn down
+    /// (`Revoked`, bridge dir removed, token revoked): a session that is never handed out
+    /// leaves nothing behind.
+    #[tokio::test]
+    async fn m23_session_new_timeout_tears_the_mount_down() {
+        use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig, preset};
+        use octog::contracts::ports::{ExecutionEnginePort, SessionOptions, SessionRole};
+        use octog::kernel::permission::DenyAllTools;
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(5)).await;
+        let scope = Arc::new(ToolExecutionScope::new(
+            TaskId::new("run.d"),
+            AttemptId::new("run.d.a1"),
+            SessionId::new(""),
+            Track::Chat,
+            ".".to_owned(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ));
+        harness.mount.admit_attempt(&scope.attempt_id);
+        let log = harness.log.display().to_string();
+        let engine = AcpEngine::new(
+            preset::CLAUDE_CODE.engine_id,
+            AcpEngineConfig::new("node", harness.root.path())
+                .args(["-e", BRIDGE, "new-timeout", &log])
+                .handshake_timeout(Duration::from_millis(600)),
+            Arc::new(DenyAllTools),
+        )
+        .expect("engine")
+        .with_brain_mount(
+            harness.mount.clone() as Arc<dyn octog::adapters::engines::acp::BrainMountHooks>
+        );
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            workdir: harness.root.path().display().to_string(),
+            brain_tools: Some(octog::adapters::mcp::sys_tools::relay_mount(
+                std::path::Path::new("unbound"),
+                std::path::Path::new("/unbound"),
+            )),
+            ..SessionOptions::default()
+        };
+        let started = std::time::Instant::now();
+        let outcome = octog::kernel::policy_scope::with_tool_scope(scope, async {
+            engine
+                .create_session(options)
+                .await
+                .map(|session| session.session_id().to_owned())
+        })
+        .await;
+        assert!(
+            outcome.is_err(),
+            "the handshake timeout refuses the session"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded by the handshake timeout"
+        );
+        assert_eq!(harness.mount.table.len(), 1, "Phase A ran");
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "the mount is revoked on a handshake timeout"
+        );
+        assert!(has_event(&harness, "mount-revoked"), "teardown ran");
+        let left: Vec<_> = std::fs::read_dir(harness.root.path().join("brain-mounts"))
+            .expect("bridge root")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert!(left.is_empty(), "no bridge dir is left behind: {left:?}");
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.mount.shutdown().await;
+    }
+
     /// M-23: `session/new` succeeds, the mount fails to initialise (relay exits), and the
     /// bridge-dir cleanup is made to fail (the dir is replaced by a file before teardown
     /// reaches it). The session handle is never handed out, no prompt is sent, the mount is
@@ -2503,12 +2580,14 @@ lines.on('line', async line => {
 
     /// A hook barrier: blocks the governed task at `point` until released (std channel, the
     /// hook runs on the blocking pool), and signals when the task has entered the hook.
+    #[cfg(feature = "test-seams")]
     struct Seam {
         entered: Arc<tokio::sync::Notify>,
         release: Option<std::sync::mpsc::Sender<()>>,
         _registration: octog::runtime::tool_ledger::HookRegistration,
     }
 
+    #[cfg(feature = "test-seams")]
     impl Seam {
         fn release(&mut self) {
             if let Some(release) = self.release.take() {
@@ -2548,7 +2627,7 @@ lines.on('line', async line => {
     /// `Deny` before the audit write -> no operation row, the audit row commits before
     /// `revoke()` returns; (ii-D) denying with a forced audit failure -> `audit_unsettled`,
     /// `revoke()` returns `RevokeIncomplete` without hanging, never `Ok`.
-    #[cfg_attr(not(feature = "test-seams"), ignore)]
+    #[cfg(feature = "test-seams")]
     #[tokio::test]
     #[allow(
         clippy::await_holding_lock,
@@ -2734,9 +2813,9 @@ lines.on('line', async line => {
             let ledger = Arc::new(MemoryLedger::default());
             let upstream = Arc::new(CountingUpstream::default());
             let sink_calls = Arc::new(AtomicUsize::new(0));
-            let sink: octog::runtime::tool_ledger::AuditSink = {
+            let executor: Arc<dyn AdmissionAwareToolExecutor> = {
                 let sink_calls = Arc::clone(&sink_calls);
-                Arc::new(move |_row| {
+                let sink: octog::runtime::tool_ledger::AuditSink = Arc::new(move |_row| {
                     let calls = Arc::clone(&sink_calls);
                     Box::pin(async move {
                         calls.fetch_add(1, Ordering::SeqCst);
@@ -2744,16 +2823,16 @@ lines.on('line', async line => {
                             reason: "injected".to_string(),
                         })
                     })
-                })
+                });
+                Arc::new(
+                    octog::runtime::tool_ledger::LedgerBoundToolExecutor::new_with_audit_sink(
+                        Arc::new(DenyAll),
+                        ledger.clone(),
+                        upstream.clone() as Arc<dyn ToolExecutor>,
+                        sink,
+                    ),
+                )
             };
-            let executor: Arc<dyn AdmissionAwareToolExecutor> = Arc::new(
-                octog::runtime::tool_ledger::LedgerBoundToolExecutor::new_with_audit_sink(
-                    Arc::new(DenyAll),
-                    ledger.clone(),
-                    upstream.clone() as Arc<dyn ToolExecutor>,
-                    sink,
-                ),
-            );
             let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor).build();
             let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
                 handler,
@@ -2797,11 +2876,13 @@ lines.on('line', async line => {
     }
 
     /// Upstream that returns at once and counts calls (M-25 (iv)/(ii-D)).
+    #[cfg(feature = "test-seams")]
     #[derive(Default)]
     struct CountingUpstream {
         calls: AtomicUsize,
     }
 
+    #[cfg(feature = "test-seams")]
     #[async_trait]
     impl ToolExecutor for CountingUpstream {
         async fn execute(&self, _request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
