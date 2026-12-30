@@ -2378,6 +2378,103 @@ lines.on('line', async line => {
         harness.mount.shutdown().await;
     }
 
+    /// M-23: `session/new` succeeds, the mount fails to initialise (relay exits), and the
+    /// bridge-dir cleanup is made to fail (the dir is replaced by a file before teardown
+    /// reaches it). The session handle is never handed out, no prompt is sent, the mount is
+    /// `Revoked`, a later `tools/call` with the mount's token is refused, and a sanitized
+    /// `mount-cleanup-failed` event carries the mount id. (Token revoke and ACP close are
+    /// in-memory / bounded best-effort steps with no failure path in this composition; the
+    /// dir delete is the one cleanup step that can fail and is the one exercised.)
+    #[tokio::test]
+    async fn m23_mount_init_failure_with_failing_cleanup_stays_fail_closed() {
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(10)).await;
+        // Replace the bridge dir with a file the moment the mount is revoked, before the
+        // dir delete runs: the delete then fails and the failure must be recorded.
+        let root = Arc::new(harness.root.path().to_path_buf());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let sabotaged = Arc::new(Mutex::new(None::<String>));
+        let observer_root = Arc::clone(&root);
+        let observer_slot = Arc::clone(&sabotaged);
+        let observer = Arc::new(move |mount: &str, event: &str| {
+            events_sink
+                .lock()
+                .unwrap()
+                .push((mount.to_owned(), event.to_owned()));
+            if event != "mount-revoked" {
+                return;
+            }
+            let dir = observer_root.join("brain-mounts").join(mount);
+            let token = std::fs::read_to_string(dir.join("bridge.json"))
+                .ok()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                .and_then(|value| value["token"].as_str().map(str::to_owned));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::write(&dir, b"not a directory");
+            *observer_slot.lock().unwrap() = token;
+        });
+        // `BrainMount` is built with the observer, so rebuild the harness with it.
+        let mount = octog::adapters::mcp::sys_tools::BrainMount::start(
+            Arc::new(Mutex::new(ScopedTokenManager::new())),
+            spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+            (*root).clone().join("brain-mounts"),
+            std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
+            Some(observer),
+        )
+        .await
+        .expect("mount")
+        .with_manifest_wait(Duration::from_secs(10));
+        let harness = DriverHarness {
+            mount: Arc::new(mount),
+            events,
+            root: harness.root,
+            log: harness.log,
+        };
+        let outcome = create_brain_session(&harness, "relay-exits").await;
+        assert!(outcome.is_err(), "no session handle is handed out");
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(!transcript.contains("prompt:"), "no prompt is sent");
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "the mount is revoked"
+        );
+        assert!(has_event(&harness, "mount-revoked"));
+        let cleanup: Vec<_> = harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| event.starts_with("mount-cleanup-failed"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            cleanup
+                .iter()
+                .map(|(_, event)| event.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mount-cleanup-failed:bridge-dir-kept"],
+            "the failed cleanup step is recorded"
+        );
+        let (mount_id, _) = cleanup[0].clone();
+        assert!(!mount_id.is_empty(), "the event carries the mount id");
+        // A later `tools/call` with the mount's own token is refused: the binding is Revoked.
+        let token = sabotaged.lock().unwrap().clone().expect("token captured");
+        let mut client = Client::connect(harness.mount.local_address()).await;
+        let (id, frame) = client.frame(
+            "tools/call",
+            call("sys_session_get_info", serde_json::json!({})),
+            Some(&token),
+        );
+        client.send(frame).await;
+        let refused = client.response(id).await;
+        assert_eq!(text_of(&refused), "brain mount is not active");
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.mount.shutdown().await;
+    }
+
     /// M-03: the relay exits at once. `create_session` fails, no prompt is sent and the
     /// mount is revoked (teardown ran).
     #[tokio::test]

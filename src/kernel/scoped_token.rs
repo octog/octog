@@ -271,6 +271,23 @@ impl ScopedTokenManager {
         self.revoked.insert(token.clone(), ());
     }
 
+    /// Revokes the token whose SHA-256 (over the canonical JSON of its text) is `hash`;
+    /// teardown paths that hold only the hash (never the plaintext) use this. An unknown
+    /// hash is a no-op.
+    pub fn revoke_hash(&mut self, hash: &str) {
+        let token = self
+            .tokens
+            .iter()
+            .find(|(token, _)| {
+                crate::kernel::json_digest::canonical_sha256(&serde_json::json!(token.as_str()))
+                    == hash
+            })
+            .map(|(token, _)| token.clone());
+        if let Some(token) = token {
+            self.revoke(&token);
+        }
+    }
+
     /// Returns a token's issued binding without validating expiry or revocation.
     pub fn binding(&self, token: &ScopedTokenValue) -> Option<&ScopedToken> {
         self.tokens.get(token)

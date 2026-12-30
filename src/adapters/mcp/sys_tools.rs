@@ -767,6 +767,9 @@ pub struct BrainMount {
     observer: Option<MountObserver>,
     /// Bound on the Phase B wait for the bridge to list the manifest.
     manifest_wait: Duration,
+    /// Token hash of every registered mount, so teardown revokes the token without ever
+    /// holding the plaintext (the plaintext exists only in the bridge dir).
+    mount_tokens: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for BrainMount {
@@ -824,6 +827,7 @@ impl BrainMount {
             unsettled: std::sync::atomic::AtomicUsize::new(0),
             observer,
             manifest_wait: MANIFEST_WAIT,
+            mount_tokens: Mutex::new(HashMap::new()),
             server: Mutex::new(Some(server)),
         })
     }
@@ -932,6 +936,10 @@ impl BrainMountHooks for BrainMount {
         self.table
             .register(&hash, binding)
             .map_err(|_| Self::refuse("registration"))?;
+        self.mount_tokens
+            .lock()
+            .ok()
+            .map(|mut tokens| tokens.insert(mount_id.clone(), hash.clone()));
         let bridge_dir = self.bridge_root.join(&mount_id);
         let written = write_bridge_dir(
             &bridge_dir,
@@ -949,6 +957,10 @@ impl BrainMountHooks for BrainMount {
             if let Ok(mut tokens) = self.tokens.lock() {
                 tokens.revoke(&token);
             }
+            self.mount_tokens
+                .lock()
+                .ok()
+                .map(|mut tokens| tokens.remove(&mount_id));
             return Err(Self::refuse("bridge dir"));
         }
         Ok(MountedBrain {
@@ -994,6 +1006,21 @@ impl BrainMountHooks for BrainMount {
     async fn teardown(&self, mounted: &MountedBrain) {
         let outcome = self.table.revoke(&mounted.mount_id).await;
         self.emit(&mounted.mount_id, "mount-revoked");
+        // Token revoke: the manager holds the token; only the hash is kept here.
+        let token_hash = self
+            .mount_tokens
+            .lock()
+            .ok()
+            .and_then(|mut tokens| tokens.remove(&mounted.mount_id));
+        let revoked = token_hash
+            .zip(self.tokens.lock().ok())
+            .is_some_and(|(hash, mut tokens)| {
+                tokens.revoke_hash(&hash);
+                true
+            });
+        if !revoked {
+            self.emit(&mounted.mount_id, "mount-cleanup-failed:token-revoke");
+        }
         if let Some(outcome) = outcome.filter(|outcome| !outcome.complete()) {
             self.unsettled.fetch_add(
                 outcome.unsettled.len().max(1),
