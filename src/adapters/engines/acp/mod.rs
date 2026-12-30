@@ -99,6 +99,21 @@ fn report_handshake(slot: &HandshakeSlot, outcome: Result<Handshake, AgentError>
     }
 }
 
+/// Reports a failed handshake and, when Phase A already created a mount, tears it down
+/// first: a session that is never handed out must leave no binding, token or bridge dir
+/// behind (octog/octog#107 v1.2 §5.3 "teardown on every failure").
+async fn fail_handshake(state: &DriverState, slot: &HandshakeSlot, error: AgentError) {
+    let mounted = state
+        .mounted_brain
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let (Some(hooks), Some(mounted)) = (&state.brain_mount, mounted) {
+        hooks.teardown(&mounted).await;
+    }
+    report_handshake(slot, Err(error));
+}
+
 fn startup_failed(engine_id: &str, reason: String) -> AgentError {
     AgentError::Engine(EngineError::StartupFailed {
         engine: engine_id.to_string(),
@@ -810,22 +825,23 @@ async fn run_session(
                     "agent wrote to stderr before the handshake timed out; the text is withheld"
                 );
             }
-            report_handshake(
+            fail_handshake(
+                state,
                 ready,
-                Err(AgentError::Timeout {
+                AgentError::Timeout {
                     millis: millis(handshake),
-                }),
-            );
+                },
+            )
+            .await;
             return Ok(());
         }
         Ok(Err(_)) if state.config.is_isolated() => {
-            report_handshake(
+            fail_handshake(
+                state,
                 ready,
-                Err(startup_failed(
-                    engine_id,
-                    "bridge initialization failed".into(),
-                )),
-            );
+                startup_failed(engine_id, "bridge initialization failed".to_owned()),
+            )
+            .await;
             return Ok(());
         }
         Ok(Err(error)) => {
@@ -833,16 +849,18 @@ async fn run_session(
             // transport error, and the stderr size plus exit status explain why (spec §5
             // items 6 and 7).
             let early = agent.lock().await.early_exit_error(engine_id).await;
-            report_handshake(
+            fail_handshake(
+                state,
                 ready,
-                Err(startup_failed(
+                startup_failed(
                     engine_id,
                     format!(
                         "{}; initialize also failed: {error}",
-                        failure_reason(&early)
+                        failure_reason(&early),
                     ),
-                )),
-            );
+                ),
+            )
+            .await;
             return Ok(());
         }
         Ok(Ok(response)) => {
@@ -850,14 +868,14 @@ async fn run_session(
             auth_status = response.agent_capabilities.auth.status.is_some();
             if state.config.has_provider_key(engine_id) && engine_id == preset::CODEX.engine_id {
                 let Ok(request) = api_key_request(&response.auth_methods) else {
-                    report_handshake(ready, Err(needs_auth()));
+                    fail_handshake(state, ready, needs_auth()).await;
                     return Ok(());
                 };
                 if !matches!(
                     timeout(handshake, cx.send_request(request).block_task()).await,
                     Ok(Ok(_))
                 ) {
-                    report_handshake(ready, Err(needs_auth()));
+                    fail_handshake(state, ready, needs_auth()).await;
                     return Ok(());
                 }
             }
@@ -889,7 +907,7 @@ async fn run_session(
                             .expect("mount lock is not poisoned") = Some(mounted);
                     }
                     Err(error) => {
-                        report_handshake(ready, Err(error));
+                        fail_handshake(state, ready, error).await;
                         return Ok(());
                     }
                 }
@@ -910,7 +928,7 @@ async fn run_session(
                     (new_session, set_mode, launch_digest) = built;
                 }
                 Err(error) => {
-                    report_handshake(ready, Err(error));
+                    fail_handshake(state, ready, error).await;
                     return Ok(());
                 }
             }
@@ -920,12 +938,14 @@ async fn run_session(
     let new_session = timeout(handshake, cx.send_request(new_session).block_task()).await;
     let session_id = match new_session {
         Err(_) => {
-            report_handshake(
+            fail_handshake(
+                state,
                 ready,
-                Err(AgentError::Timeout {
+                AgentError::Timeout {
                     millis: millis(handshake),
-                }),
-            );
+                },
+            )
+            .await;
             return Ok(());
         }
         Ok(Err(error)) => {
@@ -938,15 +958,7 @@ async fn run_session(
                 }
                 _ => startup_failed(engine_id, "session creation failed".to_string()),
             };
-            let mounted = state
-                .mounted_brain
-                .lock()
-                .expect("mount lock is not poisoned")
-                .take();
-            if let (Some(hooks), Some(mounted)) = (&state.brain_mount, mounted) {
-                hooks.teardown(&mounted).await;
-            }
-            report_handshake(ready, Err(failure));
+            fail_handshake(state, ready, failure).await;
             return Ok(());
         }
         Ok(Ok(response)) => {
@@ -981,7 +993,7 @@ async fn run_session(
                             manifest = assembly::answered_manifest(answered.meta.as_ref())
                         }
                         Err(error) => {
-                            report_handshake(ready, Err(error));
+                            fail_handshake(state, ready, error).await;
                             return Ok(());
                         }
                     }
@@ -991,7 +1003,7 @@ async fn run_session(
                         })
                         .await
                     {
-                        report_handshake(ready, Err(error));
+                        fail_handshake(state, ready, error).await;
                         return Ok(());
                     }
                 }
@@ -1007,13 +1019,7 @@ async fn run_session(
                 if let (Some(hooks), Some(mounted)) = (&state.brain_mount, mounted)
                     && let Err(error) = hooks.phase_b(&mounted, &session_id).await
                 {
-                    hooks.teardown(&mounted).await;
-                    state
-                        .mounted_brain
-                        .lock()
-                        .expect("mount lock is not poisoned")
-                        .take();
-                    report_handshake(ready, Err(error));
+                    fail_handshake(state, ready, error).await;
                     return Ok(());
                 }
                 *state
