@@ -1104,17 +1104,28 @@ async fn f07_f08_failed_worker_wakes_the_root_which_reparks_with_a_running_sibli
         re_parked_deadline, first_deadline,
         "the re-park kept the first park's deadline"
     );
+    let attempts: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT id, ended_at FROM attempts WHERE task_id = ? ORDER BY started_at, id",
+    )
+    .bind(&state.root)
+    .fetch_all(&fx.pool)
+    .await
+    .expect("attempts");
+    let parked_attempt: Option<String> =
+        sqlx::query_scalar("SELECT parent_attempt_id FROM parent_waits WHERE parent_task_id = ?")
+            .bind(&state.root)
+            .fetch_optional(&fx.pool)
+            .await
+            .expect("parent wait");
+    let open: Vec<&str> = attempts
+        .iter()
+        .filter(|(_, ended)| ended.is_none())
+        .map(|(id, _)| id.as_str())
+        .collect();
     assert_eq!(
-        scalar_of(
-            &fx,
-            "SELECT COUNT(*) FROM attempts WHERE task_id = ? AND id = (
-                 SELECT parent_attempt_id FROM parent_waits WHERE parent_task_id = ?
-             ) AND ended_at IS NULL",
-            &state.root
-        )
-        .await,
-        1,
-        "the re-park is attributed to the open attempt of the failure-woken turn"
+        open,
+        vec![parked_attempt.as_deref().expect("the root is re-parked")],
+        "the re-park is attributed to the open attempt of the failure-woken turn; attempts: {attempts:?}"
     );
     assert_eq!(
         scalar_of(
