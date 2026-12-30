@@ -43,9 +43,6 @@ use crate::kernel::tool_registry::{BrainToolSpec, brain_tools};
 /// Server name the handler announces.
 const SERVER_NAME: &str = "octog-brain-tools";
 
-/// Request metadata key carrying the MCP request identity used for idempotent `tools/call`.
-const REQUEST_ID_META_KEY: &str = "io.octog/requestId";
-
 /// Fixed, sanitized refusal categories (never free text, paths or prompts).
 pub mod refusal {
     /// The presented token is absent, malformed, unknown or revoked.
@@ -382,6 +379,7 @@ impl BrainToolHandler {
             .get(MCP_AUTH_META_KEY)
             .and_then(serde_json::Value::as_str)?;
         let token = ScopedTokenValue::parse(raw)?;
+
         let hash = canonical_sha256(&serde_json::json!(token.as_str()));
         let binding = self.table.lookup(&hash)?;
         let mount_id = binding.lock().ok()?.mount_id.clone();
@@ -430,21 +428,15 @@ impl BrainToolHandler {
         MountEvent::Revoked
     }
 
-    async fn call_tool_impl(&self, request: CallToolRequestParams) -> CallToolResult {
-        let Some((mount_id, binding)) = self.binding_for(&request.meta.clone().unwrap_or_default())
-        else {
+    async fn call_tool_impl(
+        &self,
+        request: CallToolRequestParams,
+        meta: &rmcp::model::RequestMetaObject,
+        request_id: &str,
+    ) -> CallToolResult {
+        let Some((mount_id, binding)) = self.binding_for(meta) else {
             return error_text(refusal::AUTH);
         };
-        // Idempotency: a duplicate `tools/call` for the same MCP request id is answered from the
-        // recorded outcome and never re-executed. The id is read from the handler context by the
-        // `ServerHandler` adapter and carried on the params by this module.
-        let request_id = request
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get(REQUEST_ID_META_KEY))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
         let Some(state) = binding.lock().ok().map(|guard| guard.state()) else {
             return error_text(refusal::AUTH);
         };
@@ -459,16 +451,16 @@ impl BrainToolHandler {
         if !conforms(&tool.schema, &arguments) {
             return error_text(refusal::SCHEMA);
         }
+        // Idempotency: a duplicate `tools/call` for the same MCP request id is answered from the
+        // recorded outcome and never re-executed. The id is read from the handler context by the
+        // `ServerHandler` adapter.
         let key = (
             canonical_sha256(&serde_json::json!(
-                request
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get(MCP_AUTH_META_KEY))
+                meta.get(MCP_AUTH_META_KEY)
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
             )),
-            request_id.clone(),
+            request_id.to_owned(),
         );
         if !request_id.is_empty()
             && let Some(recorded) = self
@@ -500,7 +492,7 @@ impl BrainToolHandler {
         self.after_admission.run().await;
         let _ = mount_id;
         let call = ToolCallRequest {
-            call_id: request_id,
+            call_id: request_id.to_owned(),
             normalized_name: tool.name.clone(),
             arguments_json: serde_json::to_string(&arguments).unwrap_or_default(),
         };
@@ -596,14 +588,11 @@ impl ServerHandler for BrainToolHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
-        let mut request = request;
-        let mut meta = request.meta.take().unwrap_or_default();
-        meta.insert(
-            REQUEST_ID_META_KEY.to_owned(),
-            serde_json::Value::String(request_id_string(&context.id)),
-        );
-        request.meta = Some(meta);
-        Ok(self.call_tool_impl(request).await.into())
+        let request_id = request_id_string(&context.id);
+        Ok(self
+            .call_tool_impl(request, &context.meta, &request_id)
+            .await
+            .into())
     }
 }
 
@@ -722,7 +711,15 @@ fn tag_request(line: &str, token: &str) -> String {
     let Some(object) = value.as_object_mut() else {
         return line.to_owned();
     };
-    let meta = object
+    // `params._meta` is the only request-metadata location the pinned SDK reads; the
+    // relay never alters the JSON-RPC top level.
+    let params = object
+        .entry("params")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    let Some(params) = params.as_object_mut() else {
+        return line.to_owned();
+    };
+    let meta = params
         .entry("_meta")
         .or_insert_with(|| serde_json::Value::Object(Default::default()));
     if let Some(meta) = meta.as_object_mut() {
@@ -797,7 +794,8 @@ mod tests {
     fn relay_tags_requests_only_and_leaves_responses_untouched() {
         let tagged = tag_request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, "tok");
         let value: serde_json::Value = serde_json::from_str(&tagged).unwrap();
-        assert_eq!(value["_meta"][MCP_AUTH_META_KEY], "tok");
+        assert_eq!(value["params"]["_meta"][MCP_AUTH_META_KEY], "tok");
+        assert!(value.get("_meta").is_none());
         let response = tag_request(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, "tok");
         assert!(!response.contains("tok"));
         let notification = tag_request(
@@ -811,6 +809,6 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&meta_kept).unwrap();
         assert_eq!(value["params"]["_meta"]["progressToken"], 1);
-        assert_eq!(value["_meta"][MCP_AUTH_META_KEY], "tok");
+        assert_eq!(value["params"]["_meta"][MCP_AUTH_META_KEY], "tok");
     }
 }

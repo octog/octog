@@ -1400,6 +1400,12 @@ mod brain_mount {
         ) -> (u64, String) {
             self.next_id += 1;
             let mut params = params;
+            // Request metadata travels in `params._meta` (the only place the pinned SDK
+            // reads it from); it carries the token (added by the real relay) and the inline
+            // lifecycle fields the SDK requires on requests sent before `initialize`.
+            params["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+                serde_json::Value::String("2025-06-18".to_owned());
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({});
             if let Some(token) = token {
                 params["_meta"][MCP_AUTH_META_KEY] = serde_json::Value::String(token.to_owned());
             }
@@ -2076,15 +2082,22 @@ mod brain_mount {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         #[cfg(feature = "test-seams")]
         let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        // Signals once the hook is entered, i.e. admission has registered the call in flight.
+        #[cfg(feature = "test-seams")]
+        let entered = Arc::new(tokio::sync::Notify::new());
         #[cfg(feature = "test-seams")]
         let registration = handler
             .after_admission()
-            .register(Arc::new(move || {
-                let receiver = release_rx.lock().unwrap().take();
-                if let Some(receiver) = receiver {
-                    let _ = receiver.recv();
-                }
-            }))
+            .register({
+                let entered = Arc::clone(&entered);
+                Arc::new(move || {
+                    entered.notify_one();
+                    let receiver = release_rx.lock().unwrap().take();
+                    if let Some(receiver) = receiver {
+                        let _ = receiver.recv();
+                    }
+                })
+            })
             .expect("slot free");
         let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
             handler.clone(),
@@ -2095,6 +2108,10 @@ mod brain_mount {
         let mut client = Client::connect(server.local_address).await;
         let id = fire_call(&mut client, mounted.token.as_str(), "sys_session_get_info").await;
         // The hook blocks after admission; revoke now runs and must wait for the call.
+        #[cfg(feature = "test-seams")]
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("admission hook never entered");
         let revoke = tokio::spawn({
             let table = Arc::clone(&table);
             let mount_id = mounted.mount_id.clone();
