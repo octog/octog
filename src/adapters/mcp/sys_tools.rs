@@ -645,7 +645,7 @@ impl OutcomeRecords {
     /// weight that would hold capacity for good): teardown already dropped the reservation's
     /// sender, so a duplicate waiting on it sees the channel closed and is answered
     /// `NOT_ACTIVE`, never the revoked token's outcome.
-    pub async fn record(&self, key: &(String, String), result: CallToolResult) -> bool {
+    async fn record(&self, key: &(String, String), result: CallToolResult) -> bool {
         let mut state = self.state.lock().await;
         if state.forgotten.contains(&key.0) {
             state.entries.remove(key);
@@ -663,6 +663,13 @@ impl OutcomeRecords {
         true
     }
 
+    /// Settles `key` as if its call had ended with `result` (tests of the record set only).
+    #[cfg(feature = "test-seams")]
+    pub async fn record_for_test(&self, key: &(String, String), result: CallToolResult) -> bool {
+        self.record(key, result).await
+    }
+
+    #[cfg(feature = "test-seams")]
     /// A record set bounded to `capacity` entries (the default is
     /// [`RECORDED_OUTCOMES_CAP`]).
     pub fn with_capacity(capacity: usize) -> Self {
@@ -672,6 +679,7 @@ impl OutcomeRecords {
         }
     }
 
+    #[cfg(feature = "test-seams")]
     /// Reserves `key` without exposing the watch sender: the sender stays with the record
     /// set, the caller gets a receiver to observe the settlement. For tests of the record
     /// set only; the handler reserves through the private [`Self::reserve`].
@@ -698,6 +706,7 @@ impl OutcomeRecords {
         }
     }
 
+    #[cfg(feature = "test-seams")]
     /// What [`Self::reserve`] would decide for `key` right now, without reserving it: a
     /// side-effect-free probe for tests of the record set.
     pub async fn probe_reserve(&self, key: &(String, String)) -> ReserveVerdict {
@@ -715,6 +724,7 @@ impl OutcomeRecords {
         }
     }
 
+    #[cfg(feature = "test-seams")]
     /// The settled outcome recorded for `key`, if any (a running reservation is `None`).
     pub async fn recorded_outcome(&self, key: &(String, String)) -> Option<CallToolResult> {
         match self.state.lock().await.entries.get(key) {
@@ -723,6 +733,7 @@ impl OutcomeRecords {
         }
     }
 
+    #[cfg(feature = "test-seams")]
     /// Whether `key` holds a record or a running reservation.
     pub async fn holds(&self, key: &(String, String)) -> bool {
         self.state.lock().await.entries.contains_key(key)
@@ -742,6 +753,7 @@ impl OutcomeRecords {
     }
 }
 
+#[cfg(feature = "test-seams")]
 /// What [`OutcomeRecords::reserve`] decided for a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveVerdict {

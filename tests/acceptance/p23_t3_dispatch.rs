@@ -1907,6 +1907,7 @@ mod brain_mount {
     /// M-19 (settled on every exit): a reserved id whose binding is no longer live is answered
     /// `ATTEMPT_ENDED` from its record on the retry, and never holds the set's capacity as a
     /// running reservation.
+    #[cfg(feature = "test-seams")]
     #[tokio::test]
     async fn m19d_ended_attempt_call_settles_its_reservation() {
         let table = Arc::new(BrainBindingTable::new());
@@ -1958,6 +1959,7 @@ mod brain_mount {
     /// M-19 (late settlement): teardown forgets a token while its call is still settling; the
     /// late settlement writes no record back and leaves no running entry behind, so the next
     /// token of the same set still has its capacity.
+    #[cfg(feature = "test-seams")]
     #[tokio::test]
     async fn m19e_late_settlement_of_a_forgotten_token_writes_nothing_back() {
         use octog::adapters::mcp::sys_tools::{OutcomeRecords, ReserveVerdict};
@@ -1984,7 +1986,7 @@ mod brain_mount {
         );
         assert!(
             !outcomes
-                .record(&key, octog::adapters::mcp::sys_tools::call_text("late"))
+                .record_for_test(&key, octog::adapters::mcp::sys_tools::call_text("late"))
                 .await,
             "the late settlement was not recorded"
         );
