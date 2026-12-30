@@ -609,7 +609,7 @@ impl BrainBindingTable {
                     .expect("revoked tombstone lock is not poisoned")
                     .contains(token_hash)
                     .then(|| {
-                        Arc::new(Mutex::new(BrainSessionBinding::new(
+                        let mut binding = BrainSessionBinding::new(
                             "revoked".to_owned(),
                             TaskId::new("revoked"),
                             AttemptId::new("revoked.a"),
@@ -623,7 +623,9 @@ impl BrainBindingTable {
                                 None,
                                 CancellationToken::new(),
                             )),
-                        )))
+                        );
+                        binding.revoke();
+                        Arc::new(Mutex::new(binding))
                     })
             })
     }
@@ -753,30 +755,30 @@ impl BrainBindingTable {
             revoked.remove(&oldest);
         }
         revoked.insert(token_hash.clone());
-        if revoked_outcomes.len() >= REVOKED_BINDING_CAP
-            && let Some(oldest) = revoked_outcomes.keys().next().cloned()
-        {
-            revoked_outcomes.remove(&oldest);
-        }
-        revoked_outcomes.insert(
-            token_hash,
-            RevokeOutcome {
-                revoked: newly_revoked
-                    .then(|| mount_id.to_owned())
-                    .into_iter()
-                    .collect(),
-                unsettled: unsettled.clone(),
-            },
-        );
-        drop(revoked);
-        let _ = mount_cancellation;
-        Some(RevokeOutcome {
+        let outcome = RevokeOutcome {
             revoked: newly_revoked
                 .then(|| mount_id.to_owned())
                 .into_iter()
                 .collect(),
-            unsettled,
-        })
+            unsettled: unsettled.clone(),
+        };
+        match revoked_outcomes.get_mut(&token_hash) {
+            Some(existing) => {
+                existing.revoked.extend(outcome.revoked.clone());
+                existing.unsettled.extend(outcome.unsettled.clone());
+            }
+            None => {
+                if revoked_outcomes.len() >= REVOKED_BINDING_CAP
+                    && let Some(oldest) = revoked_outcomes.keys().next().cloned()
+                {
+                    revoked_outcomes.remove(&oldest);
+                }
+                revoked_outcomes.insert(token_hash, outcome.clone());
+            }
+        }
+        drop(revoked);
+        let _ = mount_cancellation;
+        Some(outcome)
     }
 
     /// Number of registered bindings, including revoked ones.
