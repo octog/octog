@@ -928,6 +928,45 @@ async fn c13_failure_delivered_while_running_wakes_the_re_parked_parent() {
         "a failure delivered while the parent was Running wakes it once parked"
     );
     assert_eq!(status(&pool, "parent").await, "queued");
+
+    // The resumed turn never reads its inbox and re-parks: the same failure is still
+    // unconsumed, but it already caused its wake and must not wake the re-park again.
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    seed_attempt(&pool, "parent", "att-3", false).await;
+    assert_eq!(
+        waits
+            .park(
+                ParentWait {
+                    parent_task_id: TaskId::new("parent"),
+                    parent_attempt_id: AttemptId::new("att-3"),
+                    deadline_millis: 5_000,
+                },
+                50,
+            )
+            .await
+            .unwrap(),
+        ParkOutcome::Parked
+    );
+    assert_eq!(
+        waits
+            .wake_settled(&TaskId::new("parent"), 51)
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked,
+        "an acknowledged failure does not wake a re-park"
+    );
+    assert_eq!(status(&pool, "parent").await, "waiting_children");
+    let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM parent_wakes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        wakes, 2,
+        "two failures, two wakes, none for the acknowledged re-park"
+    );
 }
 
 /// C-20: every orchestration write of one parent gets a monotonic sequence; inbox reads
