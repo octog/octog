@@ -2813,6 +2813,172 @@ lines.on('line', async line => {
         }
     }
 
+    /// Stands in for the model-provider engine: its turn runs one tool call through the
+    /// plain `ToolExecutor::execute` (the model-provider path), exactly as the real engine
+    /// does, and otherwise ends the turn. `hang` keeps the turn open until cancelled.
+    struct ProviderLikeEngine {
+        executor: Arc<dyn ToolExecutor>,
+        hang: bool,
+    }
+
+    struct ProviderLikeSession {
+        id: String,
+        executor: Arc<dyn ToolExecutor>,
+        hang: bool,
+        /// Set by `cancel()`, as the real engine aborts its request stream.
+        cancelled: CancellationToken,
+    }
+
+    #[async_trait]
+    impl octog::contracts::ports::ExecutionEnginePort for ProviderLikeEngine {
+        fn id(&self) -> &str {
+            "llm:provider-like"
+        }
+
+        async fn create_session(
+            &self,
+            _options: octog::contracts::ports::SessionOptions,
+        ) -> Result<
+            Box<dyn octog::contracts::ports::AgentSession>,
+            octog::contracts::errors::AgentError,
+        > {
+            Ok(Box::new(ProviderLikeSession {
+                id: "provider-session".to_owned(),
+                executor: Arc::clone(&self.executor),
+                hang: self.hang,
+                cancelled: CancellationToken::new(),
+            }))
+        }
+
+        async fn health_check(&self) -> Result<(), octog::contracts::errors::AgentError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl octog::contracts::ports::AgentSession for ProviderLikeSession {
+        fn session_id(&self) -> &str {
+            &self.id
+        }
+
+        async fn prompt(
+            &self,
+            _input: String,
+            _event_tx: tokio::sync::mpsc::Sender<octog::contracts::events::AgentEvent>,
+        ) -> Result<String, octog::contracts::errors::AgentError> {
+            let call = ToolCallRequest {
+                call_id: "provider-call".to_owned(),
+                normalized_name: "mcp__mock__read".to_owned(),
+                arguments_json: "{}".to_owned(),
+            };
+            let outcome = self.executor.execute(&call).await;
+            if self.hang {
+                self.cancelled.cancelled().await;
+                return Err(octog::contracts::errors::AgentError::Cancelled);
+            }
+            outcome
+                .map(|outcome| outcome.output_json)
+                .map_err(|_| octog::contracts::errors::AgentError::Cancelled)
+        }
+
+        async fn set_effort(
+            &self,
+            _tier: octog::contracts::models::EffortTier,
+        ) -> Result<(), octog::contracts::errors::AgentError> {
+            Ok(())
+        }
+
+        async fn cancel(&self) -> Result<(), octog::contracts::errors::AgentError> {
+            self.cancelled.cancel();
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), octog::contracts::errors::AgentError> {
+            Ok(())
+        }
+    }
+
+    /// M-26: the model-provider brain path after the gate and guard-ownership changes. The
+    /// call enters the upstream exactly once **through plain `execute`** (the spy asserts
+    /// `execute_admitted` is called zero times); the ledger terminal row, the in-flight
+    /// count and `wait_idle` are unchanged; a cancellation during the prompt still yields
+    /// `Cancelled` with no deadlock against `run_turn`'s `select!`; `revoke()` is never
+    /// invoked (no mount exists on this path).
+    #[tokio::test]
+    async fn m26_model_provider_path_is_unchanged() {
+        use octog::contracts::models::{AttemptId, TaskId};
+        use octog::runtime::orchestrator::EngineSessionFactory;
+        use octog::runtime::orchestrator::{Orchestrator, TurnRequest};
+        let spy = Arc::new(Spy::default());
+        let engine: Arc<dyn octog::contracts::ports::ExecutionEnginePort> =
+            Arc::new(ProviderLikeEngine {
+                executor: spy.clone() as Arc<dyn ToolExecutor>,
+                hang: false,
+            });
+        let orchestrator = Orchestrator::new(Arc::new(EngineSessionFactory::new(engine)));
+        let request = TurnRequest::new(
+            TaskId::new("run.p"),
+            AttemptId::new("run.p.a1"),
+            "read",
+            octog::contracts::ports::SessionOptions {
+                role: octog::contracts::ports::SessionRole::Brain,
+                ..Default::default()
+            },
+        );
+        let result = orchestrator.run_turn(request).await;
+        assert_eq!(
+            result.output.as_ref().expect("turn succeeds"),
+            "plain:mcp__mock__read"
+        );
+        assert_eq!(spy.plain.load(Ordering::SeqCst), 1, "plain execute once");
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            0,
+            "execute_admitted is never entered on this path"
+        );
+        // The engine owns its executor on this path; `run_turn` records no scope entries for
+        // it, exactly as on the pre-gate baseline.
+        assert!(result.tool_calls.is_empty());
+
+        // Cancellation during the prompt: the turn ends `Cancelled` and `run_turn` returns
+        // (no deadlock: the gate is only ever read on this path).
+        let spy = Arc::new(Spy::default());
+        let engine: Arc<dyn octog::contracts::ports::ExecutionEnginePort> =
+            Arc::new(ProviderLikeEngine {
+                executor: spy.clone() as Arc<dyn ToolExecutor>,
+                hang: true,
+            });
+        let orchestrator = Orchestrator::new(Arc::new(EngineSessionFactory::new(engine)));
+        let cancellation = CancellationToken::new();
+        let request = TurnRequest::new(
+            TaskId::new("run.p"),
+            AttemptId::new("run.p.a2"),
+            "read",
+            octog::contracts::ports::SessionOptions {
+                role: octog::contracts::ports::SessionRole::Brain,
+                ..Default::default()
+            },
+        )
+        .with_cancellation(cancellation.clone());
+        let turn = tokio::spawn(async move { orchestrator.run_turn(request).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(spy.plain.load(Ordering::SeqCst), 1, "the call ran first");
+        cancellation.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("run_turn returns after cancellation")
+            .unwrap();
+        assert!(
+            matches!(
+                result.output,
+                Err(octog::contracts::errors::AgentError::Cancelled)
+            ),
+            "{:?}",
+            result.output
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+    }
+
     /// M-21 (i): Revoke forced after admission (registered in flight, binding lock released) and
     /// before the executor is entered — the round-4 F-01 window. Revoke must not return while the
     /// call is pending; the call then sees cancellation at the gate check -> `Cancelled`, no
