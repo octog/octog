@@ -48,6 +48,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Validate> {
 pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "mcp") {
+        args.next();
         return serve_relay(args);
     }
     if args.peek().is_some_and(|arg| arg == "run") {

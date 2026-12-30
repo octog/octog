@@ -2049,6 +2049,400 @@ mod brain_mount {
         id
     }
 
+    // ---- Driver-level rows: the real `AcpEngine` runs the real `BrainMount` hooks against a
+    // scripted Node bridge that spawns the relay exactly as a real bridge would. ----
+
+    /// Scripted ACP bridge. `argv[1]` is the scenario, `argv[2]` the transcript log:
+    /// `ok` (relay + initialize + tools/list), `relay-exits` (the relay command is replaced
+    /// by one that exits at once), `no-init` (relay spawned, the bridge never speaks MCP),
+    /// `no-list` (initialize only), `disconnect` (handshake, then the relay is killed).
+    const BRIDGE: &str = r#"
+const scenario = process.argv[1], log = process.argv[2];
+const fs = require('node:fs');
+const {spawn} = require('node:child_process');
+const readline = require('node:readline');
+const lines = readline.createInterface({input: process.stdin});
+const send = value => console.log(JSON.stringify({jsonrpc:'2.0', ...value}));
+const sessionId = 's-1';
+let relay, relayId = 0, pending = new Map(), ready = false, promptSeen = false;
+const note = text => fs.appendFileSync(log, text + '\n');
+function startRelay(server) {
+    const command = scenario === 'relay-exits' ? process.execPath : server.command;
+    const args = scenario === 'relay-exits' ? ['-e', 'process.exit(3)'] : server.args;
+    relay = spawn(command, args, {stdio: ['pipe', 'pipe', 'inherit']});
+    const rl = readline.createInterface({input: relay.stdout});
+    rl.on('line', line => {
+        let value; try { value = JSON.parse(line); } catch { return; }
+        if (value.id !== undefined && pending.has(value.id)) { pending.get(value.id)(value); pending.delete(value.id); }
+    });
+    relay.on('exit', code => note('relay-exit:' + code));
+}
+function rpc(method, params) {
+    return new Promise(resolve => {
+        const id = ++relayId; pending.set(id, resolve);
+        relay.stdin.write(JSON.stringify({jsonrpc:'2.0', id, method, params}) + '\n');
+        setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve({timeout:true}); } }, 5000);
+    });
+}
+async function handshake() {
+    if (scenario === 'relay-exits' || scenario === 'no-init') return;
+    const init = await rpc('initialize', {protocolVersion:'2025-06-18', capabilities:{}, clientInfo:{name:'scripted-bridge', version:'0'}});
+    note('init:' + (init.result ? 'ok' : 'fail'));
+    if (scenario === 'no-list') return;
+    const listed = await rpc('tools/list', {});
+    note('list:' + (listed.result ? listed.result.tools.map(t => t.name).join(',') : 'fail'));
+    ready = true;
+    if (scenario === 'disconnect') { relay.kill(); note('relay-killed'); }
+}
+lines.on('line', async line => {
+    const {id, method, params} = JSON.parse(line);
+    switch (method) {
+        case 'initialize': return send({id, result:{protocolVersion:1, agentCapabilities:{}}});
+        case 'session/new': {
+            // `mcpServers` is an array of stdio entries (`{name, command, args, env}`), the
+            // shape the ACP SDK serializes; a real bridge spawns each entry's command.
+            const servers = (params && params.mcpServers) || [];
+            note('servers:' + servers.map(server => server.name).join(','));
+            const server = servers[0];
+            if (!server) { note('no-server'); return send({id, error:{code:-32602, message:'no mcpServers'}}); }
+            startRelay(server);
+            if (scenario !== 'relay-exits') { handshake(); }
+            return send({id, result:{sessionId}});
+        }
+        case 'session/set_mode': return send({id, result:{}});
+        case 'session/prompt': {
+            promptSeen = true; note('prompt:' + (ready ? 'ready' : 'not-ready'));
+            if (scenario !== 'ok' || !ready) return send({id, result:{stopReason:'end_turn'}});
+            const call = await rpc('tools/call', {name:'sys_session_get_info', arguments:{}});
+            const text = call.result && call.result.content && call.result.content[0] && call.result.content[0].text;
+            note('call:' + (call.error ? 'error:' + call.error.message : text));
+            const bad = await rpc('tools/call', {name:'sys_os_shell', arguments:{}});
+            note('bad:' + (bad.result && bad.result.isError ? bad.result.content[0].text : JSON.stringify(bad.error || bad.result)));
+            return send({id, result:{stopReason:'end_turn'}});
+        }
+        default: return send({id, result:{}});
+    }
+});
+"#;
+
+    /// Production `BrainMount` behind the driver, with a recorded lifecycle.
+    struct DriverHarness {
+        mount: Arc<octog::adapters::mcp::sys_tools::BrainMount>,
+        events: Arc<Mutex<Vec<(String, String)>>>,
+        root: tempfile::TempDir,
+        log: std::path::PathBuf,
+    }
+
+    async fn driver_harness(spy: Arc<Spy>, manifest_wait: Duration) -> DriverHarness {
+        let root = tempfile::TempDir::new().expect("root");
+        let log = root.path().join("bridge.log");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observer = Arc::clone(&events);
+        let mount = octog::adapters::mcp::sys_tools::BrainMount::start(
+            Arc::new(Mutex::new(ScopedTokenManager::new())),
+            spy as Arc<dyn AdmissionAwareToolExecutor>,
+            root.path().join("brain-mounts"),
+            // The relay is the real `octog mcp serve` binary (Cargo sets this for the
+            // package's own bin targets in integration tests); `current_exe` would be the
+            // test runner.
+            std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
+            Some(Arc::new(move |mount, event| {
+                observer
+                    .lock()
+                    .unwrap()
+                    .push((mount.to_owned(), event.to_owned()));
+            })),
+        )
+        .await
+        .expect("mount");
+        DriverHarness {
+            mount: Arc::new(mount.with_manifest_wait(manifest_wait)),
+            events,
+            root,
+            log,
+        }
+    }
+
+    fn bridge_states(harness: &DriverHarness) -> Vec<MountState> {
+        harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(mount, _)| harness.mount.table.by_mount_id(mount))
+            .map(|binding| binding.lock().unwrap().state())
+            .collect()
+    }
+
+    fn has_event(harness: &DriverHarness, event: &str) -> bool {
+        harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, seen)| seen == event)
+    }
+
+    /// Creates the brain session through the real `AcpEngine` under a turn scope whose
+    /// Attempt the mount admits. Returns the session id or the sanitized error text.
+    async fn create_brain_session(
+        harness: &DriverHarness,
+        scenario: &str,
+    ) -> Result<String, String> {
+        use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig, preset};
+        use octog::contracts::ports::{ExecutionEnginePort, SessionOptions, SessionRole};
+        use octog::kernel::permission::DenyAllTools;
+        let scope = Arc::new(ToolExecutionScope::new(
+            TaskId::new("run.d"),
+            AttemptId::new("run.d.a1"),
+            SessionId::new(""),
+            Track::Chat,
+            ".".to_owned(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ));
+        harness.mount.admit_attempt(&scope.attempt_id);
+        let log = harness.log.display().to_string();
+        let engine = AcpEngine::new(
+            preset::CLAUDE_CODE.engine_id,
+            AcpEngineConfig::new("node", harness.root.path()).args(["-e", BRIDGE, scenario, &log]),
+            Arc::new(DenyAllTools),
+        )
+        .expect("engine")
+        .with_brain_mount(
+            harness.mount.clone() as Arc<dyn octog::adapters::engines::acp::BrainMountHooks>
+        );
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            workdir: harness.root.path().display().to_string(),
+            // The driver replaces the entry in Phase A; this only asks for the mount.
+            brain_tools: Some(octog::adapters::mcp::sys_tools::relay_mount(
+                std::path::Path::new("unbound"),
+                std::path::Path::new("/unbound"),
+            )),
+            ..SessionOptions::default()
+        };
+        octog::kernel::policy_scope::with_tool_scope(scope, async {
+            engine
+                .create_session(options)
+                .await
+                .map(|session| session.session_id().to_owned())
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Creates the brain session and keeps the `AgentSession` (happy-path rows prompt it).
+    async fn connect_brain(
+        harness: &DriverHarness,
+        scenario: &str,
+    ) -> Result<(Box<dyn octog::contracts::ports::AgentSession>, String), String> {
+        use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig, preset};
+        use octog::contracts::ports::{ExecutionEnginePort, SessionOptions, SessionRole};
+        use octog::kernel::permission::DenyAllTools;
+        let scope = Arc::new(ToolExecutionScope::new(
+            TaskId::new("run.d"),
+            AttemptId::new("run.d.a1"),
+            SessionId::new(""),
+            Track::Chat,
+            ".".to_owned(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ));
+        harness.mount.admit_attempt(&scope.attempt_id);
+        let log = harness.log.display().to_string();
+        let engine = AcpEngine::new(
+            preset::CLAUDE_CODE.engine_id,
+            AcpEngineConfig::new("node", harness.root.path()).args(["-e", BRIDGE, scenario, &log]),
+            Arc::new(DenyAllTools),
+        )
+        .expect("engine")
+        .with_brain_mount(
+            harness.mount.clone() as Arc<dyn octog::adapters::engines::acp::BrainMountHooks>
+        );
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            workdir: harness.root.path().display().to_string(),
+            brain_tools: Some(octog::adapters::mcp::sys_tools::relay_mount(
+                std::path::Path::new("unbound"),
+                std::path::Path::new("/unbound"),
+            )),
+            ..SessionOptions::default()
+        };
+        octog::kernel::policy_scope::with_tool_scope(scope, async {
+            engine
+                .create_session(options)
+                .await
+                .map(|session| (session.session_id().to_owned(), session))
+        })
+        .await
+        .map(|(id, session)| (session, id))
+        .map_err(|error| error.to_string())
+    }
+
+    /// M-05a end to end through the real driver, the real `octog mcp serve` relay and the
+    /// loopback handler: a listed tool with conforming arguments enters `execute_admitted`;
+    /// the unlisted `sys_os_shell` is refused before the executor; closing the session tears
+    /// the mount down (`Revoked`) and removes the bridge dir.
+    #[tokio::test]
+    async fn m05a_driver_relay_and_handler_admit_listed_calls_and_refuse_unlisted_ones() {
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(10)).await;
+        let (session, session_id) = connect_brain(&harness, "ok").await.expect("session");
+        assert_ne!(session_id, "");
+        assert!(
+            bridge_states(&harness).contains(&MountState::Active),
+            "Phase B activated the mount"
+        );
+        let bridge_dirs: Vec<_> = std::fs::read_dir(harness.root.path().join("brain-mounts"))
+            .expect("bridge root")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(bridge_dirs.len(), 1, "one bridge dir per mount");
+        assert!(
+            bridge_dirs[0].join("bridge.json").exists(),
+            "the relay reads a written bridge dir"
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(16);
+        let output = session.prompt("inspect".to_owned(), events_tx).await;
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(output.is_ok(), "{output:?}; transcript: {transcript}");
+        let listed = transcript
+            .lines()
+            .find_map(|line| line.strip_prefix("list:"))
+            .expect("tools/list answered");
+        let mut listed: Vec<&str> = listed.split(',').collect();
+        listed.sort();
+        let mut frozen: Vec<&str> = brain_tools().iter().map(|tool| tool.name).collect();
+        frozen.sort();
+        assert_eq!(
+            listed, frozen,
+            "the relay served the frozen six-tool manifest"
+        );
+        assert!(!listed.contains(&"sys_os_shell"));
+        assert!(
+            transcript.contains("call:admitted:sys_session_get_info"),
+            "the listed tool ran through the governed executor: {transcript}"
+        );
+        assert!(
+            transcript.contains("bad:tool is not in the brain tool manifest"),
+            "the unlisted tool is refused before the executor: {transcript}"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.plain.load(Ordering::SeqCst), 0, "never plain execute");
+        session.close().await.expect("close");
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "close revokes the mount"
+        );
+        assert!(!bridge_dirs[0].exists(), "teardown removes the bridge dir");
+        assert!(has_event(&harness, "mount-revoked"));
+        harness.mount.shutdown().await;
+    }
+
+    /// M-06: the relay disconnects mid-session (killed by the bridge after the handshake).
+    /// The binding stays bound to the dead connection; a later `tools/call` through a new
+    /// connection with the same token is refused (`Revoked` is absorbing at teardown), and
+    /// the session can still be closed.
+    #[tokio::test]
+    async fn m06_relay_disconnect_leaves_the_mount_closed() {
+        let spy = Arc::new(Spy::default());
+        let harness = driver_harness(Arc::clone(&spy), Duration::from_secs(10)).await;
+        let (session, _) = connect_brain(&harness, "disconnect")
+            .await
+            .expect("session");
+        assert!(
+            bridge_states(&harness).contains(&MountState::Active),
+            "the handshake completed before the disconnect"
+        );
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(16);
+        let output = session.prompt("inspect".to_owned(), events_tx).await;
+        assert!(
+            output.is_ok(),
+            "the ACP session itself is unaffected: {output:?}"
+        );
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(transcript.contains("relay-killed"), "{transcript}");
+        session.close().await.expect("close");
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "teardown revokes the mount"
+        );
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.mount.shutdown().await;
+    }
+
+    /// M-03: the relay exits at once. `create_session` fails, no prompt is sent and the
+    /// mount is revoked (teardown ran).
+    #[tokio::test]
+    async fn m03_relay_start_failure_fails_the_session_before_any_prompt() {
+        let harness = driver_harness(Arc::new(Spy::default()), Duration::from_secs(5)).await;
+        let outcome = create_brain_session(&harness, "relay-exits").await;
+        eprintln!(
+            "DBG outcome={outcome:?} transcript={:?} events={:?}",
+            std::fs::read_to_string(&harness.log),
+            harness.events.lock().unwrap()
+        );
+        assert!(outcome.is_err(), "a dead relay must fail session creation");
+        assert_eq!(
+            harness.mount.table.len(),
+            1,
+            "the binding was registered in Phase A"
+        );
+        assert!(
+            bridge_states(&harness)
+                .iter()
+                .all(|state| *state == MountState::Revoked),
+            "the mount is revoked"
+        );
+        assert!(has_event(&harness, "mount-revoked"), "teardown ran");
+        let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+        assert!(
+            transcript.contains("servers:octog_brain_tools"),
+            "the mount is serialized into session/new: {transcript}"
+        );
+        assert!(transcript.contains("relay-exit:3"), "{transcript}");
+        assert!(!transcript.contains("prompt:"), "no prompt is sent");
+        harness.mount.shutdown().await;
+    }
+
+    /// M-04 + M-20: the relay never sees `initialize` (M-04), or `initialize` but never
+    /// `tools/list` (M-20). The mount never reaches `Active` within the budget and the
+    /// session is refused before any prompt.
+    #[tokio::test]
+    async fn m04_m20_missing_initialize_or_manifest_refuses_the_session() {
+        for (scenario, transcript_marker) in [("no-init", "servers:"), ("no-list", "init:ok")] {
+            let harness =
+                driver_harness(Arc::new(Spy::default()), Duration::from_millis(500)).await;
+            let started = std::time::Instant::now();
+            let outcome = create_brain_session(&harness, scenario).await;
+            let waited = started.elapsed();
+            assert!(outcome.is_err(), "{scenario}: the session must be refused");
+            assert!(
+                waited >= Duration::from_millis(500) && waited < Duration::from_secs(10),
+                "{scenario}: bounded wait, took {waited:?}"
+            );
+            assert!(
+                !bridge_states(&harness).contains(&MountState::Active),
+                "{scenario}: the mount never became Active"
+            );
+            assert!(has_event(&harness, "mount-revoked"), "{scenario}: revoked");
+            let transcript = std::fs::read_to_string(&harness.log).expect("bridge log");
+            assert!(
+                transcript.contains(transcript_marker),
+                "{scenario}: {transcript}"
+            );
+            assert!(!transcript.contains("prompt:"), "{scenario}: no prompt");
+            harness.mount.shutdown().await;
+        }
+    }
+
     /// M-21 (i): Revoke forced after admission (registered in flight, binding lock released) and
     /// before the executor is entered — the round-4 F-01 window. Revoke must not return while the
     /// call is pending; the call then sees cancellation at the gate check -> `Cancelled`, no

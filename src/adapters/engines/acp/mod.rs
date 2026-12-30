@@ -362,6 +362,7 @@ impl AcpSession {
             brain_mount: brain_mount.clone(),
             mounted_brain: Arc::clone(&mounted_brain),
             launch_options: Mutex::new(None),
+            turn_scope: crate::kernel::policy_scope::current_tool_scope(),
         };
         let finished = Arc::new(Notify::new());
         let reclaimed = finished.clone();
@@ -551,6 +552,9 @@ struct DriverState {
     /// The options as sent on `session/new`: `options` with the Phase-A relay arguments filled
     /// into `brain_tools`. `None` until Phase A ran (or when no mount is asked).
     launch_options: Mutex<Option<SessionOptions>>,
+    /// The caller's tool execution scope at `connect` time (task-locals do not cross
+    /// `tokio::spawn`): Phase A re-establishes it so the mount registers under the turn scope.
+    turn_scope: Option<Arc<crate::kernel::policy_scope::ToolExecutionScope>>,
 }
 
 impl DriverState {
@@ -861,7 +865,15 @@ async fn run_session(
             // `session/new` is sent, so the relay command (and its bridge dir) can be
             // serialized into `mcpServers`. A mount failure fails session creation.
             if let (Some(hooks), Some(_)) = (&state.brain_mount, &state.options.brain_tools) {
-                match hooks.phase_a(&state.options).await {
+                let phase_a = hooks.phase_a(&state.options);
+                let mounted = match &state.turn_scope {
+                    Some(scope) => {
+                        crate::kernel::policy_scope::with_tool_scope(Arc::clone(scope), phase_a)
+                            .await
+                    }
+                    None => phase_a.await,
+                };
+                match mounted {
                     Ok(mounted) => {
                         // `state` is shared behind an `Arc`; the options as sent are kept in a
                         // lock instead of mutating the shared copy.
@@ -1644,6 +1656,7 @@ mod tests {
             brain_mount: None,
             mounted_brain: Arc::new(Mutex::new(None)),
             launch_options: Mutex::new(None),
+            turn_scope: None,
             audit: DenialAudit {
                 ledger: Some(refusals.clone()),
                 observer: Some(Arc::new(move |_, name| {

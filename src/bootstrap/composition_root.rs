@@ -1909,6 +1909,7 @@ async fn build_persistent_with_registry(
             governed.clone() as Arc<dyn AdmissionAwareToolExecutor>,
             config.data_dir().join("brain-mounts"),
             relay_command,
+            None,
         )
         .await
         .map_err(|error| StorageError::InvalidConfiguration {

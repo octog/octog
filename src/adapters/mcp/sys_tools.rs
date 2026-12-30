@@ -762,6 +762,11 @@ pub struct BrainMount {
     pub live_attempts: Arc<Mutex<std::collections::HashSet<AttemptId>>>,
     /// Mounts revoked with an unsettled denial audit since the last [`Self::take_unsettled`].
     unsettled: std::sync::atomic::AtomicUsize,
+    /// Optional sink of sanitized lifecycle events; it also receives the handler's mount
+    /// events (`transport-ready`, `manifest-verified`, `revoked-mount-event`, ...).
+    observer: Option<MountObserver>,
+    /// Bound on the Phase B wait for the bridge to list the manifest.
+    manifest_wait: Duration,
 }
 
 impl std::fmt::Debug for BrainMount {
@@ -780,6 +785,7 @@ impl BrainMount {
         executor: Arc<dyn AdmissionAwareToolExecutor>,
         bridge_root: std::path::PathBuf,
         relay_command: std::path::PathBuf,
+        observer: Option<MountObserver>,
     ) -> Result<Self, BrainToolError> {
         let table = Arc::new(BrainBindingTable::new());
         let live_attempts = Arc::new(Mutex::new(std::collections::HashSet::new()));
@@ -794,6 +800,14 @@ impl BrainMount {
         };
         let handler = BrainToolHandlerBuilder::new(Arc::clone(&table), executor)
             .with_live_attempt(live)
+            .with_observer(Arc::new({
+                let observer = observer.clone();
+                move |mount, event| {
+                    if let Some(observer) = &observer {
+                        observer(mount, event);
+                    }
+                }
+            }))
             .build();
         let server = BrainToolServer::start(handler, McpServerConfig::local())
             .await
@@ -808,8 +822,16 @@ impl BrainMount {
             relay_command,
             live_attempts,
             unsettled: std::sync::atomic::AtomicUsize::new(0),
+            observer,
+            manifest_wait: MANIFEST_WAIT,
             server: Mutex::new(Some(server)),
         })
+    }
+
+    /// Bounds the Phase B wait for the bridge to list the manifest (tests shorten it).
+    pub fn with_manifest_wait(mut self, wait: Duration) -> Self {
+        self.manifest_wait = wait;
+        self
     }
 
     /// Takes the count of mounts revoked with an unsettled denial audit (resets it).
@@ -851,7 +873,19 @@ impl BrainMount {
 
     /// Every mount failure is one sanitized readiness class: the bridge cannot reach the
     /// governed executor, so the brain is not admitted.
-    fn refuse() -> AgentError {
+    /// Emits one sanitized lifecycle event to the optional observer; cleanup failures are
+    /// also logged (mount id and fixed reason only).
+    fn emit(&self, mount_id: &str, event: &str) {
+        if event.starts_with("mount-cleanup-failed") {
+            tracing::error!(mount = %mount_id, event, "brain tool mount cleanup");
+        }
+        if let Some(observer) = &self.observer {
+            observer(mount_id, event);
+        }
+    }
+
+    fn refuse(reason: &'static str) -> AgentError {
+        tracing::warn!(reason, "brain tool mount refused the session");
         AgentError::Engine(EngineError::Admission(ReadinessReason::AttestationFailed))
     }
 }
@@ -877,16 +911,16 @@ pub fn relay_mount(
 impl BrainMountHooks for BrainMount {
     async fn phase_a(&self, _options: &SessionOptions) -> Result<MountedBrain, AgentError> {
         if self.bound.is_cancelled() {
-            return Err(Self::refuse());
+            return Err(Self::refuse("server shut down"));
         }
         let Some(scope) = crate::kernel::policy_scope::current_tool_scope() else {
-            return Err(Self::refuse());
+            return Err(Self::refuse("no turn scope"));
         };
         let token = self
             .tokens
             .lock()
             .map(|mut tokens| tokens.issue_chat(MOUNT_TOKEN_TTL))
-            .map_err(|_| Self::refuse())?;
+            .map_err(|_| Self::refuse("token manager"))?;
         let mount_id = random_hex(MOUNT_ID_BYTES);
         let binding = crate::kernel::policy_scope::BrainSessionBinding::new(
             mount_id.clone(),
@@ -897,7 +931,7 @@ impl BrainMountHooks for BrainMount {
         let hash = canonical_sha256(&serde_json::json!(token.as_str()));
         self.table
             .register(&hash, binding)
-            .map_err(|_| Self::refuse())?;
+            .map_err(|_| Self::refuse("registration"))?;
         let bridge_dir = self.bridge_root.join(&mount_id);
         let written = write_bridge_dir(
             &bridge_dir,
@@ -915,7 +949,7 @@ impl BrainMountHooks for BrainMount {
             if let Ok(mut tokens) = self.tokens.lock() {
                 tokens.revoke(&token);
             }
-            return Err(Self::refuse());
+            return Err(Self::refuse("bridge dir"));
         }
         Ok(MountedBrain {
             mount: relay_mount(&self.relay_command, &bridge_dir),
@@ -927,10 +961,10 @@ impl BrainMountHooks for BrainMount {
         let binding = self
             .table
             .by_mount_id(&mounted.mount_id)
-            .ok_or_else(Self::refuse)?;
+            .ok_or_else(|| Self::refuse("not registered"))?;
         // Bounded wait for `ManifestVerified`: the relay connects and lists tools right after
         // the bridge spawns it; a bridge that never does is not a usable brain.
-        let deadline = tokio::time::Instant::now() + MANIFEST_WAIT;
+        let deadline = tokio::time::Instant::now() + self.manifest_wait;
         loop {
             let state = binding
                 .lock()
@@ -938,10 +972,10 @@ impl BrainMountHooks for BrainMount {
                 .unwrap_or(MountState::Revoked);
             match state {
                 MountState::ManifestVerified | MountState::Active => break,
-                MountState::Revoked => return Err(Self::refuse()),
+                MountState::Revoked => return Err(Self::refuse("revoked")),
                 MountState::Pending | MountState::TransportReady => {
                     if tokio::time::Instant::now() >= deadline {
-                        return Err(Self::refuse());
+                        return Err(Self::refuse("manifest timeout"));
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -952,28 +986,28 @@ impl BrainMountHooks for BrainMount {
             .map(|mut guard| guard.bind_session(session_id))
             .unwrap_or(Transition::Illegal);
         if applied == Transition::Illegal {
-            return Err(Self::refuse());
+            return Err(Self::refuse("session binding"));
         }
         Ok(())
     }
 
-    async fn teardown(&self, mounted: &crate::adapters::engines::acp::MountedBrain) {
+    async fn teardown(&self, mounted: &MountedBrain) {
         let outcome = self.table.revoke(&mounted.mount_id).await;
+        self.emit(&mounted.mount_id, "mount-revoked");
         if let Some(outcome) = outcome.filter(|outcome| !outcome.complete()) {
             self.unsettled.fetch_add(
                 outcome.unsettled.len().max(1),
                 std::sync::atomic::Ordering::SeqCst,
             );
-            tracing::error!(
-                mount = %mounted.mount_id,
-                unsettled = outcome.unsettled.len(),
-                "mount-cleanup-failed: a denial audit write is unsettled"
+            self.emit(
+                &mounted.mount_id,
+                "mount-cleanup-failed:denial-audit-unsettled",
             );
         }
         let bridge_dir = self.bridge_root.join(&mounted.mount_id);
         let removed = tokio::fs::remove_dir_all(&bridge_dir).await;
         if removed.is_err() && bridge_dir.exists() {
-            tracing::error!(mount = %mounted.mount_id, "mount-cleanup-failed: bridge dir kept");
+            self.emit(&mounted.mount_id, "mount-cleanup-failed:bridge-dir-kept");
         }
     }
 }
