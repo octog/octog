@@ -1107,12 +1107,24 @@ async fn f07_f08_failed_worker_wakes_the_root_which_reparks_with_a_running_sibli
     assert_eq!(
         scalar_of(
             &fx,
-            "SELECT COUNT(*) FROM attempts WHERE task_id = ? AND ended_at IS NOT NULL",
+            "SELECT COUNT(*) FROM attempts WHERE task_id = ? AND id = (
+                 SELECT parent_attempt_id FROM parent_waits WHERE parent_task_id = ?
+             ) AND ended_at IS NULL",
             &state.root
         )
         .await,
-        2,
-        "the first turn and the failure-woken turn have both ended"
+        1,
+        "the re-park is attributed to the open attempt of the failure-woken turn"
+    );
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM attempts WHERE task_id = ? AND ended_at IS NULL",
+            &state.root
+        )
+        .await,
+        1,
+        "the first turn's attempt was closed when the resumed attempt opened"
     );
     cancellation.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(3), run).await;
