@@ -267,6 +267,9 @@ pub struct AuditUnsettled {
 pub struct AdmittedToolCall {
     /// The root Attempt's registered scope; never supplied by the caller.
     pub scope: Arc<ToolExecutionScope>,
+    /// The binding's mount-scoped cancellation token; consumed by the governed executor
+    /// so a revoke is observed before the upstream call starts.
+    pub mount_cancellation: CancellationToken,
     /// Admission-registered in-flight guard, moved into the governed task by the executor.
     pub in_flight: InFlightGuard,
 }
@@ -622,10 +625,15 @@ impl BrainBindingTable {
             return Admission::Refused(AdmissionRefusal::AttemptEnded);
         }
         let scope = Arc::clone(&guard.scope);
+        let mount_cancellation = guard.mount_cancellation.clone();
         let in_flight = scope.enter_in_flight();
         drop(guard);
         drop(bindings);
-        Admission::Admitted(AdmittedToolCall { scope, in_flight })
+        Admission::Admitted(AdmittedToolCall {
+            scope,
+            in_flight,
+            mount_cancellation,
+        })
     }
 
     /// Revokes the binding of one mount: state, then `cancel()` (the linearization point), then
@@ -637,7 +645,7 @@ impl BrainBindingTable {
     /// the first revoke may still be running), and returns the same unsettled entries.
     pub async fn revoke(&self, mount_id: &str) -> Option<RevokeOutcome> {
         let binding = self.by_mount_id(mount_id)?;
-        let (scope, newly_revoked) = {
+        let (scope, mount_cancellation, newly_revoked) = {
             // Step 1 and 2 under one table lock: close registration, then cancel.
             let bindings = self
                 .bindings
@@ -651,10 +659,11 @@ impl BrainBindingTable {
             drop(guard);
             drop(bindings);
             mount_cancellation.cancel();
-            (scope, !was_revoked)
+            (scope, mount_cancellation, !was_revoked)
         };
         scope.revoke_barrier().await;
         scope.wait_idle().await;
+        let _ = mount_cancellation;
         let unsettled = scope
             .audit_unsettled()
             .into_iter()

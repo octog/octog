@@ -185,7 +185,13 @@ impl ToolExecutor for LedgerBoundToolExecutor {
         tokio::spawn(async move {
             let task_scope = Arc::clone(&scope);
             let outcome = crate::kernel::policy_scope::with_tool_scope(scope, async move {
-                state.run(request, &task_scope).await
+                state
+                    .run(
+                        request,
+                        &task_scope,
+                        &tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await
             })
             .await;
             drop(in_flight);
@@ -218,13 +224,17 @@ impl AdmissionAwareToolExecutor for LedgerBoundToolExecutor {
                 tool: request.normalized_name.clone(),
             });
         };
-        let AdmittedToolCall { scope, in_flight } = admitted;
+        let AdmittedToolCall {
+            scope,
+            in_flight,
+            mount_cancellation,
+        } = admitted;
         let request = request.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let task_scope = Arc::clone(&scope);
             let outcome = crate::kernel::policy_scope::with_tool_scope(scope, async move {
-                state.run(request, &task_scope).await
+                state.run(request, &task_scope, &mount_cancellation).await
             })
             .await;
             // The guard is released only here: after the task published its result.
@@ -308,6 +318,7 @@ impl GovernedState {
         &self,
         request: ToolCallRequest,
         scope: &ToolExecutionScope,
+        mount_cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<ToolCallOutcome, ToolError> {
         let tool = request.normalized_name.clone();
         test_hook::before_permission_decision().await;
@@ -385,7 +396,7 @@ impl GovernedState {
         // upstream returned. Gate admission is an irrevocable execution commitment: a call past
         // this check runs its upstream to completion and records its real terminal row.
         let gate = scope.enter_upstream().await;
-        if scope.is_cancelled() {
+        if scope.is_cancelled() || mount_cancellation.is_cancelled() {
             drop(gate);
             let reason = "cancelled before the upstream call started".to_string();
             match self
