@@ -7,15 +7,24 @@
 //! ledger write needs is established by the runtime around the turn that drives the Engine, and is
 //! read by the governed executor from this task-local scope. A call made outside a scope fails
 //! closed with [`crate::contracts::errors::ToolError::LedgerBindingUnavailable`].
+//!
+//! The scope also carries the two objects the brain-tool mount (octog/octog#107 v1.2) needs to
+//! order `revoke()` against an admitted call: the **upstream gate** (an async reader-writer lock
+//! a governed call holds across its upstream invocation) and the **audit publication state** (the
+//! sanitized `audit_unsettled` entries a refusal whose audit write failed leaves behind). The
+//! model-provider brain path only ever reads the gate and never publishes.
 
 use std::future::Future;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
-use tokio::sync::Notify;
+use async_trait::async_trait;
+use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::contracts::errors::ToolError;
 use crate::contracts::models::{ApprovalId, AttemptId, SessionId, TaskId, Track};
+use crate::contracts::ports::{ToolCallOutcome, ToolCallRequest};
 
 /// One tool call observed while a turn scope is active.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +65,13 @@ pub struct ToolExecutionScope {
     records: Mutex<Vec<ToolCallRecord>>,
     in_flight: AtomicUsize,
     idle: Notify,
+    /// Serializes "a governed call may enter its upstream" against `revoke()`: a call holds the
+    /// read side across its cancellation check and upstream invocation; `revoke()` takes the
+    /// write side only to wait for every such call to return.
+    upstream_gate: RwLock<()>,
+    /// Refusals whose `permission_denials` audit write failed: published by the governed task
+    /// before it releases its in-flight guard, read by `revoke()` after `wait_idle()`.
+    audit_unsettled: Mutex<Vec<AuditUnsettled>>,
 }
 
 impl ToolExecutionScope {
@@ -83,6 +99,8 @@ impl ToolExecutionScope {
             records: Mutex::new(Vec::new()),
             in_flight: AtomicUsize::new(0),
             idle: Notify::new(),
+            upstream_gate: RwLock::new(()),
+            audit_unsettled: Mutex::new(Vec::new()),
         }
     }
 
@@ -128,6 +146,49 @@ impl ToolExecutionScope {
             notified.await;
         }
     }
+
+    /// Number of governed calls currently registered as in flight.
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Acquires the upstream gate for one governed call.
+    ///
+    /// Enforcement point: the caller checks [`Self::is_cancelled`] **while holding** the returned
+    /// guard and keeps it across the upstream invocation. A `revoke()` that completed its
+    /// `cancel()` before the guard was acquired is therefore always observed by this call; a
+    /// `revoke()` that starts after the guard was acquired waits (in [`Self::revoke_barrier`])
+    /// until the call has returned from its upstream.
+    pub async fn enter_upstream(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.upstream_gate.read().await
+    }
+
+    /// Blocks until no governed call holds the upstream gate, i.e. until every call that passed
+    /// its gate check has returned from its upstream.
+    ///
+    /// Must be called after the binding state closed admission and after `cancellation.cancel()`
+    /// completed; it never wraps a database write and is held only momentarily.
+    pub async fn revoke_barrier(&self) {
+        drop(self.upstream_gate.write().await);
+    }
+
+    /// Records a refusal whose durable audit write failed.
+    ///
+    /// Process-local only: the entry is what `revoke()` uses to return `RevokeIncomplete` so the
+    /// root is parked for human check. It is never presented as a durable record.
+    pub fn publish_audit_unsettled(&self, entry: AuditUnsettled) {
+        if let Ok(mut entries) = self.audit_unsettled.lock() {
+            entries.push(entry);
+        }
+    }
+
+    /// Snapshot of the published-but-unsettled audit failures.
+    pub fn audit_unsettled(&self) -> Vec<AuditUnsettled> {
+        self.audit_unsettled
+            .lock()
+            .map(|entries| entries.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Keeps a [`ToolExecutionScope`] non-idle until dropped.
@@ -158,4 +219,612 @@ where
 /// Returns the active tool execution scope, when one is established.
 pub fn current_tool_scope() -> Option<std::sync::Arc<ToolExecutionScope>> {
     CURRENT_TOOL_SCOPE.try_with(std::sync::Arc::clone).ok()
+}
+/// Sanitized record of a refusal whose `permission_denials` write failed.
+///
+/// Every field is a canonical-JSON SHA-256 digest or a fixed category string; no arguments,
+/// prompts, paths or free text are carried. It is process-local and exists so that `revoke()`
+/// can report `RevokeIncomplete` instead of `Ok`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditUnsettled {
+    /// Scope hash of the refusing Task/Attempt pair.
+    pub scope_hash: String,
+    /// Session hash of the refusing session.
+    pub session_hash: String,
+    /// Call hash, when the request carried a call id.
+    pub call_hash: Option<String>,
+    /// Tool hash.
+    pub tool_hash: String,
+    /// Fixed reason category (`permission audit unavailable`).
+    pub reason: &'static str,
+}
+
+/// One admitted brain tool call.
+///
+/// Constructed only by the brain-tool handler **inside the binding-table lock**, after the
+/// binding was found `Active` and the call was registered in flight on the binding's scope. The
+/// guard spans the call's whole life: admission, the governed task, and the durable outcome.
+pub struct AdmittedToolCall {
+    /// The root Attempt's registered scope; never supplied by the caller.
+    pub scope: Arc<ToolExecutionScope>,
+    /// Admission-registered in-flight guard, moved into the governed task by the executor.
+    pub in_flight: InFlightGuard,
+}
+
+impl std::fmt::Debug for AdmittedToolCall {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdmittedToolCall")
+            .field("attempt_id", &self.scope.attempt_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Executor entry for calls that were admitted (and registered in flight) by the brain-tool
+/// mount.
+///
+/// Kept apart from `ToolExecutor::execute` so that the two brain paths cannot be mixed: this
+/// path consumes the admission-registered guard and never registers a second time, while the
+/// model-provider path keeps the plain `execute()` with its internal registration.
+#[async_trait]
+pub trait AdmissionAwareToolExecutor: Send + Sync {
+    /// Runs one admitted call. The implementation moves `admitted.in_flight` into the governed
+    /// task and returns its receiver; the handler future holds no guard afterwards.
+    async fn execute_admitted(
+        &self,
+        admitted: AdmittedToolCall,
+        request: &ToolCallRequest,
+    ) -> Result<ToolCallOutcome, ToolError>;
+}
+
+/// Lifecycle of one brain-tool mount (octog/octog#107 v1.2 §5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountState {
+    /// Mount created, token registered, bridge dir written.
+    Pending,
+    /// The handler observed the relay's MCP `initialize`.
+    TransportReady,
+    /// The handler answered `tools/list` from the frozen manifest and recorded its digest.
+    ManifestVerified,
+    /// `session/new` returned, `session_id` bound; the only state that admits `tools/call`.
+    Active,
+    /// Terminal, absorbing: no event changes it and every request is refused.
+    Revoked,
+}
+
+impl MountState {
+    /// Stable log/event label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::TransportReady => "transport-ready",
+            Self::ManifestVerified => "manifest-verified",
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+/// Outcome of a mount transition attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    /// The event was applied.
+    Applied,
+    /// The event's milestone was already reached; nothing changed.
+    Duplicate,
+    /// The event cannot legally apply; the binding was revoked.
+    Illegal,
+}
+
+/// One brain session's mount binding.
+pub struct BrainSessionBinding {
+    /// Random 128-bit mount identifier (hex).
+    pub mount_id: String,
+    /// Root Task the mount serves.
+    pub root_task_id: TaskId,
+    /// Root Attempt whose scope is registered; the mount dies with it.
+    pub attempt_id: AttemptId,
+    /// ACP `session_id`, bound in Phase B.
+    pub session_id: Option<String>,
+    /// The root Attempt's scope; the only scope a brain call may run under.
+    pub scope: Arc<ToolExecutionScope>,
+    state: MountState,
+    initialize_observed: bool,
+    manifest_served: bool,
+    session_bound: bool,
+}
+
+impl BrainSessionBinding {
+    /// Registers a binding in `Pending` with no `session_id` yet.
+    pub fn new(
+        mount_id: String,
+        root_task_id: TaskId,
+        attempt_id: AttemptId,
+        scope: Arc<ToolExecutionScope>,
+    ) -> Self {
+        Self {
+            mount_id,
+            root_task_id,
+            attempt_id,
+            session_id: None,
+            scope,
+            state: MountState::Pending,
+            initialize_observed: false,
+            manifest_served: false,
+            session_bound: false,
+        }
+    }
+
+    /// Current mount state.
+    pub fn state(&self) -> MountState {
+        self.state
+    }
+
+    /// Attempts to advance to `TransportReady` on an observed relay `initialize`.
+    ///
+    /// Idempotent per milestone: a duplicate `initialize` on a live binding answers `Duplicate`
+    /// and changes nothing. On a `Revoked` binding it is absorbed (`Duplicate`), never
+    /// re-activated.
+    pub fn observe_initialize(&mut self) -> Transition {
+        match self.state {
+            MountState::Revoked => Transition::Duplicate,
+            _ if self.initialize_observed => Transition::Duplicate,
+            MountState::Pending => {
+                self.initialize_observed = true;
+                self.state = MountState::TransportReady;
+                Transition::Applied
+            }
+            _ => Transition::Illegal,
+        }
+    }
+
+    /// Attempts to advance to `ManifestVerified` after `tools/list` was answered from the frozen
+    /// manifest.
+    ///
+    /// `initialize_observed` is required: a `tools/list` that arrives before `initialize` is an
+    /// illegal transition. A repeat after the milestone (including in `Active`) is a legitimate
+    /// client refresh and never a regression.
+    pub fn observe_manifest_served(&mut self) -> Transition {
+        match self.state {
+            MountState::Revoked => Transition::Duplicate,
+            _ if self.manifest_served => Transition::Duplicate,
+            _ if !self.initialize_observed => Transition::Illegal,
+            MountState::TransportReady => {
+                self.manifest_served = true;
+                self.state = MountState::ManifestVerified;
+                Transition::Applied
+            }
+            _ => Transition::Illegal,
+        }
+    }
+
+    /// Attempts Phase B: binds `session_id` and advances to `Active`.
+    ///
+    /// Requires `ManifestVerified`. Re-binding the same id is a no-op; a different id, or a
+    /// bind before the manifest was served, is illegal. A late bind on a `Revoked` binding is
+    /// absorbed.
+    pub fn bind_session(&mut self, session_id: &str) -> Transition {
+        match self.state {
+            MountState::Revoked => Transition::Duplicate,
+            _ if self.session_bound => {
+                if self.session_id.as_deref() == Some(session_id) {
+                    Transition::Duplicate
+                } else {
+                    Transition::Illegal
+                }
+            }
+            MountState::ManifestVerified => {
+                self.session_id = Some(session_id.to_owned());
+                self.session_bound = true;
+                self.state = MountState::Active;
+                Transition::Applied
+            }
+            _ => Transition::Illegal,
+        }
+    }
+
+    /// Whether `session/new` was sent for this mount (Phase B ran, whatever its outcome).
+    pub fn session_requested(&self) -> bool {
+        self.session_bound
+    }
+
+    /// Terminal transition from any state; idempotent.
+    pub fn revoke(&mut self) {
+        self.state = MountState::Revoked;
+    }
+
+    /// Whether the mount currently admits `tools/call`.
+    pub fn admits_calls(&self) -> bool {
+        self.state == MountState::Active
+    }
+}
+
+impl std::fmt::Debug for BrainSessionBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BrainSessionBinding")
+            .field("mount_id", &self.mount_id)
+            .field("root_task_id", &self.root_task_id.as_str())
+            .field("attempt_id", &self.attempt_id.as_str())
+            .field("session_id", &self.session_id)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// Why a brain `tools/call` was refused before it reached the governed executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRefusal {
+    /// No binding is registered for the presented token hash.
+    UnknownToken,
+    /// The binding is not `Active`.
+    NotActive,
+    /// The binding's Attempt is no longer the live root Attempt.
+    AttemptEnded,
+}
+
+impl AdmissionRefusal {
+    /// Fixed, sanitized category returned to the MCP client.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownToken => "mount binding is unknown",
+            Self::NotActive => "mount is not active",
+            Self::AttemptEnded => "mount attempt has ended",
+        }
+    }
+}
+
+/// Admission decision under the binding-table lock.
+pub enum Admission {
+    /// The call may proceed to the governed executor.
+    Admitted(AdmittedToolCall),
+    /// Refused before the executor; nothing was registered.
+    Refused(AdmissionRefusal),
+}
+
+/// Outcome of [`BrainBindingTable::revoke`].
+#[derive(Debug, Default)]
+pub struct RevokeOutcome {
+    /// `mount_id`s whose bindings were revoked by this call (empty when already revoked).
+    pub revoked: Vec<String>,
+    /// Sanitized `audit_unsettled` entries published by calls of the revoked scopes.
+    pub unsettled: Vec<(String, AuditUnsettled)>,
+}
+
+impl RevokeOutcome {
+    /// Whether every revoked call settled; `false` means the root must be parked.
+    pub fn complete(&self) -> bool {
+        self.unsettled.is_empty()
+    }
+}
+
+/// Process-wide binding table keyed by token hash.
+///
+/// One synchronous lock guards every read of `state`, every transition and the Revoke
+/// linearization: `revoke()` sets `Revoked` and cancels the scope **under the lock**, so the set
+/// of calls that may still register is closed when the lock is released. The plaintext token is
+/// never a key; only its SHA-256. A revoked binding's key is never re-registered.
+#[derive(Default)]
+pub struct BrainBindingTable {
+    bindings: Mutex<std::collections::HashMap<String, Arc<Mutex<BrainSessionBinding>>>>,
+}
+
+impl std::fmt::Debug for BrainBindingTable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BrainBindingTable")
+            .field(
+                "bindings",
+                &self.bindings.lock().map(|b| b.len()).unwrap_or(0),
+            )
+            .finish()
+    }
+}
+
+impl BrainBindingTable {
+    /// Creates an empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a binding under `token_hash`. A key that already exists (even revoked) is
+    /// refused: a new session must mint a new identity.
+    pub fn register(
+        &self,
+        token_hash: &str,
+        binding: BrainSessionBinding,
+    ) -> Result<(), BrainSessionBinding> {
+        let mut bindings = self
+            .bindings
+            .lock()
+            .expect("binding table lock is not poisoned");
+        if bindings.contains_key(token_hash) {
+            return Err(binding);
+        }
+        bindings.insert(token_hash.to_owned(), Arc::new(Mutex::new(binding)));
+        Ok(())
+    }
+
+    /// Looks up a binding by token hash for an inspection (no transition).
+    pub fn lookup(&self, token_hash: &str) -> Option<Arc<Mutex<BrainSessionBinding>>> {
+        self.bindings
+            .lock()
+            .expect("binding table lock is not poisoned")
+            .get(token_hash)
+            .cloned()
+    }
+
+    /// Finds the binding of one mount id.
+    pub fn by_mount_id(&self, mount_id: &str) -> Option<Arc<Mutex<BrainSessionBinding>>> {
+        self.bindings
+            .lock()
+            .expect("binding table lock is not poisoned")
+            .values()
+            .find(|binding| {
+                binding
+                    .lock()
+                    .is_ok_and(|binding| binding.mount_id == mount_id)
+            })
+            .cloned()
+    }
+
+    /// Admits one `tools/call` as one indivisible step under the table lock.
+    ///
+    /// Enforcement point: the binding must be `Active`, its `attempt_id` must equal the live
+    /// root Attempt, and the call is registered in flight on the binding's scope **before the
+    /// lock is released**. Nothing the caller supplies (args, meta, a claimed scope or attempt)
+    /// is read.
+    pub fn admit(&self, token_hash: &str, live_attempt: &AttemptId) -> Admission {
+        // The table lock is taken first and held across the in-flight registration so that a
+        // concurrent `revoke()` (which also takes the table lock) sees a closed in-flight set.
+        let bindings = self
+            .bindings
+            .lock()
+            .expect("binding table lock is not poisoned");
+        let Some(binding) = bindings.get(token_hash) else {
+            return Admission::Refused(AdmissionRefusal::UnknownToken);
+        };
+        let guard = binding.lock().expect("binding lock is not poisoned");
+        if guard.state == MountState::Revoked {
+            return Admission::Refused(AdmissionRefusal::NotActive);
+        }
+        if !guard.admits_calls() {
+            return Admission::Refused(AdmissionRefusal::NotActive);
+        }
+        if guard.attempt_id != *live_attempt {
+            return Admission::Refused(AdmissionRefusal::AttemptEnded);
+        }
+        let scope = Arc::clone(&guard.scope);
+        let in_flight = scope.enter_in_flight();
+        drop(guard);
+        drop(bindings);
+        Admission::Admitted(AdmittedToolCall { scope, in_flight })
+    }
+
+    /// Revokes the binding of one mount: state, then `cancel()` (the linearization point), then
+    /// the gate barrier and `wait_idle`, then the audit snapshot.
+    ///
+    /// Returns the outcome with every `audit_unsettled` entry published by the scope. The caller
+    /// parks the root when `complete()` is `false`. Idempotent: a second call finds the binding
+    /// already `Revoked`, still runs the barrier and the wait (an in-flight call admitted before
+    /// the first revoke may still be running), and returns the same unsettled entries.
+    pub async fn revoke(&self, mount_id: &str) -> Option<RevokeOutcome> {
+        let binding = self.by_mount_id(mount_id)?;
+        let (scope, newly_revoked) = {
+            // Step 1 and 2 under one table lock: close registration, then cancel.
+            let bindings = self
+                .bindings
+                .lock()
+                .expect("binding table lock is not poisoned");
+            let mut guard = binding.lock().expect("binding lock is not poisoned");
+            let was_revoked = guard.state == MountState::Revoked;
+            guard.revoke();
+            let scope = Arc::clone(&guard.scope);
+            drop(guard);
+            drop(bindings);
+            scope.cancellation.cancel();
+            (scope, !was_revoked)
+        };
+        scope.revoke_barrier().await;
+        scope.wait_idle().await;
+        let unsettled = scope
+            .audit_unsettled()
+            .into_iter()
+            .map(|entry| (mount_id.to_owned(), entry))
+            .collect();
+        Some(RevokeOutcome {
+            revoked: newly_revoked
+                .then(|| mount_id.to_owned())
+                .into_iter()
+                .collect(),
+            unsettled,
+        })
+    }
+
+    /// Number of registered bindings, including revoked ones.
+    pub fn len(&self) -> usize {
+        self.bindings
+            .lock()
+            .map(|bindings| bindings.len())
+            .unwrap_or(0)
+    }
+
+    /// Whether the table holds no binding.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Keeps a weak handle to a registered binding so handlers can transition it without owning the
+/// table.
+pub type BindingHandle = Weak<Mutex<BrainSessionBinding>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> Arc<ToolExecutionScope> {
+        Arc::new(ToolExecutionScope::new(
+            TaskId::new("run.t"),
+            AttemptId::new("run.t.a1"),
+            SessionId::new("s"),
+            Track::Chat,
+            ".".to_string(),
+            String::new(),
+            None,
+            CancellationToken::new(),
+        ))
+    }
+
+    fn new_binding() -> BrainSessionBinding {
+        BrainSessionBinding::new(
+            "m1".to_string(),
+            TaskId::new("run.t"),
+            AttemptId::new("run.t.a1"),
+            scope(),
+        )
+    }
+
+    #[test]
+    fn legal_path_reaches_active_and_admits() {
+        let mut binding = new_binding();
+        assert_eq!(binding.state(), MountState::Pending);
+        assert_eq!(binding.observe_initialize(), Transition::Applied);
+        assert_eq!(binding.state(), MountState::TransportReady);
+        assert_eq!(binding.observe_manifest_served(), Transition::Applied);
+        assert_eq!(binding.state(), MountState::ManifestVerified);
+        assert_eq!(binding.bind_session("sid"), Transition::Applied);
+        assert_eq!(binding.state(), MountState::Active);
+        assert!(binding.admits_calls());
+    }
+
+    #[test]
+    fn illegal_transitions_revoke_and_revoked_absorbs() {
+        let mut binding = new_binding();
+        // tools/list before initialize
+        assert_eq!(binding.observe_manifest_served(), Transition::Illegal);
+        binding.revoke();
+        assert_eq!(binding.state(), MountState::Revoked);
+        assert_eq!(binding.observe_initialize(), Transition::Duplicate);
+        assert_eq!(binding.observe_manifest_served(), Transition::Duplicate);
+        assert_eq!(binding.bind_session("sid"), Transition::Duplicate);
+        assert_eq!(binding.state(), MountState::Revoked);
+
+        let mut early = new_binding();
+        assert_eq!(early.bind_session("sid"), Transition::Illegal);
+
+        let mut other = new_binding();
+        assert_eq!(other.observe_initialize(), Transition::Applied);
+        assert_eq!(other.observe_manifest_served(), Transition::Applied);
+        assert_eq!(other.bind_session("sid"), Transition::Applied);
+        assert_eq!(other.bind_session("other"), Transition::Illegal);
+        assert_eq!(other.bind_session("sid"), Transition::Duplicate);
+    }
+
+    #[test]
+    fn duplicate_milestones_never_regress_a_later_state() {
+        let mut binding = new_binding();
+        assert_eq!(binding.observe_initialize(), Transition::Applied);
+        assert_eq!(binding.observe_manifest_served(), Transition::Applied);
+        assert_eq!(binding.bind_session("sid"), Transition::Applied);
+        assert_eq!(binding.observe_manifest_served(), Transition::Duplicate);
+        assert_eq!(binding.observe_initialize(), Transition::Duplicate);
+        assert_eq!(binding.state(), MountState::Active);
+    }
+
+    #[tokio::test]
+    async fn table_admits_only_active_and_closes_registration_on_revoke() {
+        let table = BrainBindingTable::new();
+        let mut binding = new_binding();
+        binding.observe_initialize();
+        binding.observe_manifest_served();
+        binding.bind_session("sid");
+        table.register("h", binding).expect("register");
+        let attempt = AttemptId::new("run.t.a1");
+        let Admission::Admitted(call) = table.admit("h", &attempt) else {
+            panic!("active binding admits");
+        };
+        assert_eq!(call.scope.in_flight_count(), 1);
+        drop(call);
+        assert_eq!(
+            table
+                .lookup("h")
+                .unwrap()
+                .lock()
+                .unwrap()
+                .scope
+                .in_flight_count(),
+            0
+        );
+        assert!(matches!(
+            table.admit("missing", &attempt),
+            Admission::Refused(AdmissionRefusal::UnknownToken)
+        ));
+        assert!(matches!(
+            table.admit("h", &AttemptId::new("run.t.a2")),
+            Admission::Refused(AdmissionRefusal::AttemptEnded)
+        ));
+        let outcome = table.revoke("m1").await.unwrap();
+        assert!(outcome.complete());
+        assert!(matches!(
+            table.admit("h", &attempt),
+            Admission::Refused(AdmissionRefusal::NotActive)
+        ));
+        assert!(table.register("h", new_binding()).is_err());
+    }
+
+    #[tokio::test]
+    async fn revoke_waits_for_an_admitted_call_to_publish() {
+        let table = BrainBindingTable::new();
+        let mut binding = new_binding();
+        binding.observe_initialize();
+        binding.observe_manifest_served();
+        binding.bind_session("sid");
+        table.register("h", binding).expect("register");
+        let scope = table.lookup("h").unwrap().lock().unwrap().scope.clone();
+        let Admission::Admitted(call) = table.admit("h", &AttemptId::new("run.t.a1")) else {
+            panic!("admit");
+        };
+        let holder = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(call);
+        });
+        let revoke = tokio::spawn(async move { table.revoke("m1").await });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(scope.is_cancelled());
+        assert!(
+            !revoke.is_finished(),
+            "revoke must not return while a registered call is pending"
+        );
+        holder.await.unwrap();
+        assert!(revoke.await.unwrap().unwrap().complete());
+    }
+
+    #[tokio::test]
+    async fn gate_blocks_revoke_until_the_upstream_returns() {
+        let scope = scope();
+        let guard = scope.enter_upstream().await;
+        let barrier = tokio::spawn({
+            let scope = scope.clone();
+            async move { scope.revoke_barrier().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(!barrier.is_finished());
+        drop(guard);
+        barrier.await.unwrap();
+    }
+
+    #[test]
+    fn audit_unsettled_is_published_then_snapshotted() {
+        let scope = scope();
+        assert!(scope.audit_unsettled().is_empty());
+        scope.publish_audit_unsettled(AuditUnsettled {
+            scope_hash: "s".to_string(),
+            session_hash: "x".to_string(),
+            call_hash: None,
+            tool_hash: "t".to_string(),
+            reason: "permission audit unavailable",
+        });
+        assert_eq!(scope.audit_unsettled().len(), 1);
+    }
 }

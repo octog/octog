@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
+#[cfg(feature = "test-seams")]
+use futures_util::future::BoxFuture;
 
 use crate::contracts::errors::{PermissionError, StorageError, ToolError};
 use crate::contracts::models::OperationId;
@@ -24,7 +26,13 @@ use crate::contracts::ports::{
 };
 use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::policy::blast_radius_action;
-use crate::kernel::policy_scope::{ToolCallRecord, ToolExecutionScope, current_tool_scope};
+use crate::kernel::policy_scope::{
+    AdmissionAwareToolExecutor, AdmittedToolCall, AuditUnsettled, ToolCallRecord,
+    ToolExecutionScope, current_tool_scope,
+};
+
+/// Fixed reason category of a refusal whose durable audit write failed.
+pub const AUDIT_UNAVAILABLE: &str = "permission audit unavailable";
 
 /// Governed executor that refuses calls without a durable operation binding.
 ///
@@ -42,6 +50,49 @@ struct GovernedState {
     upstream: Arc<dyn ToolExecutor>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     sequence: AtomicU64,
+    /// Test seam only (`test-seams`): the `permission_denials` write goes through this sink. In
+    /// production the sink is exactly `operations.append_permission_denial`.
+    #[cfg(feature = "test-seams")]
+    audit_sink: AuditSink,
+}
+
+/// Where a refusal's `permission_denials` row is written.
+#[cfg(feature = "test-seams")]
+type DenialWrite<'a> = BoxFuture<'a, Result<(), StorageError>>;
+
+#[cfg(feature = "test-seams")]
+type AuditSink = Arc<dyn Fn(PermissionDenial) -> DenialWrite<'static> + Send + Sync>;
+
+#[cfg(feature = "test-seams")]
+fn store_sink(operations: Arc<dyn ToolOperationLedger>) -> AuditSink {
+    Arc::new(move |row: PermissionDenial| {
+        let operations = Arc::clone(&operations);
+        Box::pin(async move { operations.append_permission_denial(row).await })
+    })
+}
+
+impl LedgerBoundToolExecutor {
+    /// Test seam only (`test-seams`): builds the executor with an injected `permission_denials`
+    /// sink so a forced write failure drives the real `refuse()` branch. Never compiled into a
+    /// production build.
+    #[cfg(feature = "test-seams")]
+    pub fn new_with_audit_sink(
+        permission: Arc<dyn PermissionHandler>,
+        operations: Arc<dyn ToolOperationLedger>,
+        upstream: Arc<dyn ToolExecutor>,
+        sink: Arc<dyn Fn(PermissionDenial) -> DenialWrite<'static> + Send + Sync>,
+    ) -> Self {
+        Self {
+            state: Some(Arc::new(GovernedState {
+                permission,
+                operations,
+                upstream,
+                clock: Arc::new(system_epoch_millis),
+                sequence: AtomicU64::new(0),
+                audit_sink: sink,
+            })),
+        }
+    }
 }
 
 impl std::fmt::Debug for LedgerBoundToolExecutor {
@@ -63,10 +114,12 @@ impl LedgerBoundToolExecutor {
         Self {
             state: Some(Arc::new(GovernedState {
                 permission,
-                operations,
+                operations: Arc::clone(&operations),
                 upstream,
                 clock: Arc::new(system_epoch_millis),
                 sequence: AtomicU64::new(0),
+                #[cfg(feature = "test-seams")]
+                audit_sink: store_sink(operations),
             })),
         }
     }
@@ -84,10 +137,12 @@ impl LedgerBoundToolExecutor {
         Self {
             state: Some(Arc::new(GovernedState {
                 permission,
-                operations,
+                operations: Arc::clone(&operations),
                 upstream,
                 clock,
                 sequence,
+                #[cfg(feature = "test-seams")]
+                audit_sink: store_sink(operations),
             })),
         }
     }
@@ -142,13 +197,67 @@ impl ToolExecutor for LedgerBoundToolExecutor {
     }
 }
 
+#[async_trait]
+impl AdmissionAwareToolExecutor for LedgerBoundToolExecutor {
+    /// Brain-mount path (octog/octog#107 v1.2 §5.5): the call was admitted and registered in
+    /// flight by the handler under the binding-table lock. The admission-registered guard is
+    /// **moved into the spawned governed task**, so cancelling the handler future (an MCP client
+    /// disconnect) changes nothing: the task still reaches a published outcome and only then
+    /// releases the guard. This path never registers a second time and never reads the task-local
+    /// scope, which is what keeps the two brain paths from being mixed.
+    async fn execute_admitted(
+        &self,
+        admitted: AdmittedToolCall,
+        request: &ToolCallRequest,
+    ) -> Result<ToolCallOutcome, ToolError> {
+        let Some(state) = self.state.clone() else {
+            return Err(ToolError::LedgerBindingUnavailable {
+                tool: request.normalized_name.clone(),
+            });
+        };
+        let AdmittedToolCall { scope, in_flight } = admitted;
+        let request = request.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let task_scope = Arc::clone(&scope);
+            let outcome = crate::kernel::policy_scope::with_tool_scope(scope, async move {
+                state.run(request, &task_scope).await
+            })
+            .await;
+            // The guard is released only here: after the task published its result.
+            drop(in_flight);
+            let _ = sender.send(outcome);
+        });
+        receiver.await.unwrap_or_else(|_| {
+            Err(ToolError::Failed {
+                tool: String::new(),
+                reason: "the governed tool task stopped without a result".to_string(),
+            })
+        })
+    }
+}
+
 impl GovernedState {
+    /// Writes the `permission_denials` audit row through the production store (or the injected
+    /// sink under `test-seams`).
+    async fn write_audit(&self, row: PermissionDenial) -> Result<(), StorageError> {
+        #[cfg(feature = "test-seams")]
+        {
+            let write = (self.audit_sink)(row);
+            write.await
+        }
+        #[cfg(not(feature = "test-seams"))]
+        {
+            self.operations.append_permission_denial(row).await
+        }
+    }
+
     async fn refuse(
         &self,
         scope: &ToolExecutionScope,
         request: &ToolCallRequest,
         exit: DenialExit,
-        mut reason: String,
+        reason: String,
     ) -> ToolError {
         let row = PermissionDenial {
             source: DenialSource::Governed,
@@ -160,9 +269,30 @@ impl GovernedState {
             exit,
             timestamp_millis: (self.clock)(),
         };
-        // Audit failure must never turn a denial into a retryable operation.
-        if self.operations.append_permission_denial(row).await.is_err() {
-            reason.push_str(" (permission audit unavailable)");
+        test_hook::after_deny_before_audit().await;
+        // Audit failure must never turn a denial into a retryable operation, and the call is not
+        // settled: publish the sanitized failure on the scope so `revoke()` reports
+        // `RevokeIncomplete` and the root is parked (octog/octog#107 v1.2 §5.5).
+        if self.write_audit(row.clone()).await.is_err() {
+            scope.publish_audit_unsettled(AuditUnsettled {
+                scope_hash: row.scope_hash,
+                session_hash: row.session_hash,
+                call_hash: row.call_hash,
+                tool_hash: row.tool_hash,
+                reason: AUDIT_UNAVAILABLE,
+            });
+            record(
+                scope,
+                request,
+                false,
+                None,
+                Some(AUDIT_UNAVAILABLE.to_string()),
+                None,
+            );
+            return ToolError::Failed {
+                tool: request.normalized_name.clone(),
+                reason: AUDIT_UNAVAILABLE.to_string(),
+            };
         }
         record(scope, request, false, None, Some(reason.clone()), None);
         ToolError::Denied {
@@ -177,6 +307,7 @@ impl GovernedState {
         scope: &ToolExecutionScope,
     ) -> Result<ToolCallOutcome, ToolError> {
         let tool = request.normalized_name.clone();
+        test_hook::before_permission_decision().await;
         let permission_request = PermissionRequest {
             session_id: scope.session_id.clone(),
             task_id: Some(scope.task_id.clone()),
@@ -243,7 +374,16 @@ impl GovernedState {
             return Err(ToolError::Failed { tool, reason });
         }
 
+        test_hook::after_executing_commit().await;
+        // Upstream gate (octog/octog#107 v1.2 §5.5): the read guard is taken after the
+        // `Executing` commit and held across the cancellation check **and** the upstream call.
+        // A `revoke()` that completed `cancel()` before this guard was acquired is always
+        // observed; a `revoke()` that starts afterwards waits (in `revoke_barrier`) until the
+        // upstream returned. Gate admission is an irrevocable execution commitment: a call past
+        // this check runs its upstream to completion and records its real terminal row.
+        let gate = scope.enter_upstream().await;
         if scope.is_cancelled() {
+            drop(gate);
             let reason = "cancelled before the upstream call started".to_string();
             match self
                 .finish(
@@ -282,8 +422,12 @@ impl GovernedState {
             }
         }
 
-        match self.upstream.execute(&request).await {
+        let upstream = self.upstream.execute(&request).await;
+        drop(gate);
+        test_hook::after_upstream_return().await;
+        match upstream {
             Ok(outcome) => {
+                test_hook::before_terminal_commit().await;
                 let result_json = Some(outcome.output_json.clone());
                 let operation_outcome = if outcome.ok {
                     OperationOutcome::Succeeded
@@ -321,6 +465,7 @@ impl GovernedState {
             Err(ToolError::Cancelled { reason, .. }) => {
                 // Cancellation is recorded only after the upstream confirmed the stop: the
                 // cancellation record and the `Cancelled` terminal row share one transaction.
+                test_hook::before_terminal_commit().await;
                 match self
                     .finish(
                         operation_id.as_str(),
@@ -376,6 +521,7 @@ impl GovernedState {
             Err(error) => {
                 let reason = error.to_string();
                 let output_json = serde_json::json!({ "error": reason }).to_string();
+                test_hook::before_terminal_commit().await;
                 match self
                     .finish(
                         operation_id.as_str(),
@@ -451,6 +597,134 @@ impl GovernedState {
         OperationId::new(format!("op-{random_hex}"))
     }
 }
+
+/// Interleaving hooks for the Revoke / ledger-write race rows (octog/octog#107 M-21, M-25).
+///
+/// Under `test-seams` each hook is a process-wide `Mutex<Option<..>>` slot a test registers
+/// through [`HookRegistration`]; the RAII guard clears the slot on drop so a failed or panicked
+/// test cannot leave a barrier behind. Without the feature every hook is a no-op and no slot,
+/// registration API or barrier code exists.
+mod test_hook {
+    #[cfg(not(feature = "test-seams"))]
+    macro_rules! no_op {
+        ($($name:ident),* $(,)?) => {
+            $(pub(in crate::runtime) async fn $name() {})*
+        };
+    }
+    #[cfg(not(feature = "test-seams"))]
+    no_op!(
+        before_permission_decision,
+        after_deny_before_audit,
+        after_executing_commit,
+        after_upstream_return,
+        before_terminal_commit,
+    );
+
+    #[cfg(feature = "test-seams")]
+    pub use seams::Hook;
+    #[cfg(feature = "test-seams")]
+    pub use seams::*;
+
+    /// Test seams: hook points, hook registration and the hook type.
+    #[cfg(feature = "test-seams")]
+    pub mod seams {
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        /// Point a hook is attached to, in governed-path order.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum HookPoint {
+            /// Before the `PermissionHandler` is consulted.
+            BeforePermissionDecision,
+            /// After a `Deny` decision, inside `refuse()` before the `permission_denials` write.
+            AfterDenyBeforeAudit,
+            /// After the `Executing` commit, before the gate read guard is requested.
+            AfterExecutingCommit,
+            /// After the upstream returned, before the terminal commit.
+            AfterUpstreamReturn,
+            /// Immediately before the terminal `finish_tool_operation` call.
+            BeforeTerminalCommit,
+        }
+
+        /// Hook closure a test installs; it may block to act as a barrier.
+        pub type Hook = Arc<dyn Fn() + Send + Sync>;
+
+        type Slot = Mutex<Option<Hook>>;
+
+        static BEFORE_PERMISSION: OnceLock<Slot> = OnceLock::new();
+        static AFTER_DENY: OnceLock<Slot> = OnceLock::new();
+        static AFTER_EXECUTING: OnceLock<Slot> = OnceLock::new();
+        static AFTER_UPSTREAM: OnceLock<Slot> = OnceLock::new();
+        static BEFORE_TERMINAL: OnceLock<Slot> = OnceLock::new();
+
+        fn cell_of(point: HookPoint) -> &'static Slot {
+            match point {
+                HookPoint::BeforePermissionDecision => &BEFORE_PERMISSION,
+                HookPoint::AfterDenyBeforeAudit => &AFTER_DENY,
+                HookPoint::AfterExecutingCommit => &AFTER_EXECUTING,
+                HookPoint::AfterUpstreamReturn => &AFTER_UPSTREAM,
+                HookPoint::BeforeTerminalCommit => &BEFORE_TERMINAL,
+            }
+            .get_or_init(|| Mutex::new(None))
+        }
+
+        async fn run(point: HookPoint) {
+            let hook = cell_of(point).lock().ok().and_then(|guard| guard.clone());
+            if let Some(hook) = hook {
+                // The hook may block: a test uses it as a barrier, so it must not stall the
+                // runtime's worker thread the governed task runs on.
+                tokio::task::spawn_blocking(move || hook()).await.ok();
+            }
+        }
+
+        pub(in crate::runtime) async fn before_permission_decision() {
+            run(HookPoint::BeforePermissionDecision).await
+        }
+        pub(in crate::runtime) async fn after_deny_before_audit() {
+            run(HookPoint::AfterDenyBeforeAudit).await
+        }
+        pub(in crate::runtime) async fn after_executing_commit() {
+            run(HookPoint::AfterExecutingCommit).await
+        }
+        pub(in crate::runtime) async fn after_upstream_return() {
+            run(HookPoint::AfterUpstreamReturn).await
+        }
+        pub(in crate::runtime) async fn before_terminal_commit() {
+            run(HookPoint::BeforeTerminalCommit).await
+        }
+
+        /// Installs `hook` at `point` until the returned guard is dropped.
+        ///
+        /// Fails when the slot is already occupied, so two tests can never share a barrier.
+        pub fn register(point: HookPoint, hook: Hook) -> Result<HookRegistration, HookPoint> {
+            let mut guard = cell_of(point)
+                .lock()
+                .expect("hook slot lock is not poisoned");
+            if guard.is_some() {
+                return Err(point);
+            }
+            *guard = Some(hook);
+            drop(guard);
+            Ok(HookRegistration { point })
+        }
+
+        /// Clears its slot on drop.
+        #[derive(Debug)]
+        pub struct HookRegistration {
+            point: HookPoint,
+        }
+
+        impl Drop for HookRegistration {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = cell_of(self.point).lock() {
+                    *guard = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-seams")]
+pub use test_hook::{Hook, HookPoint, HookRegistration, register as register_hook};
 
 fn record(
     scope: &ToolExecutionScope,

@@ -20,6 +20,13 @@ path = "src/lib.rs"
 name = "octog"
 path = "src/main.rs"
 
+# Test seams for the Revoke / ledger-write interleaving rows of octog/octog#107 (M-21, M-25).
+# Empty and non-default: integration tests are external users of the library, so a `#[cfg(test)]`
+# seam would not compile into them. No production build, `cargo run` or default CI command
+# enables it, and the hook code is compiled out of production builds.
+[features]
+test-seams = []
+
 [workspace]
 resolver = "3"
 members = ["crates/octog-supervisor", "tools/archcheck", "tools/octog-eval"]
