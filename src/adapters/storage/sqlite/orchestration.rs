@@ -1446,11 +1446,9 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
             tx.commit().await.map_err(unavailable)?;
             return Ok(WakeOutcome::NotParked);
         }
-        let through_seq = if failed > 0 {
-            latest_seq(&mut tx, parent_task_id).await?
-        } else {
-            i64::MAX
-        };
+        // Acknowledge only the entries that exist now: a later batch must still be able
+        // to wake this parent at once (#136 A-08).
+        let through_seq = latest_seq(&mut tx, parent_task_id).await?;
         let outcome = Self::wake_in(
             &mut tx,
             parent_task_id,

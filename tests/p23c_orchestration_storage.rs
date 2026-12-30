@@ -969,6 +969,134 @@ async fn c13_failure_delivered_while_running_wakes_the_re_parked_parent() {
     );
 }
 
+/// #136 A-08 / A-01: the acknowledgement of a settled wake covers only the entries that
+/// existed at that wake. A later batch whose child fails while a sibling is live must
+/// still wake the re-parked parent at once.
+#[tokio::test]
+async fn c14_settled_wake_does_not_suppress_a_later_batch_failure() {
+    let (pool, _temp) = pool().await;
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    let waits = SqliteParentWaitRepository::new(pool.clone());
+    let subtasks = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    for title in ["first", "second"] {
+        subtasks
+            .create_child(CreateChildRequest {
+                lineage: lineage(&format!("child-{title}"), "parent", "att", title, "acp:pi"),
+                quota_limit: 6,
+                timestamp_millis: 1,
+            })
+            .await
+            .unwrap();
+    }
+    // Both children settle while the parent is `Running`: the entry is recorded, and the
+    // run path's `wake_settled` after the park is what wakes the parent.
+    sqlx::query("UPDATE tasks SET status='completed' WHERE id IN ('child-first','child-second')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !inbox
+            .deliver_and_wake(InboxDelivery {
+                parent_task_id: TaskId::new("parent"),
+                key: "child-first-completed".to_string(),
+                child_task_id: TaskId::new("child-first"),
+                kind: InboxKind::Completed,
+                timestamp_millis: 20,
+            })
+            .await
+            .unwrap(),
+        "nothing to wake while the parent is Running"
+    );
+    assert_eq!(
+        waits
+            .park(
+                ParentWait {
+                    parent_task_id: TaskId::new("parent"),
+                    parent_attempt_id: AttemptId::new("att"),
+                    deadline_millis: 5_000,
+                },
+                10,
+            )
+            .await
+            .unwrap(),
+        ParkOutcome::Parked
+    );
+    assert!(
+        waits
+            .wake_settled(&TaskId::new("parent"), 21)
+            .await
+            .unwrap()
+            == WakeOutcome::Woken,
+        "the settled entries wake the parent once it parks"
+    );
+    sqlx::query("UPDATE agent_inbox SET consumed_at_millis = 30 WHERE parent_task_id='parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The resumed turn dispatches a second batch; one child fails while its sibling is live.
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for title in ["live", "failed"] {
+        subtasks
+            .create_child(CreateChildRequest {
+                lineage: lineage(&format!("batch2-{title}"), "parent", "att", title, "acp:pi"),
+                quota_limit: 6,
+                timestamp_millis: 31,
+            })
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='batch2-live'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='batch2-failed'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !inbox
+            .deliver_and_wake(InboxDelivery {
+                parent_task_id: TaskId::new("parent"),
+                key: "batch2-failed-failed".to_string(),
+                child_task_id: TaskId::new("batch2-failed"),
+                kind: InboxKind::Failed,
+                timestamp_millis: 32,
+            })
+            .await
+            .unwrap(),
+        "nothing to wake while the parent is Running"
+    );
+    seed_attempt(&pool, "parent", "att-2", false).await;
+    assert_eq!(
+        waits
+            .park(
+                ParentWait {
+                    parent_task_id: TaskId::new("parent"),
+                    parent_attempt_id: AttemptId::new("att-2"),
+                    deadline_millis: 5_000,
+                },
+                40,
+            )
+            .await
+            .unwrap(),
+        ParkOutcome::Parked
+    );
+    assert_eq!(
+        waits
+            .wake_settled(&TaskId::new("parent"), 41)
+            .await
+            .unwrap(),
+        WakeOutcome::Woken,
+        "a failure of a later batch wakes the re-parked parent while a sibling is live"
+    );
+    assert_eq!(status(&pool, "parent").await, "queued");
+}
+
 /// C-20: every orchestration write of one parent gets a monotonic sequence; inbox reads
 /// observe a prefix (a completion never appears without its child creation).
 #[tokio::test]
