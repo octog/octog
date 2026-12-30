@@ -340,6 +340,7 @@ pub enum Transition {
 }
 
 /// One brain session's mount binding.
+#[derive(Clone)]
 pub struct BrainSessionBinding {
     /// Random 128-bit mount identifier (hex).
     pub mount_id: String,
@@ -528,6 +529,10 @@ impl RevokeOutcome {
     }
 }
 
+/// Lightweight tombstone capacity for revoked token hashes; only the hash is retained, never a
+/// complete binding or its scope.
+const REVOKED_BINDING_CAP: usize = 4096;
+
 /// Process-wide binding table keyed by token hash.
 ///
 /// One synchronous lock guards every read of `state`, every transition and the Revoke
@@ -536,6 +541,8 @@ impl RevokeOutcome {
 /// never a key; only its SHA-256. A revoked binding's key is never re-registered.
 pub struct BrainBindingTable {
     bindings: Mutex<std::collections::HashMap<String, Arc<Mutex<BrainSessionBinding>>>>,
+    revoked: Mutex<std::collections::HashSet<String>>,
+    revoked_states: Mutex<std::collections::HashMap<String, BrainSessionBinding>>,
 }
 
 impl Default for BrainBindingTable {
@@ -561,6 +568,8 @@ impl BrainBindingTable {
     pub fn new() -> Self {
         Self {
             bindings: Mutex::new(std::collections::HashMap::new()),
+            revoked: Mutex::new(std::collections::HashSet::new()),
+            revoked_states: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -575,7 +584,13 @@ impl BrainBindingTable {
             .bindings
             .lock()
             .expect("binding table lock is not poisoned");
-        if bindings.contains_key(token_hash) {
+        if bindings.contains_key(token_hash)
+            || self
+                .revoked
+                .lock()
+                .expect("revoked tombstone lock is not poisoned")
+                .contains(token_hash)
+        {
             return Err(binding);
         }
         bindings.insert(token_hash.to_owned(), Arc::new(Mutex::new(binding)));
@@ -589,6 +604,13 @@ impl BrainBindingTable {
             .expect("binding table lock is not poisoned")
             .get(token_hash)
             .cloned()
+            .or_else(|| {
+                self.revoked_states
+                    .lock()
+                    .expect("revoked binding lock is not poisoned")
+                    .get(token_hash)
+                    .map(|state| Arc::new(Mutex::new(state.clone())))
+            })
     }
 
     /// Finds the binding of one mount id.
@@ -651,7 +673,7 @@ impl BrainBindingTable {
     /// already `Revoked`, still runs the barrier and the wait (an in-flight call admitted before
     /// the first revoke may still be running), and returns the same unsettled entries.
     pub async fn revoke(&self, mount_id: &str) -> Option<RevokeOutcome> {
-        let binding = {
+        let (binding, token_hash) = {
             let bindings = self
                 .bindings
                 .lock()
@@ -663,9 +685,9 @@ impl BrainBindingTable {
                         .lock()
                         .is_ok_and(|binding| binding.mount_id == mount_id)
                 })
-                .map(|(_, handle)| Arc::clone(handle))?
+                .map(|(hash, handle)| (Arc::clone(handle), hash.clone()))?
         };
-        let (scope, mount_cancellation, newly_revoked) = {
+        let (scope, mount_cancellation, newly_revoked, revoked_binding) = {
             // Step 1 and 2 under one table lock: close registration, then cancel.
             let bindings = self
                 .bindings
@@ -676,13 +698,39 @@ impl BrainBindingTable {
             guard.revoke();
             let scope = Arc::clone(&guard.scope);
             let mount_cancellation = guard.mount_cancellation.clone();
+            let revoked_binding = guard.clone();
             drop(guard);
             drop(bindings);
             mount_cancellation.cancel();
-            (scope, mount_cancellation, !was_revoked)
+            (scope, mount_cancellation, !was_revoked, revoked_binding)
         };
         scope.revoke_barrier().await;
         scope.wait_idle().await;
+        self.bindings
+            .lock()
+            .expect("binding table lock is not poisoned")
+            .remove(&token_hash);
+        let mut revoked_states = self
+            .revoked_states
+            .lock()
+            .expect("revoked binding lock is not poisoned");
+        let mut revoked = self
+            .revoked
+            .lock()
+            .expect("revoked tombstone lock is not poisoned");
+        if revoked.len() >= REVOKED_BINDING_CAP
+            && let Some(oldest) = revoked.iter().next().cloned()
+        {
+            revoked.remove(&oldest);
+        }
+        revoked.insert(token_hash.clone());
+        if revoked_states.len() >= REVOKED_BINDING_CAP
+            && let Some(oldest) = revoked_states.keys().next().cloned()
+        {
+            revoked_states.remove(&oldest);
+        }
+        revoked_states.insert(token_hash, revoked_binding);
+        drop(revoked);
         let _ = mount_cancellation;
         let unsettled = scope
             .audit_unsettled()
@@ -703,6 +751,14 @@ impl BrainBindingTable {
         self.bindings
             .lock()
             .map(|bindings| bindings.len())
+            .unwrap_or(0)
+    }
+
+    /// Number of revoked-token tombstones.
+    pub fn revoked_len(&self) -> usize {
+        self.revoked
+            .lock()
+            .map(|revoked| revoked.len())
             .unwrap_or(0)
     }
 
@@ -881,7 +937,7 @@ mod tests {
         assert!(outcome.complete());
         assert!(matches!(
             table.admit("h", &attempt),
-            Admission::Refused(AdmissionRefusal::NotActive)
+            Admission::Refused(AdmissionRefusal::UnknownToken)
         ));
         assert!(table.register("h", new_binding()).is_err());
     }

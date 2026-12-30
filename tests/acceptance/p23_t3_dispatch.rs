@@ -2734,7 +2734,11 @@ lines.on('line', async line => {
             started.elapsed() < Duration::from_secs(5),
             "bounded by the handshake timeout"
         );
-        assert_eq!(harness.mount.table.len(), 1, "Phase A ran");
+        assert_eq!(
+            harness.mount.table.revoked_len(),
+            1,
+            "the revoked binding keeps its tombstone"
+        );
         assert!(
             bridge_states(&harness)
                 .iter()
@@ -2861,9 +2865,9 @@ lines.on('line', async line => {
         );
         assert!(outcome.is_err(), "a dead relay must fail session creation");
         assert_eq!(
-            harness.mount.table.len(),
+            harness.mount.table.revoked_len(),
             1,
-            "the binding was registered in Phase A"
+            "the revoked binding keeps its tombstone"
         );
         assert!(
             bridge_states(&harness)
