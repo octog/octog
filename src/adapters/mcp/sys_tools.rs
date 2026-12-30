@@ -217,8 +217,10 @@ pub struct BrainToolHandler {
     manifest: Arc<FrozenManifest>,
     live: LiveAttempt,
     observer: Option<MountObserver>,
-    /// Recorded outcome per (token hash, MCP request id) for idempotent `tools/call`.
-    outcomes: Arc<Mutex<HashMap<(String, String), CallToolResult>>>,
+    /// Recorded outcome per (token hash, MCP request id) for idempotent `tools/call`. A call
+    /// reserves its key before it is admitted: a concurrent duplicate waits for the recorded
+    /// outcome instead of executing the tool twice.
+    outcomes: Arc<tokio::sync::Mutex<HashMap<(String, String), RecordedOutcome>>>,
     shutdown: CancellationToken,
     /// Test seam only (`test-seams`): barrier after admission, before the executor is entered.
     #[cfg(feature = "test-seams")]
@@ -339,7 +341,7 @@ impl BrainToolHandlerBuilder {
             manifest: Arc::new(FrozenManifest::new(&brain_tools())),
             live: self.live,
             observer: self.observer,
-            outcomes: Arc::new(Mutex::new(HashMap::new())),
+            outcomes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shutdown: CancellationToken::new(),
             #[cfg(feature = "test-seams")]
             after_admission: Arc::new(crate::kernel::policy_scope::test_seam::HookSlot::default()),
@@ -465,14 +467,39 @@ impl BrainToolHandler {
             )),
             request_id.to_owned(),
         );
-        if !request_id.is_empty()
-            && let Some(recorded) = self
-                .outcomes
-                .lock()
-                .ok()
-                .and_then(|outcomes| outcomes.get(&key).cloned())
-        {
-            return recorded;
+        let mut reservation = None;
+        if !request_id.is_empty() {
+            let mut outcomes = self.outcomes.lock().await;
+            match outcomes.get(&key) {
+                Some(RecordedOutcome::Done(recorded)) => return recorded.clone(),
+                Some(RecordedOutcome::Running(settled)) => {
+                    // A concurrent duplicate of a running call waits for its outcome and
+                    // never reaches the executor a second time.
+                    let mut receiver = settled.subscribe();
+                    drop(outcomes);
+                    loop {
+                        if let Some(recorded) = receiver.borrow_and_update().clone() {
+                            return recorded;
+                        }
+                        if receiver.changed().await.is_err() {
+                            // The first call ended without a record (cancelled or dropped):
+                            // this duplicate is not answered from a record, and must not
+                            // execute either.
+                            return error_text(refusal::NOT_ACTIVE);
+                        }
+                    }
+                }
+                None => {
+                    let (settled, _) = tokio::sync::watch::channel(None);
+                    outcomes.insert(key.clone(), RecordedOutcome::Running(settled.clone()));
+                    reservation = Some(OutcomeGuard {
+                        outcomes: Arc::clone(&self.outcomes),
+                        key: key.clone(),
+                        settled,
+                        recorded: false,
+                    });
+                }
+            }
         }
         let Some(attempt) = binding.lock().ok().map(|guard| guard.attempt_id.clone()) else {
             return error_text(refusal::AUTH);
@@ -503,12 +530,71 @@ impl BrainToolHandler {
             Ok(outcome) => CallToolResult::success(vec![ContentBlock::text(outcome.output_json)]),
             Err(error) => error_text(&error_category(&error)),
         };
-        if !call.call_id.is_empty()
-            && let Ok(mut outcomes) = self.outcomes.lock()
-        {
-            outcomes.insert((token_hash, call.call_id), result.clone());
+        if let Some(reservation) = reservation {
+            reservation.record(result.clone()).await;
         }
         result
+    }
+}
+
+/// A reservation of one `(token hash, request id)`; records the outcome on completion, or
+/// releases the key when dropped without one (the call did not reach a result).
+struct OutcomeGuard {
+    outcomes: Arc<tokio::sync::Mutex<HashMap<(String, String), RecordedOutcome>>>,
+    key: (String, String),
+    settled: tokio::sync::watch::Sender<Option<CallToolResult>>,
+    recorded: bool,
+}
+
+impl OutcomeGuard {
+    /// Replaces the reservation with the recorded outcome and wakes every waiting duplicate.
+    async fn record(mut self, result: CallToolResult) {
+        let mut outcomes = self.outcomes.lock().await;
+        outcomes.insert(self.key.clone(), RecordedOutcome::Done(result.clone()));
+        // Bounded memory: once the record map is full the settled records are dropped as a
+        // whole; the running reservations stay. A duplicate that arrives after the drop is
+        // refused by the binding state (the mount is revoked at teardown) rather than
+        // re-executed, because `tools/call` checks `Active` before the record lookup.
+        if outcomes.len() > RECORDED_OUTCOMES_CAP {
+            outcomes.retain(|_, outcome| outcome.is_running());
+        }
+        self.recorded = true;
+        drop(outcomes);
+        let _ = self.settled.send(Some(result));
+    }
+}
+
+impl Drop for OutcomeGuard {
+    /// A call that ended without a result (cancellation, handler drop) releases its key so a
+    /// retry is not answered from a record that does not exist; the map entry (and with it the
+    /// sender) goes away, which ends every waiting duplicate.
+    fn drop(&mut self) {
+        if self.recorded {
+            return;
+        }
+        let key = self.key.clone();
+        let outcomes = Arc::clone(&self.outcomes);
+        let remove = async move {
+            outcomes.lock().await.remove(&key);
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(remove);
+        }
+    }
+}
+
+/// Upper bound on the settled idempotency records kept by one handler.
+const RECORDED_OUTCOMES_CAP: usize = 1024;
+
+/// Whether a `tools/call` for one key is still executing or has settled.
+enum RecordedOutcome {
+    Running(tokio::sync::watch::Sender<Option<CallToolResult>>),
+    Done(CallToolResult),
+}
+
+impl RecordedOutcome {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running(_))
     }
 }
 
@@ -961,6 +1047,11 @@ impl BrainMountHooks for BrainMount {
                 .lock()
                 .ok()
                 .map(|mut tokens| tokens.remove(&mount_id));
+            // The directory may hold a partial or complete bridge.json with the (now revoked)
+            // token: it must not outlive the failed mount.
+            if tokio::fs::remove_dir_all(&bridge_dir).await.is_err() && bridge_dir.exists() {
+                self.emit(&mount_id, "mount-cleanup-failed:bridge-dir-kept");
+            }
             return Err(Self::refuse("bridge dir"));
         }
         Ok(MountedBrain {

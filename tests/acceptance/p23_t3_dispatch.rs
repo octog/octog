@@ -1684,6 +1684,65 @@ mod brain_mount {
         harness.server.shutdown().await;
     }
 
+    /// M-19 (concurrent): a duplicate `tools/call` with the same MCP request id that arrives
+    /// while the first is still executing waits for its outcome; the tool runs exactly once.
+    #[tokio::test]
+    async fn m19_concurrent_duplicate_request_id_executes_once() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.a");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy {
+            block: Some(tokio::sync::Barrier::new(2)),
+            ..Spy::default()
+        });
+        let harness = harness(Arc::clone(&table), spy.clone(), "run.a").await;
+        let mut first_client = Client::connect(harness.server.local_address).await;
+        let mut second_client = Client::connect(harness.server.local_address).await;
+        let token = mounted.token.as_str();
+
+        let (first_id, frame) = first_client.frame(
+            "tools/call",
+            call(
+                "sys_session_send",
+                serde_json::json!({"agent": "worker", "title": "t2", "message": "m"}),
+            ),
+            Some(token),
+        );
+        first_client.send(frame.clone()).await;
+        // Let the first call enter the executor (it blocks there on the barrier).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while spy.admitted.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first call never reached the executor"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        second_client
+            .send_with_id(frame, serde_json::json!(first_id))
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "the concurrent duplicate does not enter the executor (first_id={first_id}, upstream={:?})",
+            spy.upstream.lock().unwrap()
+        );
+        spy.block.as_ref().expect("barrier").wait().await;
+        let first = first_client.response(first_id).await;
+        let duplicate = second_client.response(first_id).await;
+        assert_eq!(text_of(&first), "admitted:sys_session_send");
+        assert_eq!(duplicate, first, "the duplicate gets the recorded outcome");
+        assert_eq!(
+            spy.admitted.load(Ordering::SeqCst),
+            1,
+            "still executed once"
+        );
+
+        harness.server.shutdown().await;
+    }
+
     /// M-07 + M-13: invalid, revoked and cross-session tokens are refused; nothing reaches the
     /// executor.
     #[tokio::test]

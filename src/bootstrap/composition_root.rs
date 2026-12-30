@@ -1348,8 +1348,13 @@ pub async fn run_root(
     let first_output = match first.output {
         Ok(output) => output,
         Err(error) => {
-            let reason = format!("brain turn failed: {error}");
+            // The mount is torn down inside `run_turn` before it returns: an unsettled denial
+            // audit parks the root even when the turn itself failed (octog/octog#107 v1.2 §5.5).
             mount.end_attempt(&root.attempt_id);
+            if let Some(parked) = park_if_audit_unsettled(&orchestration, &mount, &root).await? {
+                return Ok(parked);
+            }
+            let reason = format!("brain turn failed: {error}");
             orchestration
                 .fail_root(&root.task_id, &error_class(&error))
                 .await?;
