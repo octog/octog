@@ -518,7 +518,11 @@ impl BrainToolHandler {
             return error_text(refusal::AUTH);
         };
         if !(self.live)(&attempt) {
-            return error_text(refusal::ATTEMPT_ENDED);
+            let result = error_text(refusal::ATTEMPT_ENDED);
+            if let Some(reservation) = reservation {
+                reservation.record(result.clone()).await;
+            }
+            return result;
         }
         let token_hash = key.0.clone();
         let admitted = match self.table.admit(&token_hash, &attempt) {
@@ -641,10 +645,14 @@ impl OutcomeRecords {
         Ok(settled)
     }
 
-    /// Records the settled outcome of `key`, unless its token was torn down meanwhile.
-    async fn record(&self, key: &(String, String), result: CallToolResult) {
+    /// Records the settled outcome of `key`. A key whose token was torn down after the
+    /// reservation was made gets no record back: its running entry is dropped here (it is
+    /// dead weight that would hold capacity for good), and the caller still wakes its waiting
+    /// duplicates.
+    pub async fn record(&self, key: &(String, String), result: CallToolResult) {
         let mut state = self.state.lock().await;
         if state.forgotten.contains(&key.0) {
+            state.entries.remove(key);
             return;
         }
         state
@@ -652,19 +660,64 @@ impl OutcomeRecords {
             .insert(key.clone(), RecordedOutcome::Done(result));
     }
 
+    /// A record set bounded to `capacity` entries (the default is
+    /// [`RECORDED_OUTCOMES_CAP`]).
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: std::sync::atomic::AtomicUsize::new(capacity),
+            ..Self::default()
+        }
+    }
+
+    /// Probes [`Self::reserve`] without exposing the watch sender: the caller must not settle
+    /// a `Reserved` verdict itself except through the handler.
+    pub async fn probe_reserve(&self, key: &(String, String)) -> ReserveVerdict {
+        match self.reserve(key).await {
+            Ok(_) => ReserveVerdict::Reserved,
+            Err(Some(RecordedOutcome::Done(_))) => ReserveVerdict::Done,
+            Err(Some(RecordedOutcome::Running(_))) => ReserveVerdict::Running,
+            Err(None) => ReserveVerdict::Refused,
+        }
+    }
+
+    /// The settled outcome recorded for `key`, if any (a running reservation is `None`).
+    pub async fn recorded_outcome(&self, key: &(String, String)) -> Option<CallToolResult> {
+        match self.state.lock().await.entries.get(key) {
+            Some(RecordedOutcome::Done(result)) => Some(result.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether `key` holds a record or a running reservation.
+    pub async fn holds(&self, key: &(String, String)) -> bool {
+        self.state.lock().await.entries.contains_key(key)
+    }
+
     /// Drops every record of a revoked token and marks it forgotten: the token can no longer
-    /// authenticate a call, so its records are dead weight and a late settlement writes none
-    /// back. A running reservation is left to settle on its own (its record is then dropped).
+    /// authenticate a call, so its records (a running reservation included: the call is
+    /// cancelled by the revoke and its waiting duplicates are answered `NOT_ACTIVE`) are
+    /// dead weight, and a late settlement writes none back.
     pub async fn forget_token(&self, token_hash: &str) {
         let mut state = self.state.lock().await;
         if state.forgotten.len() >= RECORDED_OUTCOMES_CAP {
             state.forgotten.clear();
         }
         state.forgotten.insert(token_hash.to_owned());
-        state
-            .entries
-            .retain(|(hash, _), outcome| hash != token_hash || outcome.is_running());
+        state.entries.retain(|(hash, _), _| hash != token_hash);
     }
+}
+
+/// What [`OutcomeRecords::reserve`] decided for a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveVerdict {
+    /// The key was reserved; the caller owns its settlement.
+    Reserved,
+    /// The key already has a settled outcome.
+    Done,
+    /// The key is executing elsewhere; the caller waits for its outcome.
+    Running,
+    /// The token is torn down or the set is full: refused.
+    Refused,
 }
 
 /// Whether a `tools/call` for one key is still executing or has settled.
@@ -672,12 +725,6 @@ impl OutcomeRecords {
 enum RecordedOutcome {
     Running(tokio::sync::watch::Sender<Option<CallToolResult>>),
     Done(CallToolResult),
-}
-
-impl RecordedOutcome {
-    fn is_running(&self) -> bool {
-        matches!(self, Self::Running(_))
-    }
 }
 
 /// Maps a tool error to a fixed category; never returns the error's free text.
@@ -697,6 +744,11 @@ fn error_category(error: &ToolError) -> String {
         }
         ToolError::CancellationUnconfirmed { .. } => "cancellation unconfirmed".to_string(),
     }
+}
+
+/// A `tools/call` result carrying one text block (used for refusals and recorded outcomes).
+pub fn call_text(category: &str) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(category)])
 }
 
 fn error_text(category: &str) -> CallToolResult {

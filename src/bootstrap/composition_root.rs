@@ -1569,8 +1569,11 @@ async fn park_if_audit_unsettled(
     if mount.take_unsettled() == 0 {
         return Ok(None);
     }
-    let parked = orchestration.park_root_for_audit(&root.task_id).await?;
-    Ok(parked.then(|| RunOutcome::Blocked {
+    // A root that is not `Running` cannot take the `-> NeedsHumanCheck` edge here; it is
+    // left as it is (restart reconciliation owns it) and the run still stops: the run never
+    // continues past an unsettled denial audit.
+    orchestration.park_root_for_audit(&root.task_id).await?;
+    Ok(Some(RunOutcome::Blocked {
         task_id: root.task_id.clone(),
         reason: "brain tool mount revoked with an unsettled denial audit".to_string(),
     }))

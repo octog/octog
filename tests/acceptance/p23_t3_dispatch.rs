@@ -1904,6 +1904,97 @@ mod brain_mount {
         mount.shutdown().await;
     }
 
+    /// M-19 (settled on every exit): a reserved id whose binding is no longer live is answered
+    /// `ATTEMPT_ENDED` from its record on the retry, and never holds the set's capacity as a
+    /// running reservation.
+    #[tokio::test]
+    async fn m19d_ended_attempt_call_settles_its_reservation() {
+        let table = Arc::new(BrainBindingTable::new());
+        let mut tokens = ScopedTokenManager::new();
+        let mounted = mount(&table, &mut tokens, "run.a");
+        activate(&mounted.binding);
+        let spy = Arc::new(Spy::default());
+        let outcomes = Arc::new(octog::adapters::mcp::sys_tools::OutcomeRecords::with_capacity(1));
+        let harness = {
+            let handler = BrainToolHandlerBuilder::new(
+                Arc::clone(&table),
+                spy.clone() as Arc<dyn AdmissionAwareToolExecutor>,
+            )
+            .with_outcome_records(Arc::clone(&outcomes))
+            .with_live_attempt(Arc::new(|_: &AttemptId| false))
+            .build();
+            let server = octog::adapters::mcp::sys_tools::BrainToolServer::start(
+                handler,
+                McpServerConfig::local(),
+            )
+            .await
+            .expect("bind");
+            Harness {
+                server,
+                events: Arc::new(Mutex::new(Vec::new())),
+            }
+        };
+        let mut client = Client::connect(harness.server.local_address).await;
+        let (id, frame) = client.frame(
+            "tools/call",
+            call("sys_session_get_info", serde_json::json!({})),
+            Some(mounted.token.as_str()),
+        );
+        client.send(frame.clone()).await;
+        let first = client.response(id).await;
+        assert_eq!(text_of(&first), "brain mount attempt has ended");
+        client.send_with_id(frame, serde_json::json!(id)).await;
+        let retry = client.response(id).await;
+        assert_eq!(
+            text_of(&retry),
+            "brain mount attempt has ended",
+            "the retry is answered from the record, not from a full set"
+        );
+        assert_eq!(retry, first);
+        assert_eq!(spy.admitted.load(Ordering::SeqCst), 0);
+        harness.server.shutdown().await;
+    }
+
+    /// M-19 (late settlement): teardown forgets a token while its call is still settling; the
+    /// late settlement writes no record back and leaves no running entry behind, so the next
+    /// token of the same set still has its capacity.
+    #[tokio::test]
+    async fn m19e_late_settlement_of_a_forgotten_token_writes_nothing_back() {
+        use octog::adapters::mcp::sys_tools::{OutcomeRecords, ReserveVerdict};
+        let outcomes = OutcomeRecords::with_capacity(1);
+        let key = (
+            canonical_sha256(&serde_json::json!("t1")),
+            "req-1".to_owned(),
+        );
+        assert_eq!(outcomes.probe_reserve(&key).await, ReserveVerdict::Reserved);
+        outcomes.forget_token(&key.0).await;
+        assert!(
+            !outcomes.holds(&key).await,
+            "teardown dropped the reservation"
+        );
+        outcomes
+            .record(&key, octog::adapters::mcp::sys_tools::call_text("late"))
+            .await;
+        assert!(
+            !outcomes.holds(&key).await,
+            "the late settlement wrote nothing back"
+        );
+        assert_eq!(
+            outcomes.probe_reserve(&key).await,
+            ReserveVerdict::Refused,
+            "a forgotten token is refused"
+        );
+        let next = (
+            canonical_sha256(&serde_json::json!("t2")),
+            "req-1".to_owned(),
+        );
+        assert_eq!(
+            outcomes.probe_reserve(&next).await,
+            ReserveVerdict::Reserved,
+            "the forgotten token's reservation does not hold the set's capacity"
+        );
+    }
+
     /// M-07 + M-13: invalid, revoked and cross-session tokens are refused; nothing reaches the
     /// executor.
     #[tokio::test]
