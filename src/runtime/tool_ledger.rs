@@ -60,8 +60,9 @@ struct GovernedState {
 #[cfg(feature = "test-seams")]
 type DenialWrite<'a> = BoxFuture<'a, Result<(), StorageError>>;
 
+/// Where a refusal's `permission_denials` row is written (test seam only).
 #[cfg(feature = "test-seams")]
-type AuditSink = Arc<dyn Fn(PermissionDenial) -> DenialWrite<'static> + Send + Sync>;
+pub type AuditSink = Arc<dyn Fn(PermissionDenial) -> DenialWrite<'static> + Send + Sync>;
 
 #[cfg(feature = "test-seams")]
 fn store_sink(operations: Arc<dyn ToolOperationLedger>) -> AuditSink {

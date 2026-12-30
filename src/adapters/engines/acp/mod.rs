@@ -117,6 +117,44 @@ fn failure_reason(error: &AgentError) -> String {
 /// Receives only call identity and normalized name, before the denial is returned.
 type DenialObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// A brain-tool mount created in Phase A (octog/octog#107 v1.2 §2, §5.1).
+///
+/// Opaque to the driver: it holds whatever the hook needs to bind and revoke the mount
+/// (mount id, token, scope). The driver never inspects it.
+#[derive(Debug, Clone)]
+pub struct MountedBrain {
+    /// Random mount identifier (hex), used in sanitized events.
+    pub mount_id: String,
+    /// The `mcpServers` stdio entry the driver must serialize into `session/new`: the relay
+    /// command and its `--bridge-dir` argument.
+    pub mount: crate::contracts::ports::BrainToolMount,
+}
+
+/// Brain-tool mount lifecycle the composition root owns for an ACP brain session.
+///
+/// The driver calls these in the exact order the v1.2 contract fixes: Phase A before
+/// `session/new` is sent, Phase B after it returned, teardown on every failure and at close.
+/// The driver never creates a mount itself and never reads the bridge dir.
+#[async_trait]
+pub trait BrainMountHooks: Send + Sync {
+    /// Phase A: mints the token, registers the binding (`Pending`) and writes the bridge dir.
+    /// Returns the stdio entry to serialize. An error fails session creation (fail-closed).
+    async fn phase_a(
+        &self,
+        options: &crate::contracts::ports::SessionOptions,
+    ) -> Result<MountedBrain, AgentError>;
+
+    /// Phase B: binds `session_id` and requires the binding to have reached
+    /// `ManifestVerified`; an error means the brain cannot reach the executor and the session
+    /// must not be used.
+    async fn phase_b(&self, mounted: &MountedBrain, session_id: &str) -> Result<(), AgentError>;
+
+    /// Revokes the binding (state + cancellation, then barrier and `wait_idle`), then the
+    /// best-effort cleanup (token revoke, dir delete). Never fails the caller; cleanup failures
+    /// are recorded as sanitized `mount-cleanup-failed` events.
+    async fn teardown(&self, mounted: &MountedBrain);
+}
+
 #[derive(Clone, Default)]
 struct DenialAudit {
     ledger: Option<Arc<dyn ToolOperationLedger>>,
@@ -129,6 +167,7 @@ pub struct AcpEngine {
     config: AcpEngineConfig,
     permission: Arc<dyn PermissionHandler>,
     audit: DenialAudit,
+    brain_mount: Option<Arc<dyn BrainMountHooks>>,
 }
 
 impl AcpEngine {
@@ -148,7 +187,15 @@ impl AcpEngine {
             config,
             permission,
             audit: DenialAudit::default(),
+            brain_mount: None,
         })
+    }
+
+    /// Installs the brain-tool mount lifecycle for brain sessions created by this engine. A
+    /// session whose options carry no `brain_tools` never calls the hook.
+    pub fn with_brain_mount(mut self, hooks: Arc<dyn BrainMountHooks>) -> Self {
+        self.brain_mount = Some(hooks);
+        self
     }
 
     /// Mark only engines installed in the existing interactive service router.
@@ -212,6 +259,7 @@ impl ExecutionEnginePort for AcpEngine {
             self.config.clone(),
             self.permission.clone(),
             self.audit.clone(),
+            self.brain_mount.clone(),
             options,
         )
         .await?;
@@ -261,6 +309,17 @@ pub struct AcpSession {
     commands: mpsc::Sender<Command>,
     finished: Arc<Notify>,
     shutdown_grace: Duration,
+    mounted_brain: Arc<Mutex<Option<MountedBrain>>>,
+    brain_mount: Option<MountDebug>,
+}
+
+/// Debug wrapper: the hooks are a trait object whose print says nothing useful.
+struct MountDebug(Arc<dyn BrainMountHooks>);
+
+impl std::fmt::Debug for MountDebug {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("BrainMountHooks").finish()
+    }
 }
 
 impl AcpSession {
@@ -270,6 +329,7 @@ impl AcpSession {
         mut config: AcpEngineConfig,
         permission: Arc<dyn PermissionHandler>,
         audit: DenialAudit,
+        brain_mount: Option<Arc<dyn BrainMountHooks>>,
         options: SessionOptions,
     ) -> Result<Self, AgentError> {
         let workdir = PathBuf::from(&options.workdir);
@@ -282,6 +342,7 @@ impl AcpSession {
 
         let mut options = options;
         let profile = config.prepare_session(engine_id, &mut options)?;
+        let mounted_brain = Arc::new(Mutex::new(None));
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready: HandshakeSlot = Arc::new(Mutex::new(Some(ready_tx)));
@@ -298,6 +359,9 @@ impl AcpSession {
             names: Arc::new(Mutex::new(HashMap::new())),
             permission,
             audit,
+            brain_mount: brain_mount.clone(),
+            mounted_brain: Arc::clone(&mounted_brain),
+            launch_options: Mutex::new(None),
         };
         let finished = Arc::new(Notify::new());
         let reclaimed = finished.clone();
@@ -331,7 +395,24 @@ impl AcpSession {
             commands: commands_tx,
             finished,
             shutdown_grace: config.shutdown_grace_value(),
+            mounted_brain,
+            brain_mount: brain_mount.map(MountDebug),
         })
+    }
+
+    /// Revokes and tears down the brain-tool mount of this session, if it has one.
+    ///
+    /// Runs after the driver has reclaimed the process tree: the binding is `Revoked` first
+    /// (non-callable by state), then the token and the bridge dir are cleaned up best-effort.
+    async fn teardown_brain_mount(&self) {
+        let mounted = self
+            .mounted_brain
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let (Some(hooks), Some(mounted)) = (&self.brain_mount, mounted) {
+            hooks.0.teardown(&mounted).await;
+        }
     }
 }
 
@@ -439,6 +520,7 @@ impl AgentSession for AcpSession {
                 "session close timed out waiting for the agent process to be reclaimed"
             );
         }
+        self.teardown_brain_mount().await;
         Ok(())
     }
 }
@@ -462,6 +544,13 @@ struct DriverState {
     names: Arc<Mutex<HashMap<String, NormalizedTool>>>,
     permission: Arc<dyn PermissionHandler>,
     audit: DenialAudit,
+    /// Composition-root mount lifecycle, present only for engines that serve brain sessions.
+    brain_mount: Option<Arc<dyn BrainMountHooks>>,
+    /// The mount Phase A created for this session, if any; torn down when the driver ends.
+    mounted_brain: Arc<Mutex<Option<MountedBrain>>>,
+    /// The options as sent on `session/new`: `options` with the Phase-A relay arguments filled
+    /// into `brain_tools`. `None` until Phase A ran (or when no mount is asked).
+    launch_options: Mutex<Option<SessionOptions>>,
 }
 
 impl DriverState {
@@ -768,8 +857,39 @@ async fn run_session(
                     return Ok(());
                 }
             }
+            // Phase A (octog/octog#107 v1.2 §2): the brain-tool mount is created before
+            // `session/new` is sent, so the relay command (and its bridge dir) can be
+            // serialized into `mcpServers`. A mount failure fails session creation.
+            if let (Some(hooks), Some(_)) = (&state.brain_mount, &state.options.brain_tools) {
+                match hooks.phase_a(&state.options).await {
+                    Ok(mounted) => {
+                        // `state` is shared behind an `Arc`; the options as sent are kept in a
+                        // lock instead of mutating the shared copy.
+                        let mut options = state.options.clone();
+                        options.brain_tools = Some(mounted.mount.clone());
+                        *state
+                            .launch_options
+                            .lock()
+                            .expect("options lock is not poisoned") = Some(options);
+                        *state
+                            .mounted_brain
+                            .lock()
+                            .expect("mount lock is not poisoned") = Some(mounted);
+                    }
+                    Err(error) => {
+                        report_handshake(ready, Err(error));
+                        return Ok(());
+                    }
+                }
+            }
+            let launch_options = state
+                .launch_options
+                .lock()
+                .expect("options lock is not poisoned")
+                .clone()
+                .unwrap_or_else(|| state.options.clone());
             match assembly::launch_request(
-                &state.options,
+                &launch_options,
                 &response.agent_capabilities.session_capabilities,
                 state.config.is_isolated(),
                 assembly::mode_id(engine_id, &state.options),
@@ -806,6 +926,14 @@ async fn run_session(
                 }
                 _ => startup_failed(engine_id, "session creation failed".to_string()),
             };
+            let mounted = state
+                .mounted_brain
+                .lock()
+                .expect("mount lock is not poisoned")
+                .take();
+            if let (Some(hooks), Some(mounted)) = (&state.brain_mount, mounted) {
+                hooks.teardown(&mounted).await;
+            }
             report_handshake(ready, Err(failure));
             return Ok(());
         }
@@ -854,6 +982,27 @@ async fn run_session(
                         report_handshake(ready, Err(error));
                         return Ok(());
                     }
+                }
+                // Phase B (octog/octog#107 v1.2 §2, §5.2): bind `session_id` and require the
+                // mount to have reached `ManifestVerified` within the readiness budget. A
+                // mount that never got there means the brain cannot reach the executor: the
+                // session is revoked and never reported ready.
+                let mounted = state
+                    .mounted_brain
+                    .lock()
+                    .expect("mount lock is not poisoned")
+                    .clone();
+                if let (Some(hooks), Some(mounted)) = (&state.brain_mount, mounted)
+                    && let Err(error) = hooks.phase_b(&mounted, &session_id).await
+                {
+                    hooks.teardown(&mounted).await;
+                    state
+                        .mounted_brain
+                        .lock()
+                        .expect("mount lock is not poisoned")
+                        .take();
+                    report_handshake(ready, Err(error));
+                    return Ok(());
                 }
                 *state
                     .session_id
@@ -1492,6 +1641,9 @@ mod tests {
             text: Arc::new(Mutex::new(String::new())),
             names: Arc::new(Mutex::new(HashMap::new())),
             permission: Arc::new(Allow(handler_calls.clone())),
+            brain_mount: None,
+            mounted_brain: Arc::new(Mutex::new(None)),
+            launch_options: Mutex::new(None),
             audit: DenialAudit {
                 ledger: Some(refusals.clone()),
                 observer: Some(Arc::new(move |_, name| {
@@ -1583,6 +1735,8 @@ mod tests {
             commands,
             finished: Arc::new(Notify::new()),
             shutdown_grace: Duration::from_secs(1),
+            mounted_brain: Arc::new(Mutex::new(None)),
+            brain_mount: None,
         };
         let (first, mut active) = mpsc::channel(1);
         let (second, mut refused) = mpsc::channel(1);
@@ -1719,6 +1873,8 @@ mod tests {
             commands,
             finished: Arc::new(Notify::new()),
             shutdown_grace: Duration::from_millis(50),
+            mounted_brain: Arc::new(Mutex::new(None)),
+            brain_mount: None,
         };
 
         let started = Instant::now();

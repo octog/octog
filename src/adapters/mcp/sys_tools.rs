@@ -356,6 +356,12 @@ enum MountEvent {
 }
 
 impl BrainToolHandler {
+    /// Test seam only (`test-seams`): the handler-side `after_admission` slot.
+    #[cfg(feature = "test-seams")]
+    pub fn after_admission(&self) -> &crate::runtime::tool_ledger::HookSlot {
+        &self.after_admission
+    }
+
     fn emit(&self, mount_id: &str, event: &str) {
         if let Some(observer) = &self.observer {
             observer(mount_id, event);
