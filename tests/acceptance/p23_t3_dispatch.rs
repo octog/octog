@@ -1059,11 +1059,11 @@ async fn f07_f08_failed_worker_wakes_the_root_which_reparks_with_a_running_sibli
                 && state.root_status == TaskStatus::WaitingChildren
                 && scalar_of(
                     &fx,
-                    "SELECT COUNT(*) FROM parent_wakes WHERE parent_task_id = ?",
+                    "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'parent_parked'",
                     &state.root,
                 )
                 .await
-                    == 1
+                    == 2
             {
                 break state;
             }
