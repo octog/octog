@@ -1394,7 +1394,20 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_row)?;
-        if settled != 1 || has_pending_descendants(&mut tx, parent_task_id).await? {
+        // A failure delivered while the root was `Running` must wake it as soon as it
+        // parks, even with a live sibling (#136 A-04); every other kind still waits for
+        // the last descendant (#128). Same predicate as `record()`.
+        let failed = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox
+             WHERE parent_task_id = ? AND consumed_at_millis IS NULL AND kind = ?)",
+        )
+        .bind(parent_task_id.as_str())
+        .bind(InboxKind::Failed.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if settled != 1 || (failed != 1 && has_pending_descendants(&mut tx, parent_task_id).await?)
+        {
             tx.commit().await.map_err(unavailable)?;
             return Ok(WakeOutcome::NotParked);
         }

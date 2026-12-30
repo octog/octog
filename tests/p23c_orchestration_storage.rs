@@ -808,6 +808,128 @@ async fn c12_failed_child_wakes_a_parked_parent_with_a_live_sibling() {
     assert_eq!(kinds, ["cancelled", "completed", "failed"]);
 }
 
+/// #136 A-04: a failure delivered while the parent was `Running` (nothing to wake) must
+/// wake it as soon as it parks with a live sibling, through the same `wake_settled`
+/// predicate the run path calls after every park; a `completed` entry in the same state
+/// must not.
+#[tokio::test]
+async fn c13_failure_delivered_while_running_wakes_the_re_parked_parent() {
+    let (pool, _temp) = pool().await;
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    let waits = SqliteParentWaitRepository::new(pool.clone());
+    let subtasks = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    for title in ["live", "done"] {
+        subtasks
+            .create_child(CreateChildRequest {
+                lineage: lineage(&format!("child-{title}"), "parent", "att", title, "acp:pi"),
+                quota_limit: 6,
+                timestamp_millis: 1,
+            })
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='child-live'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let deliver = |kind: InboxKind| InboxDelivery {
+        parent_task_id: TaskId::new("parent"),
+        key: format!("child-done-{}", kind.as_str()),
+        child_task_id: TaskId::new("child-done"),
+        kind,
+        timestamp_millis: 20,
+    };
+    // The parent is `Running`: there is no live wait, so nothing is woken yet.
+    assert!(
+        !inbox
+            .deliver_and_wake(deliver(InboxKind::Completed))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        waits
+            .park(
+                ParentWait {
+                    parent_task_id: TaskId::new("parent"),
+                    parent_attempt_id: AttemptId::new("att"),
+                    deadline_millis: 5_000,
+                },
+                10,
+            )
+            .await
+            .unwrap(),
+        ParkOutcome::Parked
+    );
+    assert_eq!(
+        waits
+            .wake_settled(&TaskId::new("parent"), 11)
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked,
+        "a completed entry with a live sibling must not wake the parent"
+    );
+    assert_eq!(status(&pool, "parent").await, "waiting_children");
+
+    // A failure arrives while the parent is parked: the immediate rule applies at once.
+    assert!(
+        inbox
+            .deliver_and_wake(deliver(InboxKind::Failed))
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&pool, "parent").await, "queued");
+
+    // The run path consumes the entries, turns, and is `Running` again when the other
+    // child fails: there is no live wait, so nothing is woken yet.
+    sqlx::query("UPDATE agent_inbox SET consumed_at_millis = 30 WHERE parent_task_id='parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let late_failure = InboxDelivery {
+        key: "child-live-failed".to_string(),
+        child_task_id: TaskId::new("child-live"),
+        ..deliver(InboxKind::Failed)
+    };
+    assert!(!inbox.deliver_and_wake(late_failure).await.unwrap());
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='child-live'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='child-done'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    seed_attempt(&pool, "parent", "att-2", false).await;
+    assert_eq!(
+        waits
+            .park(
+                ParentWait {
+                    parent_task_id: TaskId::new("parent"),
+                    parent_attempt_id: AttemptId::new("att-2"),
+                    deadline_millis: 5_000,
+                },
+                40,
+            )
+            .await
+            .unwrap(),
+        ParkOutcome::Parked
+    );
+    assert_eq!(
+        waits
+            .wake_settled(&TaskId::new("parent"), 41)
+            .await
+            .unwrap(),
+        WakeOutcome::Woken,
+        "a failure delivered while the parent was Running wakes it once parked"
+    );
+    assert_eq!(status(&pool, "parent").await, "queued");
+}
+
 /// C-20: every orchestration write of one parent gets a monotonic sequence; inbox reads
 /// observe a prefix (a completion never appears without its child creation).
 #[tokio::test]
