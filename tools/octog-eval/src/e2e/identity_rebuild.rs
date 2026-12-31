@@ -51,63 +51,94 @@ pub fn run(workspace: &Path, target: &Path) -> Report {
             passed: true,
             evidence,
         },
-        Err(error) => Report {
+        Err((error, evidence)) => Report {
             passed: false,
-            evidence: vec![error.to_string()],
+            evidence: evidence.into_iter().chain([error.to_string()]).collect(),
         },
     }
 }
 
-fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, E2eError> {
+fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, (E2eError, Vec<String>)> {
     let mut evidence = Vec::new();
+    let fail = |error: E2eError, evidence: Vec<String>| Err((error, evidence));
 
-    let (first, _) = build(workspace, target, FIRST_COMMIT)?;
+    let (first, first_fresh) = build(workspace, target, FIRST_COMMIT)?;
     let first_commit = reported_commit(&first)?;
     evidence.push(format!(
-        "build 1 with OCTOG_COMMIT={FIRST_COMMIT}: /healthz commit={first_commit}"
+        "build 1 with OCTOG_COMMIT={FIRST_COMMIT}: /healthz commit={first_commit}, crate fresh={first_fresh}"
     ));
     if first_commit != FIRST_COMMIT {
-        return Err(E2eError::new(
-            "identity",
-            "the first build did not embed OCTOG_COMMIT",
-            &format!("/healthz reported `{first_commit}`"),
-        ));
+        return fail(
+            E2eError::new(
+                "identity",
+                "the first build did not embed OCTOG_COMMIT",
+                &format!("/healthz reported `{first_commit}`"),
+            ),
+            evidence,
+        );
     }
 
-    let (second, _) = build(workspace, target, SECOND_COMMIT)?;
+    let (second, second_fresh) = build(workspace, target, SECOND_COMMIT)?;
     let second_commit = reported_commit(&second)?;
     evidence.push(format!(
-        "build 2 with OCTOG_COMMIT={SECOND_COMMIT}: /healthz commit={second_commit}"
+        "build 2 with OCTOG_COMMIT={SECOND_COMMIT}: /healthz commit={second_commit}, crate fresh={second_fresh}"
     ));
     if second_commit != SECOND_COMMIT {
-        return Err(E2eError::new(
-            "identity",
-            "a changed OCTOG_COMMIT did not rebuild the crate: the binary kept the previous commit",
-            &format!(
-                "/healthz reported `{second_commit}` after building with `{SECOND_COMMIT}`; \
+        return fail(
+            E2eError::new(
+                "identity",
+                "a changed OCTOG_COMMIT did not rebuild the crate: the binary kept the previous commit",
+                &format!(
+                    "/healthz reported `{second_commit}` after building with `{SECOND_COMMIT}`; \
                  restore a build.rs with cargo:rerun-if-env-changed=OCTOG_COMMIT (RFC 0269 §1)"
+                ),
             ),
-        ));
+            evidence,
+        );
+    }
+    if second_fresh {
+        return fail(
+            E2eError::new(
+                "identity",
+                "a changed OCTOG_COMMIT was reported fresh by cargo",
+                "the second build did not recompile although the commit changed; the binary \
+                 matched only because the first build did not embed the first commit",
+            ),
+            evidence,
+        );
     }
 
     let (_, fresh) = build(workspace, target, SECOND_COMMIT)?;
     evidence.push(format!(
-        "build 3 with OCTOG_COMMIT={SECOND_COMMIT} unchanged: crate {}",
-        if fresh {
-            "recompiled"
-        } else {
-            "not recompiled"
-        }
+        "build 3 with OCTOG_COMMIT={SECOND_COMMIT} unchanged: crate fresh={fresh}"
     ));
     if fresh {
-        return Err(E2eError::new(
-            "identity",
-            "an unchanged OCTOG_COMMIT recompiled the crate",
-            "cargo did not treat the build as fresh; the probe cannot pass by rebuilding \
-             unconditionally",
-        ));
+        return fail(
+            E2eError::new(
+                "identity",
+                "an unchanged OCTOG_COMMIT recompiled the crate",
+                &format!(
+                    "cargo recompiled the crate on an unchanged build; the probe cannot pass by \
+                 rebuilding unconditionally. target dir: {}; cargo {}",
+                    target.display(),
+                    cargo_version(),
+                ),
+            ),
+            evidence,
+        );
     }
     Ok(evidence)
+}
+
+/// The cargo version that ran the builds, for the evidence of a freshness failure.
+fn cargo_version() -> String {
+    Command::new("cargo")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Builds `octog` with `commit` and returns the executable and whether cargo recompiled the
