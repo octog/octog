@@ -370,6 +370,9 @@ macro_rules! q05_row {
                 (1..=REQUESTED_DISPATCHES).map(|index| format!("c{index}")).collect();
             let expected: std::collections::BTreeSet<&str> = expected.iter().map(String::as_str).collect();
             assert_eq!(ids, expected, "one result for each of c1..c7, none repeated: {tool_messages:?}");
+            // The six admitted results name the six children that were actually dispatched,
+            // one each: the brain was told about every child it created and nothing else.
+            let mut admitted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             for (id, content) in &tool_messages {
                 if id == "c7" {
                     assert_eq!(
@@ -378,13 +381,18 @@ macro_rules! q05_row {
                         "the seventh result is the typed refusal"
                     );
                 } else {
-                    assert!(
-                        serde_json::from_str::<serde_json::Value>(content).expect("JSON result")["child_task_id"]
-                            .is_string(),
-                        "the admitted result of {id} names its child: {content}"
-                    );
+                    let result: serde_json::Value = serde_json::from_str(content).expect("JSON result");
+                    let child = result["child_task_id"].as_str().unwrap_or_default().to_string();
+                    assert!(!child.is_empty(), "the admitted result of {id} names its child: {content}");
+                    admitted.insert(child);
                 }
             }
+            let dispatched: std::collections::BTreeSet<String> =
+                linked_children.iter().map(|child| child.to_string()).collect();
+            assert_eq!(
+                admitted, dispatched,
+                "the admitted results name exactly the six dispatched children, one each"
+            );
             let RunOutcome::Completed { summary, .. } = outcome else {
                 panic!("the brain finished its turn: {}", ledger(&fx.pool, &root).await);
             };
