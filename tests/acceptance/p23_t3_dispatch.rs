@@ -111,8 +111,9 @@ struct MixedExitLauncher {
     wait_calls: std::sync::atomic::AtomicUsize,
     /// Launch counter that gives every hanging worker its position in the release order.
     launched: std::sync::atomic::AtomicUsize,
-    /// Shared handle used by the live-wait guard; set once in `new`.
-    shared: std::sync::OnceLock<std::sync::Arc<MixedExitLauncher>>,
+    /// Weak handle used by the live-wait guard; set once in `new`. Weak so the guard
+    /// does not keep the launcher (and its watch sender) alive past the test.
+    shared: std::sync::OnceLock<std::sync::Weak<MixedExitLauncher>>,
 }
 
 /// Decrements `live_waits` however the `wait` future ends, so an observer dropped by the
@@ -138,22 +139,24 @@ impl MixedExitLauncher {
             launched: std::sync::atomic::AtomicUsize::new(0),
             shared: std::sync::OnceLock::new(),
         });
-        let _ = launcher.shared.set(Arc::clone(&launcher));
+        let _ = launcher.shared.set(Arc::downgrade(&launcher));
         launcher
     }
 
-    /// Counts a new observer and hands back the guard that ends it.
+    /// Counts a new observer and hands back the guard that ends it. The guard holds a
+    /// strong handle only while it lives, so the launcher is freed once no observer
+    /// and no test variable reference it.
     fn track_wait(&self) -> LiveWaitGuard {
         self.wait_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.live_waits
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        LiveWaitGuard(
-            self.shared
-                .get()
-                .expect("the shared handle is set in new")
-                .clone(),
-        )
+        let shared = self
+            .shared
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .expect("an observer runs while its launcher is alive");
+        LiveWaitGuard(shared)
     }
 
     fn live_waits(&self) -> usize {
@@ -270,7 +273,11 @@ impl WorkerLauncher for MixedExitLauncher {
                             biased;
                             () = cancellation.cancelled() => break Ok(None),
                             changed = released.changed() => {
-                                let _ = changed;
+                                // A closed channel would be ready on every poll and
+                                // starve the other branches: treat it as the end.
+                                if changed.is_err() {
+                                    break Ok(None);
+                                }
                             }
                             () = tokio::time::sleep(Duration::from_millis(20)) => {}
                         }
@@ -284,10 +291,10 @@ impl WorkerLauncher for MixedExitLauncher {
 }
 
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
-/// `ask_timeout: 5` for the deadline row: the persisted deadline is compared as a value,
+/// `ask_timeout: 8` for the deadline row: the persisted deadline is compared as a value,
 /// so the test does not depend on the duration, but the failure's decision turn must
 /// finish before the first deadline passes and a slow runner needs that headroom.
-const ROOT_DEADLINE_ROW_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 5\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
+const ROOT_DEADLINE_ROW_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 8\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const ROOT_SHORT_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 1\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
 
@@ -1531,33 +1538,45 @@ async fn all_tasks(fx: &Fixture) -> Vec<(String, String)> {
 
 /// The park / wake / inbox tables and the root's events, for a failing assertion on the
 /// re-park race to carry the ledger it observed.
+/// Diagnostic view of the ledger, built for panic messages: a failing read degrades to
+/// `unavailable` instead of panicking, so it never masks the failure that called it.
 async fn ledger_dump(fx: &Fixture) -> String {
+    fn shown<T: std::fmt::Debug>(part: Result<T, sqlx::Error>) -> String {
+        match part {
+            Ok(value) => format!("{value:?}"),
+            Err(error) => format!("unavailable: {error}"),
+        }
+    }
     let tasks = all_tasks(fx).await;
-    let wakes: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT parent_attempt_id, woken_at_millis FROM parent_wakes ORDER BY woken_at_millis",
-    )
-    .fetch_all(&fx.pool)
-    .await
-    .expect("parent_wakes");
-    let waits: Vec<(String, i64, Option<i64>)> =
-        sqlx::query_as("SELECT parent_attempt_id, deadline_millis, woken_seq FROM parent_waits")
-            .fetch_all(&fx.pool)
-            .await
-            .expect("parent_waits");
-    let inbox: Vec<(String, String, i64, Option<i64>)> =
-        sqlx::query_as("SELECT key, kind, seq, consumed_at_millis FROM agent_inbox ORDER BY seq")
-            .fetch_all(&fx.pool)
-            .await
-            .expect("agent_inbox");
-    let events: Vec<(i64, String, i64)> = sqlx::query_as(
-        "SELECT seq, kind, created_at FROM task_events WHERE task_id LIKE 'run.%' ORDER BY seq",
-    )
-    .fetch_all(&fx.pool)
-    .await
-    .expect("task_events");
-    format!(
-        "tasks {tasks:?}; wakes {wakes:?}; waits {waits:?}; inbox {inbox:?}; root events {events:?}"
-    )
+    let wakes = shown(
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT parent_attempt_id, woken_at_millis FROM parent_wakes ORDER BY woken_at_millis",
+        )
+        .fetch_all(&fx.pool)
+        .await,
+    );
+    let waits = shown(
+        sqlx::query_as::<_, (String, i64, Option<i64>)>(
+            "SELECT parent_attempt_id, deadline_millis, woken_seq FROM parent_waits",
+        )
+        .fetch_all(&fx.pool)
+        .await,
+    );
+    let inbox = shown(
+        sqlx::query_as::<_, (String, String, i64, Option<i64>)>(
+            "SELECT key, kind, seq, consumed_at_millis FROM agent_inbox ORDER BY seq",
+        )
+        .fetch_all(&fx.pool)
+        .await,
+    );
+    let events = shown(
+        sqlx::query_as::<_, (i64, String, i64)>(
+            "SELECT seq, kind, created_at FROM task_events WHERE task_id LIKE 'run.%' ORDER BY seq",
+        )
+        .fetch_all(&fx.pool)
+        .await,
+    );
+    format!("tasks {tasks:?}; wakes {wakes}; waits {waits}; inbox {inbox}; root events {events}")
 }
 
 async fn wake_count(fx: &Fixture, root: &str) -> i64 {
@@ -1926,15 +1945,21 @@ async fn a04b_completed_exit_on_a_running_root_survives_the_repark() {
         "the row names the second child"
     );
     assert_eq!(completed_exit.2, None, "the exit is still unread");
-    let watermark: i64 = scalar_of(
-        &fx,
-        "SELECT COALESCE(woken_seq, -1) FROM parent_waits WHERE parent_task_id = ?",
-        &reparked,
-    )
-    .await;
+    let wait_row: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT woken_seq FROM parent_waits WHERE parent_task_id = ?")
+            .bind(&reparked)
+            .fetch_optional(&fx.pool)
+            .await
+            .expect("the wait row read");
+    let Some(watermark) = wait_row else {
+        panic!(
+            "the re-park dropped the parent_waits row; ledger {}",
+            ledger_dump(&fx).await
+        );
+    };
     assert!(
-        watermark < completed_exit.1,
-        "the watermark {watermark} has not been pushed past the completed exit seq {}; ledger {}",
+        watermark.unwrap_or(-1) < completed_exit.1,
+        "the watermark {watermark:?} has not been pushed past the completed exit seq {}; ledger {}",
         completed_exit.1,
         ledger_dump(&fx).await
     );
@@ -1952,17 +1977,20 @@ async fn a04b_completed_exit_on_a_running_root_survives_the_repark() {
         );
     };
     assert_eq!(task_id.as_str(), reparked);
-    for child in &settled.children {
-        assert_ne!(
-            status(&fx, child).await,
-            TaskStatus::Running,
-            "every child is terminal"
-        );
-    }
+    assert_eq!(
+        status(&fx, &settled.children[0]).await,
+        TaskStatus::Failed,
+        "the first child failed and woke the root"
+    );
     assert_eq!(
         status(&fx, &settled.children[1]).await,
         TaskStatus::Completed,
         "the exit that landed on the Running root is kept"
+    );
+    assert_eq!(
+        status(&fx, &settled.children[2]).await,
+        TaskStatus::Completed,
+        "the last child completed and woke the re-park"
     );
     let parks: i64 = scalar_of(
         &fx,
@@ -1998,7 +2026,7 @@ async fn a04b_completed_exit_on_a_running_root_survives_the_repark() {
 }
 
 /// A-09 (#136): a re-park keeps the original wait deadline; when it passes, the root is
-/// `Blocked` (`NeedsHumanCheck`) with no extension. `ask_timeout: 5` leaves the failure's
+/// `Blocked` (`NeedsHumanCheck`) with no extension. `ask_timeout: 8` leaves the failure's
 /// decision turn room to finish before the first deadline on a slow runner. The deadline
 /// persisted by the first park is read while the failure's decision turn is held, so
 /// before any re-park, and must be the value that survives the re-park, independent of

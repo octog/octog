@@ -651,18 +651,26 @@ async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
     );
     // The table rebuild must carry the unread-inbox index over as well: without it the
     // delivery path stays correct but scans the whole inbox on every wake.
+    // Name and definition: the unread-inbox query must still be served by an index on
+    // (parent_task_id, consumed_at_millis, seq), not by a same-named index on other
+    // columns.
     assert_eq!(
-        sqlx::query_scalar::<_, String>(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'agent_inbox'
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'agent_inbox'
              ORDER BY name"
         )
         .fetch_all(&pool)
         .await
         .unwrap(),
-        vec![
+        vec![(
             "idx_agent_inbox_unconsumed".to_string(),
+            Some(
+                "CREATE INDEX idx_agent_inbox_unconsumed ON agent_inbox(parent_task_id, consumed_at_millis, seq)".to_string()
+            ),
+        ), (
             "sqlite_autoindex_agent_inbox_1".to_string(),
-        ],
+            None,
+        )],
         "the rebuilt inbox keeps its index and its UNIQUE key's index"
     );
 }
