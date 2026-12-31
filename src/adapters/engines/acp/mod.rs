@@ -780,7 +780,9 @@ async fn run_driver(
     let (agent, stdin, stdout) = match source {
         SpawnSource::Spawn => {
             match SpawnedAgent::spawn(&state.config, engine_id, &state.workdir).await {
-                Ok((agent, stdin, stdout)) => (AgentProcess::Spawned(agent), stdin, stdout),
+                Ok((agent, stdin, stdout)) => {
+                    (AgentProcess::Spawned(Box::new(agent)), stdin, stdout)
+                }
                 Err(error) => {
                     report_handshake(&ready, Err(error));
                     return;

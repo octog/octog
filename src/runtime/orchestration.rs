@@ -51,6 +51,36 @@ const STOP_CONFIRMATION_POLL: std::time::Duration = std::time::Duration::from_mi
 /// Clock used for deadlines and timestamps.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// A child started by [`SubTaskOrchestrator::spawn_worker_with_session`], with what its
+/// session needs (octog/octog#141 v2, decision 2).
+#[derive(Debug, Clone)]
+pub struct SpawnedChild {
+    /// Identity of the process the launcher owns; already recorded as fenced evidence.
+    pub worker: LaunchedWorker,
+    /// Harness the child runs as; the key of its engine on the launcher.
+    pub harness: String,
+    /// How the child was started: `true` when it was launched for a session (its prompt is
+    /// then the session task's to run), `false` for a bare launch (its process exit is its
+    /// outcome, through an exit observer).
+    pub session: bool,
+    /// The child's worktree, the working directory of its session.
+    pub workdir: String,
+    /// Lineage of the child: purpose (-> mode), prompt, snapshot and parent Attempt.
+    pub lineage: SubTaskLineage,
+}
+
+/// The session mode a child runs under, from its purpose (RFC 0006 §2.3; #141 v2 decision 5).
+///
+/// A read-only purpose never widens: `review`, `explore` and `search` all run `read-only`;
+/// only `implement` may write, and only inside the child's own worktree (`workspace-write`).
+pub fn permission_mode_for(purpose: Purpose) -> crate::contracts::ports::PermissionMode {
+    if purpose.is_read_only() {
+        crate::contracts::ports::PermissionMode::ReadOnly
+    } else {
+        crate::contracts::ports::PermissionMode::WorkspaceWrite
+    }
+}
+
 /// Child-Task orchestrator over the orchestration repositories.
 pub struct SubTaskOrchestrator<S, I, W, T> {
     subtasks: Arc<S>,
@@ -1104,6 +1134,34 @@ where
         child_task_id: &TaskId,
         head: Option<&str>,
     ) -> Result<crate::contracts::orchestration::LaunchedWorker, ToolRefusal> {
+        self.spawn_inner(child_task_id, head, Some(false))
+            .await
+            .map(|spawned| spawned.worker)
+    }
+
+    /// Starts the worker of a `Queued` child **for a session** and returns what the child
+    /// session needs (octog/octog#141 v2, decision 2).
+    ///
+    /// Same order of record as [`Self::spawn_worker`]; the only difference is the launch:
+    /// the engine's isolated command with piped stdio through
+    /// [`WorkerLauncher::launch_for_session`], so the caller can open the session on the
+    /// process the launcher still owns. The path is decided from the launcher before anything
+    /// is started (a harness without an engine keeps the bare launch) and reported by
+    /// [`SpawnedChild::session`]: one call, one launch.
+    pub async fn spawn_worker_with_session(
+        &self,
+        child_task_id: &TaskId,
+        head: Option<&str>,
+    ) -> Result<SpawnedChild, ToolRefusal> {
+        self.spawn_inner(child_task_id, head, None).await
+    }
+
+    async fn spawn_inner(
+        &self,
+        child_task_id: &TaskId,
+        head: Option<&str>,
+        session: Option<bool>,
+    ) -> Result<SpawnedChild, ToolRefusal> {
         // Legacy slots remain readable, but an invalid ID must not open an Attempt
         // or leave a dispatch Executing, even when no worktree adapter is wired.
         if !child_task_id.is_valid() {
@@ -1141,11 +1199,11 @@ where
         let reservation = self
             .subtasks
             .reserve_dispatch(DispatchRequest {
-                parent_task_id: lineage.parent_task_id,
-                parent_attempt_id: lineage.parent_attempt_id,
+                parent_task_id: lineage.parent_task_id.clone(),
+                parent_attempt_id: lineage.parent_attempt_id.clone(),
                 child_task_id: child_task_id.clone(),
                 session_id: format!("child-{child_task_id}"),
-                engine_id: agent.executor.config.harness,
+                engine_id: agent.executor.config.harness.clone(),
                 quota_limit: self.quota_limit,
                 timestamp_millis: (self.clock)(),
             })
@@ -1180,7 +1238,16 @@ where
                 )
                 .await?;
         }
-        let worker = launcher.launch(&command, &workdir).await?;
+        let harness = agent.executor.config.harness.clone();
+        let session = session.unwrap_or_else(|| launcher.supports_sessions(&harness));
+        let permission_mode = permission_mode_for(lineage.purpose);
+        let worker = if session {
+            launcher
+                .launch_for_session(&harness, &workdir, permission_mode)
+                .await?
+        } else {
+            launcher.launch(&command, &workdir).await?
+        };
         let committed = self
             .subtasks
             .record_worker_evidence(
@@ -1194,15 +1261,36 @@ where
                     recorded_at_millis: (self.clock)(),
                 },
             )
-            .await?;
+            .await;
+        // No unevidenced orphan (v2 Forbidden): the process exists, so stop it before any
+        // evidence failure surfaces. The caller still sees the error.
+        let committed = match committed {
+            Ok(committed) => committed,
+            Err(error) => {
+                let _ = launcher.terminate(&worker).await;
+                return Err(error.into());
+            }
+        };
         if committed != crate::contracts::orchestration::FencedWrite::Committed {
+            let _ = launcher.terminate(&worker).await;
             return Err(ToolRefusal::Storage(
                 crate::contracts::errors::StorageError::PreconditionFailed {
                     reason: "worker evidence was rejected by the fencing token".to_string(),
                 },
             ));
         }
-        Ok(worker)
+        Ok(SpawnedChild {
+            worker,
+            harness,
+            workdir,
+            lineage,
+            session,
+        })
+    }
+
+    /// The launcher that owns every started child process, when one is configured.
+    pub fn launcher(&self) -> Option<Arc<dyn WorkerLauncher>> {
+        self.launcher.clone()
     }
 
     /// The purpose a dispatched child runs under, decided against the standing
@@ -1785,6 +1873,39 @@ where
         worktrees.ensure(child, None).await.map(Some)
     }
 
+    /// Stops the worker of a child and reports whether the stop is confirmed (#141 v2,
+    /// decision 4 / B-09).
+    ///
+    /// Enforcement point: the same path `cancel_tree` uses - `launcher.terminate` on the
+    /// recorded identity, then the stop evidence is probed until confirmed or the budget
+    /// runs out. A budget expiry is `Unconfirmed`, never a stop. Callers write a terminal or
+    /// an `unknown` outcome only on `Confirmed`; on anything else they leave the Operation
+    /// `Executing` for restart reconciliation.
+    pub async fn stop_child_worker(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<StopVerdict, StorageError> {
+        let dispatch = self.subtasks.latest_dispatch(child_task_id).await?;
+        let Some(dispatch) = dispatch else {
+            return Ok(StopVerdict::Confirmed);
+        };
+        let Some(worker) = self.stops.evidence(child_task_id).await? else {
+            return Ok(StopVerdict::Confirmed);
+        };
+        if worker.operation_id != dispatch.operation_id {
+            return Ok(StopVerdict::Unconfirmed);
+        }
+        if let Some(launcher) = &self.launcher {
+            let _ = launcher
+                .terminate(&LaunchedWorker {
+                    pid: worker.pid,
+                    process_start: worker.process_start.clone(),
+                })
+                .await;
+        }
+        Ok(self.await_stop_verdict(&worker).await)
+    }
+
     /// Waits for one launched worker to exit through its launcher, when supported.
     pub async fn wait_for_worker(
         &self,
@@ -1885,6 +2006,68 @@ where
             TaskStatus::Completed
         };
         self.on_child_terminal(child_task_id, status).await
+    }
+
+    /// Records a child whose outcome is **unknown** after its prompt was sent (#141 v2,
+    /// decision 4 / B-09 b).
+    ///
+    /// Enforcement point: the dispatch Operation is completed as `Unknown` under the recorded
+    /// fencing token, so restart reconciliation finds it already settled and never replays it
+    /// (invariant 6). The child Task moves to `NeedsHumanCheck` with a `child.unknown` event;
+    /// its Attempt and worktree are kept as evidence, nothing is deleted, and the parent
+    /// receives a `NeedsHumanCheck` inbox entry. A fenced-out write is a typed
+    /// [`StorageError::Conflict`], never a silent success. Returns `true` when the parent was
+    /// woken.
+    pub async fn complete_child_unknown(
+        &self,
+        child_task_id: &TaskId,
+        reason: &str,
+    ) -> Result<bool, StorageError> {
+        let now = (self.clock)();
+        let dispatch = self.subtasks.latest_dispatch(child_task_id).await?;
+        if let Some(dispatch) = &dispatch {
+            let committed = self
+                .subtasks
+                .complete_dispatch(
+                    &dispatch.operation_id,
+                    dispatch.fencing_token,
+                    crate::contracts::ports::OperationOutcome::Unknown,
+                    now,
+                )
+                .await?;
+            if committed != crate::contracts::orchestration::FencedWrite::Committed {
+                return Err(StorageError::Conflict {
+                    resource: format!(
+                        "dispatch {} of {child_task_id} was fenced out",
+                        dispatch.operation_id.as_str()
+                    ),
+                });
+            }
+        }
+        let task = self.tasks.get(child_task_id).await?;
+        if !task.status.is_terminal() && task.status != TaskStatus::NeedsHumanCheck {
+            self.tasks
+                .commit_transition(TaskTransition {
+                    task_id: child_task_id.clone(),
+                    from: task.status,
+                    to: TaskStatus::NeedsHumanCheck,
+                    event_kind: "child.unknown".to_string(),
+                    event_payload: serde_json::json!({
+                        "reason": reason,
+                        "outcome": "unknown",
+                    })
+                    .to_string(),
+                    outbox_event_id: format!(
+                        "child-unknown-{child_task_id}-{}-{now}",
+                        task.status.as_str()
+                    ),
+                    outbox_topic: "task.orchestration".to_string(),
+                    timestamp_millis: now,
+                })
+                .await?;
+        }
+        self.notify_parent(child_task_id, TaskStatus::NeedsHumanCheck, true)
+            .await
     }
 
     /// Records a child's terminal outcome and applies the wake rules (C-05).

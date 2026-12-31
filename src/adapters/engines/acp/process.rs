@@ -90,7 +90,7 @@ pub(super) struct AttachedProcess {
 /// The process side of a session: either owned outright or attached to an owner's process.
 pub(super) enum AgentProcess {
     /// The engine spawned the agent and owns its whole tree.
-    Spawned(SpawnedAgent),
+    Spawned(Box<SpawnedAgent>),
     /// A `WorkerLauncher` spawned the agent and owns its whole tree.
     Attached(Box<AttachedProcess>),
 }

@@ -177,13 +177,13 @@ impl Orchestrator {
         // to the scope by Phase B, before the mount can admit a call.
         let cancellation = request.cancellation.clone();
         let scope = Arc::new(ToolExecutionScope::new(
-            request.task_id,
-            request.attempt_id,
+            request.task_id.clone(),
+            request.attempt_id.clone(),
             SessionId::new(""),
             request.options.track,
             request.options.workdir.clone(),
-            request.snapshot_hash,
-            request.approval_id,
+            request.snapshot_hash.clone(),
+            request.approval_id.clone(),
             cancellation.clone(),
         ));
         let session = match with_tool_scope(Arc::clone(&scope), async {
@@ -199,6 +199,68 @@ impl Orchestrator {
                 };
             }
         };
+        Self::drive(scope, session, request).await
+    }
+
+    /// Runs one governed turn on a Session the caller already opened (octog/octog#141 v2,
+    /// decision 3).
+    ///
+    /// For a child Task whose session attached to the process the `WorkerLauncher` owns. The
+    /// same durable scope, the same governed prompt and the same close at the end as
+    /// [`Self::run_turn`]; only the Session creation is the caller's. `request.options` must
+    /// carry no direct MCP mount (validated here) and no `brain_tools` (a child is never a
+    /// brain; the mount Phase A would have run inside `create_session`, which did not happen).
+    pub async fn run_attached_turn(
+        &self,
+        session: Box<dyn AgentSession>,
+        request: TurnRequest,
+    ) -> TurnResult {
+        if let Err(error) = request.options.validate_direct_mcp_mounts() {
+            return TurnResult {
+                output: Err(AgentError::Permission(error)),
+                tool_calls: Vec::new(),
+            };
+        }
+        if request.options.brain_tools.is_some() {
+            return TurnResult {
+                output: Err(AgentError::Permission(
+                    crate::contracts::errors::PermissionError::Denied {
+                        tool: "attach_session".to_string(),
+                        reason: "a child session cannot carry a brain tool mount".to_string(),
+                    },
+                )),
+                tool_calls: Vec::new(),
+            };
+        }
+        if request.cancellation.is_cancelled() {
+            let _ = session.close().await;
+            return TurnResult {
+                output: Err(AgentError::Cancelled),
+                tool_calls: Vec::new(),
+            };
+        }
+        let cancellation = request.cancellation.clone();
+        let scope = Arc::new(ToolExecutionScope::new(
+            request.task_id.clone(),
+            request.attempt_id.clone(),
+            SessionId::new(""),
+            request.options.track,
+            request.options.workdir.clone(),
+            request.snapshot_hash.clone(),
+            request.approval_id.clone(),
+            cancellation.clone(),
+        ));
+        Self::drive(scope, session, request).await
+    }
+
+    /// Drives the prompt of an open Session under `scope` and closes it (shared by
+    /// [`Self::run_turn`] and [`Self::run_attached_turn`]).
+    async fn drive(
+        scope: Arc<ToolExecutionScope>,
+        session: Box<dyn AgentSession>,
+        request: TurnRequest,
+    ) -> TurnResult {
+        let cancellation = request.cancellation.clone();
         if request.cancellation.is_cancelled() {
             let _ = session.close().await;
             return TurnResult {

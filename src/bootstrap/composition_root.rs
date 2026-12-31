@@ -1388,8 +1388,34 @@ pub async fn run_root(
     // parked until `ask_timeout`. A launch that cannot start fails that child only.
     let mut workers = Vec::new();
     for child in orchestration.pending_children(&root.task_id).await? {
-        match orchestration.spawn_worker(&child.task_id, None).await {
-            Ok(worker) => workers.push((child.task_id, worker)),
+        match orchestration
+            .spawn_worker_with_session(&child.task_id, None)
+            .await
+        {
+            Ok(spawned) => {
+                if spawned.session {
+                    // Session path (octog/octog#141 v2): the child's prompt runs as a
+                    // governed turn on the process the launcher owns. The session task is
+                    // detached and is the child's only terminal writer, so the child gets
+                    // no exit observer (one terminal writer per child, decision 3).
+                    let spawned_child_id = spawned.lineage.task_id.clone();
+                    let orchestration = Arc::clone(&orchestration);
+                    let orchestrator = Arc::clone(&orchestrator);
+                    let brain = options.clone();
+                    tokio::spawn(async move {
+                        let outcome = crate::runtime::child_session::run_child_session(
+                            orchestration,
+                            orchestrator,
+                            brain,
+                            spawned,
+                        )
+                        .await;
+                        tracing::info!(child = %spawned_child_id, ?outcome, "child session ended");
+                    });
+                    continue;
+                }
+                workers.push((child.task_id, spawned.worker));
+            }
             Err(refusal) => {
                 orchestration
                     .fail_child(&child.task_id, &refusal.to_string())
@@ -1428,8 +1454,8 @@ pub async fn run_root(
             }),
         };
     }
-    // Observe real worker exits and turn them into fenced child completions. The
-    // observers are released (not cancelled) when the run ends, so a worker that is
+    // Observe real worker exits (bare launches only) and turn them into fenced child
+    // completions. The    // observers are released (not cancelled) when the run ends, so a worker that is
     // still live after a timeout or a cancellation keeps its completion path: when it
     // later exits, the detached observer still performs the fenced `complete_child`
     // instead of leaving an `Executing` dispatch for restart reconciliation (#128).
@@ -1916,6 +1942,16 @@ async fn build_persistent_with_registry(
         directory,
         commands,
         launcher,
+        // The worker launcher opens a child session on an ACP engine that carries the same
+        // permission handler and denial ledger as the brain engines (octog/octog#141 v2
+        // decision 1). The registry is built after the brain-tool mount, which is built
+        // after orchestration, so the child engines come from the same preset declaration
+        // here; an ACP engine's tool handling never touches the brain-tool mount.
+        &child_engines(
+            config,
+            Arc::clone(&permission_handler) as Arc<dyn PermissionHandler>,
+            Arc::new(operation_ledger.clone()) as Arc<dyn ToolOperationLedger>,
+        ),
     )
     .with_declared_package_harnesses(unverified_harnesses())
     .with_ask_timeout_millis(timeouts.parent_millis);
@@ -2305,6 +2341,7 @@ fn build_orchestration(
     directory: Option<AgentDirectory>,
     commands: Vec<(String, LaunchCommand)>,
     launcher_override: Option<Arc<dyn WorkerLauncher>>,
+    engines: &[(String, Arc<AcpEngine>)],
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
@@ -2340,8 +2377,15 @@ fn build_orchestration(
                     Arc::new(system_epoch_millis),
                 )) as Arc<dyn ChildWorktrees>
             }),
+            // With a registered ACP engine a child launches on the session path and its
+            // prompt runs as a governed turn (octog/octog#141 v2); without one it keeps the
+            // bare no-bridge launch of the T4-a acceptance.
             launcher: Some(launcher_override.unwrap_or_else(|| {
-                Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>
+                let mut launcher = LocalWorkerLauncher::new(commands);
+                for (harness, engine) in engines {
+                    launcher = launcher.with_engine(harness.clone(), Arc::clone(engine));
+                }
+                Arc::new(launcher) as Arc<dyn WorkerLauncher>
             })),
             baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
                 pool.clone(),
@@ -2364,6 +2408,27 @@ fn build_orchestration(
     orchestrator
 }
 
+/// The ACP engines the worker launcher opens child sessions on, one per built-in preset,
+/// keyed by engine id. Built from the same declaration as the registry, with the same
+/// permission handler and denial ledger; the brain-tool mount is a brain-session hook and
+/// is not part of a child session (octog/octog#141 v2 decision 5).
+fn child_engines(
+    config: &Config,
+    permission: Arc<dyn PermissionHandler>,
+    ledger: Arc<dyn ToolOperationLedger>,
+) -> Vec<(String, Arc<AcpEngine>)> {
+    preset::PRESETS
+        .iter()
+        .filter_map(|preset| {
+            let engine = preset
+                .engine(config.data_dir(), Arc::clone(&permission))
+                .ok()?
+                .with_denial_ledger(Arc::clone(&ledger))
+                .for_service();
+            Some((preset.engine_id.to_string(), Arc::new(engine)))
+        })
+        .collect()
+}
 /// The launcher command of every resolvable harness (built-in presets and enabled plugins).
 ///
 /// Resolution is the same one the engine registry uses, so a child is always started by the
@@ -2597,7 +2662,6 @@ fn build_registry_with(
 ) -> EngineCatalog {
     let mut registry = EngineCatalog::new();
     for engine in registered_engines(config, permission, tools, ledger, brain_mount) {
-        // A duplicate or malformed id can only come from this file, so failing loudly is correct.
         registry
             .register(engine)
             .expect("engines registered by the composition root must have unique valid ids");
@@ -3668,8 +3732,9 @@ mod preflight_tests {
         let temp = tempfile::tempdir().unwrap();
         let config = Config::new(temp.path());
         let pool = open(&config.database_path()).await.unwrap();
-        let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new(), None)
-            .with_harnesses(snapshot);
+        let service =
+            build_orchestration(&config, &pool, None, Some(directory), Vec::new(), None, &[])
+                .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
         assert!(expected.declared_package_harnesses.is_empty());
         assert_eq!(

@@ -31,6 +31,7 @@ pub mod retention_orchestration_http;
 pub mod review;
 
 pub mod background_track;
+pub mod child_session;
 pub mod service_lifecycle;
 pub mod signal_monitor;
 pub mod status_monitor;
