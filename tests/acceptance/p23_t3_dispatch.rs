@@ -234,19 +234,21 @@ impl WorkerLauncher for MixedExitLauncher {
                     // A release meant for an earlier worker also notifies this receiver; keep
                     // waiting until this worker itself is released or the parent cancels.
                     loop {
+                        // Read the watch once per iteration: a release that lands between
+                        // the guard and the branch would otherwise make the two disagree.
+                        let released_now = released_for(&released);
+                        if let Some(success) = released_now {
+                            break Ok(Some(octog::contracts::orchestration::WorkerExit {
+                                success,
+                            }));
+                        }
                         tokio::select! {
+                            biased;
+                            () = cancellation.cancelled() => break Ok(None),
                             changed = released.changed() => {
                                 let _ = changed;
-                                if let Some(success) = released_for(&released) {
-                                    break Ok(Some(octog::contracts::orchestration::WorkerExit { success }));
-                                }
                             }
-                            () = cancellation.cancelled(), if released_for(&released).is_none() => break Ok(None),
-                            () = tokio::time::sleep(Duration::from_millis(20)) => {
-                                if let Some(success) = released_for(&released) {
-                                    break Ok(Some(octog::contracts::orchestration::WorkerExit { success }));
-                                }
-                            }
+                            () = tokio::time::sleep(Duration::from_millis(20)) => {}
                         }
                     }
                 };
@@ -259,6 +261,10 @@ impl WorkerLauncher for MixedExitLauncher {
 }
 
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
+/// `ask_timeout: 3` for the deadline row: the persisted deadline is compared as a value,
+/// so the test does not depend on the duration, but the failure's decision turn must
+/// finish before the first deadline passes and a slow runner needs that headroom.
+const ROOT_DEADLINE_ROW_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 3\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const ROOT_SHORT_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 1\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
 
@@ -1494,15 +1500,15 @@ fn gated_decision_replies(decision: &str) -> (Vec<Reply>, tokio::sync::oneshot::
     (replies, release)
 }
 
-/// A-04 (#136): the re-park race, end to end. The decision turn's model request is
-/// gated by the test. The gate opens first, so the turn returns while the hanging
-/// sibling is still live and the root re-parks (`StillWaiting`); the sibling is released
-/// right after the gate, so its exit is recorded around that re-park. Whether the entry
-/// reaches the root before the re-park (`Running`, no wake possible, caught by the
-/// `reconcile_wake` that follows every park) or after it (ordinary wake), the row asserts
-/// the same outcome: the root re-parked, was woken exactly once more, and the same call
-/// completed on the summary turn. The storage-level interleaving itself is pinned by
-/// `regression_reconcile_wake_closes_the_park_after_completion_race`.
+/// A-04 (#136): the re-park cycle, end to end. The decision turn's model request is
+/// gated by the test, so the root is provably `Running` with one wake when the gate
+/// opens; the turn returns while the hanging sibling is still live and the root
+/// re-parks. Only then is the sibling released: its exit reaches a parked root, must
+/// wake it once more, and the same call completes on the summary turn. A lost wake
+/// leaves the root parked until `ask_timeout`, past the test bound. The interleaving
+/// where the exit reaches a `Running` root (no wake possible, caught by the
+/// `reconcile_wake` after the park) cannot be forced from a test and stays pinned at
+/// storage level by `regression_reconcile_wake_closes_the_park_after_completion_race`.
 #[tokio::test]
 async fn a04_child_settling_during_the_decision_turn_is_not_lost_on_repark() {
     let (replies, open_gate) = gated_decision_replies("keep waiting for the sibling");
@@ -1539,15 +1545,39 @@ async fn a04_child_settling_during_the_decision_turn_is_not_lost_on_repark() {
     )
     .await;
     assert_eq!(parks_before, 1, "only the first park so far");
-    // Open the gate, then release the sibling at once. The turn returns while the
-    // sibling's exit is still being observed (the observer polls every 20 ms), so the
-    // root re-parks; whether the exit is recorded just before or just after that park
-    // is the scheduling the row covers either way: a `Running` root cannot be woken by
-    // the delivery and must be woken by the reconcile that follows the park, a parked
-    // one is woken by the delivery itself. The outcome is asserted on the final ledger.
+    // Open the gate: the decision turn returns ("keep waiting") while the sibling is
+    // still live, so the root re-parks. Wait for that park before releasing the
+    // sibling, so the exit is delivered to a parked root and must wake it; a lost wake
+    // leaves the root parked until `ask_timeout`, past the test bound.
     open_gate
         .send(())
         .expect("the gated request is still waiting");
+    let reparked = tokio::select! {
+        outcome = &mut run => panic!("run_root returned before the re-park: {outcome:?}; ledger {}", ledger_dump(&fx).await),
+        reparked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(state) = two_child_state(&fx).await {
+                    let parks: i64 = scalar_of(
+                        &fx,
+                        "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'parent_parked'",
+                        &state.root,
+                    )
+                    .await;
+                    if parks == 2 {
+                        break parks;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => match reparked {
+            Ok(parks) => parks,
+            Err(_) => panic!(
+                "the root did not re-park after the decision turn; ledger {}",
+                ledger_dump(&fx).await,
+            ),
+        },
+    };
+    assert_eq!(reparked, 2, "the decision turn re-parked the root");
     launcher.release_hanging(true);
     let outcome = tokio::time::timeout(Duration::from_secs(10), &mut run)
         .await
@@ -1621,12 +1651,14 @@ async fn a04_child_settling_during_the_decision_turn_is_not_lost_on_repark() {
 }
 
 /// A-09 (#136): a re-park keeps the original wait deadline; when it passes, the root is
-/// `Blocked` (`NeedsHumanCheck`) with no extension. The deadline persisted by the first
+/// `Blocked` (`NeedsHumanCheck`) with no extension. `ask_timeout: 3` leaves the failure's
+/// decision turn room to finish before the first deadline on a slow runner. The deadline persisted by the first
 /// park is read before the failure wakes the root and must be the value that survives
 /// the re-park, independent of how long the decision turn took.
 #[tokio::test]
 async fn a09_repark_keeps_the_original_wait_deadline() {
-    let fx = fixture_with_root(decision_replies("keep waiting"), ROOT_SHORT_TIMEOUT_YAML).await;
+    let (replies, open_gate) = gated_decision_replies("keep waiting");
+    let fx = fixture_with_root(replies, ROOT_DEADLINE_ROW_TIMEOUT_YAML).await;
     let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
     let composition = compose_two_children(&fx, Arc::clone(&launcher)).await;
     let mut run: std::pin::Pin<Box<dyn Future<Output = Result<RunOutcome, StorageError>>>> =
@@ -1636,27 +1668,35 @@ async fn a09_repark_keeps_the_original_wait_deadline() {
             "locate sample_total",
             CancellationToken::new(),
         ));
-    // The first park's deadline, read before any wake can re-park the root.
-    let deadline_after_first_park: i64 = tokio::select! {
-        outcome = &mut run => panic!("run_root returned before the first park: {outcome:?}"),
-        deadline = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(root) = root_id(&fx).await
-                    && let Ok(deadline) = sqlx::query_scalar::<_, i64>(
-                        "SELECT deadline_millis FROM parent_waits WHERE parent_task_id = ?",
-                    )
-                    .bind(&root)
-                    .fetch_optional(&fx.pool)
-                    .await
-                    .expect("parent_waits")
-                    .ok_or(())
-                {
-                    break deadline;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }) => deadline.expect("the root parks within 5 s"),
-    };
+    // The decision turn is held at the provider (third request recorded, not answered),
+    // so the re-park cannot have happened yet: the persisted deadline is the first
+    // park's, whatever a wrong re-park would later write.
+    let held = until_state(
+        &fx,
+        run.as_mut(),
+        |state| state.failed_inbox == 1 && fx.served_requests() == 3,
+        "the failure wakes the root and the held decision turn starts",
+    )
+    .await;
+    let deadline_after_first_park: i64 = scalar_of(
+        &fx,
+        "SELECT deadline_millis FROM parent_waits WHERE parent_task_id = ?",
+        &held.root,
+    )
+    .await;
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'parent_parked'",
+            &held.root,
+        )
+        .await,
+        1,
+        "only the first park so far"
+    );
+    open_gate
+        .send(())
+        .expect("the gated request is still waiting");
     let outcome = tokio::time::timeout(Duration::from_secs(10), run)
         .await
         .expect("the original deadline ends the run")
@@ -1816,11 +1856,19 @@ async fn a10_sequential_failures_never_amplify_wakes() {
                         (failed, status, wakes)
                     } => state,
                 };
-                // The status read alone can still be the previous step's re-park while the
-                // new exit is recorded; settle only once its wake and turn have happened too.
+                // Gate on the re-park itself (monotonic event count) plus the wake and
+                // the turn of this step; the status read alone can still be the previous
+                // step's park while the new exit is recorded.
+                let parks: i64 = scalar_of(
+                    &fx,
+                    "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'parent_parked'",
+                    &root,
+                )
+                .await;
                 if state.0 == step as i64
                     && state.1 == TaskStatus::WaitingChildren
                     && state.2 == step as i64
+                    && parks == step as i64 + 1
                     && fx.served_requests() == 2 + step
                 {
                     break state;

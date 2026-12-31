@@ -106,6 +106,8 @@ async fn serve(
     let Some(body) = body else {
         return;
     };
+    // The request is recorded before its reply is chosen, so a `Gated` reply is
+    // already visible to `requests()` while it is being held.
     if let Ok(value) = serde_json::from_str::<Value>(&body)
         && let Ok(mut recorded) = recorded.lock()
     {
