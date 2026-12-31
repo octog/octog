@@ -40,6 +40,12 @@ pub enum Reply {
         status: u16,
         flushed: oneshot::Sender<()>,
     },
+    /// Record the request, then hold the answer until `release` fires; the SSE frames
+    /// are written afterwards. Lets a test act while a model request is in flight.
+    Gated {
+        frames: Vec<String>,
+        release: oneshot::Receiver<()>,
+    },
     /// Accept the connection and never answer, so the client can only time out.
     Hang,
 }
@@ -129,6 +135,11 @@ async fn serve(
         }
         Reply::PartialStatus { status, flushed } => {
             write_partial_response(&mut stream, status, flushed).await;
+        }
+        Reply::Gated { frames, release } => {
+            let _ = release.await;
+            let payload = render_sse(&frames);
+            write_response(&mut stream, 200, "text/event-stream", &payload).await;
         }
         Reply::Hang => {
             // Keep the connection open without writing: the only way out is the client's timeout.
