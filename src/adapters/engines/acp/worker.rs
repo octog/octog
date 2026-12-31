@@ -21,7 +21,9 @@
 //! Commands and engines are keyed by canonical harness id only. A name that reaches the
 //! launcher as written in an AgentSpec (`executor.config.harness`) is first resolved with the
 //! same `descriptor::resolve` that validation and readiness use (octog/octog#149), so
-//! `codex-native` and `acp:codex` reach the same entry; an exact id still wins over an alias.
+//! `codex-native` and `acp:codex` reach the same entry. Each table (commands, engines) is
+//! consulted under the name as given first and under the resolved canonical id only when that
+//! table has no such key, so a caller that registers a key directly keeps answering to it.
 //!
 //! The process identity returned to the runtime is whatever the platform can prove (Linux: the
 //! `/proc` start time; elsewhere an empty identity, which keeps the worker's stop
@@ -126,19 +128,34 @@ impl LocalWorkerLauncher {
 
     /// The engine a child of `harness` attaches its session to, when one is registered.
     pub fn engine_of(&self, harness: &str) -> Option<Arc<AcpEngine>> {
-        self.engines.get(&self.canonical(harness)).cloned()
+        self.engine_keyed(harness).cloned()
     }
 
-    /// The key a harness name is stored under: the name itself when it is already a key of
-    /// this launcher, otherwise the canonical id its alias resolves to.
-    fn canonical(&self, harness: &str) -> String {
-        if self.commands.contains_key(harness) || self.engines.contains_key(harness) {
-            return harness.to_string();
+    /// The engine registered for `harness` under its own name, or else under the canonical
+    /// id its alias resolves to.
+    ///
+    /// Each table is consulted on its own: a key registered directly always wins for that
+    /// table, and the alias fallback is decided per table, never by the other table's keys.
+    fn engine_keyed(&self, harness: &str) -> Option<&Arc<AcpEngine>> {
+        if let Some(engine) = self.engines.get(harness) {
+            return Some(engine);
         }
-        match descriptor::resolve(harness, &self.plugins) {
-            Resolution::Resolved(found) => found.id,
-            Resolution::Unresolved(_) => harness.to_string(),
+        let Resolution::Resolved(found) = descriptor::resolve(harness, &self.plugins) else {
+            return None;
+        };
+        self.engines.get(&found.id)
+    }
+
+    /// The command registered for `harness` under its own name, or else under the canonical
+    /// id its alias resolves to (same per-table rule as [`Self::engine_keyed`]).
+    fn command_keyed(&self, harness: &str) -> Option<&LaunchCommand> {
+        if let Some(command) = self.commands.get(harness) {
+            return Some(command);
         }
+        let Resolution::Resolved(found) = descriptor::resolve(harness, &self.plugins) else {
+            return None;
+        };
+        self.commands.get(&found.id)
     }
 
     /// Number of child processes this launcher still owns (handle and profile).
@@ -157,7 +174,7 @@ impl LocalWorkerLauncher {
         harness: &str,
         options: SessionOptions,
     ) -> Result<Box<dyn AgentSession>, AgentError> {
-        let engine = self.engines.get(&self.canonical(harness)).ok_or_else(|| {
+        let engine = self.engine_keyed(harness).cloned().ok_or_else(|| {
             AgentError::Engine(crate::contracts::errors::EngineError::StartupFailed {
                 engine: harness.to_string(),
                 reason: "no engine is registered for this child's harness".to_string(),
@@ -227,11 +244,11 @@ fn command_of_descriptor(descriptor: &HarnessDescriptor) -> (String, LaunchComma
 #[async_trait]
 impl WorkerLauncher for LocalWorkerLauncher {
     fn command_of(&self, harness_id: &str) -> Option<LaunchCommand> {
-        self.commands.get(&self.canonical(harness_id)).cloned()
+        self.command_keyed(harness_id).cloned()
     }
 
     fn supports_sessions(&self, harness_id: &str) -> bool {
-        self.engines.contains_key(&self.canonical(harness_id))
+        self.engine_keyed(harness_id).is_some()
     }
 
     async fn launch_for_session(
@@ -240,12 +257,11 @@ impl WorkerLauncher for LocalWorkerLauncher {
         workdir: &str,
         permission_mode: crate::contracts::ports::PermissionMode,
     ) -> Result<LaunchedWorker, StorageError> {
-        let engine = self
-            .engines
-            .get(&self.canonical(harness_id))
-            .ok_or_else(|| StorageError::PreconditionFailed {
+        let engine = self.engine_keyed(harness_id).cloned().ok_or_else(|| {
+            StorageError::PreconditionFailed {
                 reason: format!("no engine is registered for harness `{harness_id}`"),
-            })?;
+            }
+        })?;
         let (mut command, profile) = engine
             .child_launch_command(std::path::Path::new(workdir), permission_mode)
             .map_err(|error| StorageError::Unavailable {
@@ -540,5 +556,40 @@ mod tests {
         assert!(!launcher.supports_sessions("claude-native"));
         assert!(launcher.engine_of("codex-native").is_some());
         assert!(launcher.engine_of("no-such-harness").is_none());
+    }
+
+    #[test]
+    fn mixed_key_forms_resolve_per_table() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let engine = Arc::new(
+            AcpEngine::new(
+                CODEX.engine_id,
+                AcpEngineConfig::new("node", temp.path()),
+                Arc::new(DenyAllTools),
+            )
+            .expect("engine"),
+        );
+        // Commands keyed by canonical id, engine registered under the alias: the command
+        // must still be found through alias resolution, and the engine under its own key.
+        let launcher = production_like().with_engine("codex-native", Arc::clone(&engine));
+        assert!(launcher.command_of("codex-native").is_some());
+        assert!(launcher.supports_sessions("codex-native"));
+        assert!(launcher.engine_of("codex-native").is_some());
+
+        // Commands keyed by the alias, engine registered under the canonical id: the session
+        // must still be found through alias resolution instead of silently falling back to
+        // the bare launch path.
+        let launcher = LocalWorkerLauncher::new([("codex-native".to_string(), command("direct"))])
+            .with_plugins(descriptor::builtins())
+            .with_engine(CODEX.engine_id, engine);
+        assert_eq!(
+            launcher
+                .command_of("codex-native")
+                .expect("direct")
+                .executable,
+            "direct"
+        );
+        assert!(launcher.supports_sessions("codex-native"));
+        assert!(launcher.engine_of("codex-native").is_some());
     }
 }
