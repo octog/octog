@@ -365,6 +365,11 @@ macro_rules! q05_row {
                 REQUESTED_DISPATCHES,
                 "one tool result per call: {tool_messages:?}"
             );
+            let ids: std::collections::BTreeSet<&str> = tool_messages.iter().map(|(id, _)| id.as_str()).collect();
+            let expected: std::collections::BTreeSet<String> =
+                (1..=REQUESTED_DISPATCHES).map(|index| format!("c{index}")).collect();
+            let expected: std::collections::BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+            assert_eq!(ids, expected, "one result for each of c1..c7, none repeated: {tool_messages:?}");
             for (id, content) in &tool_messages {
                 if id == "c7" {
                     assert_eq!(
