@@ -111,18 +111,49 @@ struct MixedExitLauncher {
     wait_calls: std::sync::atomic::AtomicUsize,
     /// Launch counter that gives every hanging worker its position in the release order.
     launched: std::sync::atomic::AtomicUsize,
+    /// Shared handle used by the live-wait guard; set once in `new`.
+    shared: std::sync::OnceLock<std::sync::Arc<MixedExitLauncher>>,
+}
+
+/// Decrements `live_waits` however the `wait` future ends, so an observer dropped by the
+/// runtime instead of returning is still released from the count.
+struct LiveWaitGuard(std::sync::Arc<MixedExitLauncher>);
+
+impl Drop for LiveWaitGuard {
+    fn drop(&mut self) {
+        self.0
+            .live_waits
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl MixedExitLauncher {
     fn new(scripts: &[ScriptedExit]) -> Arc<Self> {
         let (release, _) = tokio::sync::watch::channel((0, None));
-        Arc::new(Self {
+        let launcher = Arc::new(Self {
             scripts: std::sync::Mutex::new(scripts.iter().copied().collect()),
             release,
             live_waits: std::sync::atomic::AtomicUsize::new(0),
             wait_calls: std::sync::atomic::AtomicUsize::new(0),
             launched: std::sync::atomic::AtomicUsize::new(0),
-        })
+            shared: std::sync::OnceLock::new(),
+        });
+        let _ = launcher.shared.set(Arc::clone(&launcher));
+        launcher
+    }
+
+    /// Counts a new observer and hands back the guard that ends it.
+    fn track_wait(&self) -> LiveWaitGuard {
+        self.wait_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.live_waits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LiveWaitGuard(
+            self.shared
+                .get()
+                .expect("the shared handle is set in new")
+                .clone(),
+        )
     }
 
     fn live_waits(&self) -> usize {
@@ -220,10 +251,7 @@ impl WorkerLauncher for MixedExitLauncher {
                     .strip_prefix("hang-")
                     .and_then(|index| index.parse().ok())
                     .expect("a hanging worker carries its launch index");
-                self.wait_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.live_waits
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _guard = self.track_wait();
                 let result = {
                     let mut released = self.release.subscribe();
                     let released_for =
@@ -252,8 +280,7 @@ impl WorkerLauncher for MixedExitLauncher {
                         }
                     }
                 };
-                self.live_waits
-                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                drop(_guard);
                 result
             }
         }
@@ -1670,14 +1697,33 @@ async fn a09_repark_keeps_the_original_wait_deadline() {
         ));
     // The decision turn is held at the provider (third request recorded, not answered),
     // so the re-park cannot have happened yet: the persisted deadline is the first
-    // park's, whatever a wrong re-park would later write.
-    let held = until_state(
+    // park's, whatever a wrong re-park would later write. The wait is bounded well
+    // inside `ask_timeout`: a runner too slow to reach this point in time would let the
+    // deadline expire first and fail for a reason this row does not test.
+    let held = tokio::select! {
+        outcome = run.as_mut() => panic!(
+            "the held decision turn started: run_root returned first: {outcome:?}; ledger {}",
+            ledger_dump(&fx).await
+        ),
+        state = tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                if let Some(state) = two_child_state(&fx).await
+                    && state.failed_inbox == 1
+                    && fx.served_requests() == 3
+                {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => state.expect("the runner is too slow for ask_timeout 3: the failure's wake and the held decision turn did not start in 1.5 s"),
+    };
+    let wait_rows: i64 = scalar_of(
         &fx,
-        run.as_mut(),
-        |state| state.failed_inbox == 1 && fx.served_requests() == 3,
-        "the failure wakes the root and the held decision turn starts",
+        "SELECT COUNT(*) FROM parent_waits WHERE parent_task_id = ?",
+        &held.root,
     )
     .await;
+    assert_eq!(wait_rows, 1, "one wait row per parent");
     let deadline_after_first_park: i64 = scalar_of(
         &fx,
         "SELECT deadline_millis FROM parent_waits WHERE parent_task_id = ?",
@@ -1726,9 +1772,19 @@ async fn a09_repark_keeps_the_original_wait_deadline() {
         2,
         "one wake for the failure plus the timeout's own terminal wake row"
     );
-    // The persisted deadline after the re-park equals the first park's: the parent_waits
-    // row is the same row (one per parent), so a refreshed `now + ask_timeout` would
-    // show as a different value than the one the first park wrote.
+    // The persisted deadline after the re-park equals the first park's. The re-park
+    // updates the same single row (asserted above, and re-checked here), so a refreshed
+    // `now + ask_timeout` would show as a different value than the first park wrote.
+    assert_eq!(
+        scalar_of(
+            &fx,
+            "SELECT COUNT(*) FROM parent_waits WHERE parent_task_id = ?",
+            task_id.as_str()
+        )
+        .await,
+        1,
+        "still one wait row per parent after the re-park"
+    );
     assert_eq!(
         deadline_after_first_park,
         scalar_of(
@@ -2010,13 +2066,16 @@ async fn a14_observers_are_not_duplicated_across_a_repark() {
     };
     assert_eq!(fx.served_requests(), 3, "the failure's decision turn ran");
     assert_eq!(wake_count(&fx, &parked.root).await, 1, "one wake so far");
-    // The observer is created after the re-park and counted once its `wait` is polled:
-    // converge on the stable value, and fail on any duplicate.
+    // The observer is created after the re-park and counted once its `wait` is polled.
+    // Poll until it shows up and fail on every sample if a duplicate ever polls, so the
+    // check does not depend on one non-atomic read.
     tokio::time::timeout(Duration::from_secs(3), async {
-        while launcher.live_waits() == 0 {
+        while launcher.wait_calls() == 0 || launcher.live_waits() == 0 {
             assert!(
-                launcher.live_waits() <= 1,
-                "a duplicate observer is polling"
+                launcher.wait_calls() <= 1 && launcher.live_waits() <= 1,
+                "a duplicate observer is polling: wait_calls {}, live {}",
+                launcher.wait_calls(),
+                launcher.live_waits()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

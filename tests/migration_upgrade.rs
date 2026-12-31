@@ -565,14 +565,27 @@ async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
     );
 
     assert_eq!(migration_delta_after_second_run(&pool).await.unwrap(), 0);
+    // The whole legacy row survives the rebuild: the wake watermark compares
+    // `parent_waits.woken_seq` against `agent_inbox.seq`, so a dropped or reset `seq`
+    // (or any other column) would corrupt delivery after the upgrade.
     assert_eq!(
-        sqlx::query_as::<_, (i64, String, String)>(
-            "SELECT id, key, kind FROM agent_inbox WHERE parent_task_id = 'parent'"
+        sqlx::query_as::<_, (i64, String, String, String, String, i64, Option<i64>, i64)>(
+            "SELECT id, parent_task_id, key, child_task_id, kind, seq, consumed_at_millis, created_at_millis
+             FROM agent_inbox"
         )
         .fetch_all(&pool)
         .await
         .unwrap(),
-        vec![(1, "legacy-failed".to_string(), "failed".to_string())]
+        vec![(
+            1,
+            "parent".to_string(),
+            "legacy-failed".to_string(),
+            "child".to_string(),
+            "failed".to_string(),
+            1,
+            None,
+            1,
+        )]
     );
     sqlx::query(legacy)
         .bind("cancelled")
