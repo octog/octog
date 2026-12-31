@@ -19,6 +19,12 @@ read-only reconciliation, the Supervisor, and the isolated-session run readiness
 - 移除根目录 `build.rs`（`cargo:rerun-if-env-changed=OCTOG_COMMIT`）：固定工具链 1.95.0 下 Cargo
   已通过 dep-info 的 `env-dep` 追踪 `option_env!` 的变量变化，RFC 0269 §1 与 RFC 0291 同步修订。
 
+### Added
+
+- `octog-e2e identity-rebuild`：用两个不同的 `OCTOG_COMMIT` 在同一 target 目录构建两次，断言第二个二进制的
+  `/healthz` 报告第二个 commit、第三次同值构建保持 fresh；CI `real-binary-e2e` job 执行。它固定了取代根 `build.rs`
+  的 dep-info `env-dep` 追踪，工具链升级若丢失该追踪会在此失败，而不是让回退后重建的二进制保留旧 commit。
+
 ### Changed
 
 - **配置文件统一为严格 YAML**（RFC 0269 §4b 实施期修订）。破坏性变更：操作者设置文件与

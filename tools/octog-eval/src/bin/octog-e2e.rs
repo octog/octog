@@ -8,12 +8,18 @@
 //! ```text
 //! octog-e2e run [--workspace <dir>] [--case <id>] [--timeout <secs>]
 //! octog-e2e isolation-check [--workspace <dir>]
+//! octog-e2e identity-rebuild [--workspace <dir>]
 //! octog-e2e red --mutant <reclaim-tree|lease-drop> [--workspace <dir>] [--timeout <secs>]
 //! ```
 //!
 //! Exit codes: `0` every selected case passed; `1` a case failed, a fixture could not be
 //! staged or the build failed; `2` argument error. The target never enters the offline
 //! `cargo test --locked --workspace` gate; it is its own command.
+//!
+//! `identity-rebuild` is not an acceptance-matrix case: it builds the binary twice into a
+//! target directory of its own with two values of `OCTOG_COMMIT` and requires the second
+//! binary to report the second commit (RFC 0269 §1), which pins the toolchain's dep-info
+//! tracking after the root `build.rs` was removed.
 //!
 //! The ACP backend is an independently built fake executable. The run path stages the
 //! admission inputs of that fake bridge inside each temporary root (see
@@ -29,11 +35,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use octog_eval::e2e::{self, Status, build::discover_workspace, isolation_check, red};
+use octog_eval::e2e::{
+    self, Status, build::discover_workspace, identity_rebuild, isolation_check, red,
+};
 
 const USAGE: &str = "usage: \
 octog-e2e run [--workspace <dir>] [--case <id>] [--timeout <secs>]\n\
        octog-e2e isolation-check [--workspace <dir>]\n\
+       octog-e2e identity-rebuild [--workspace <dir>]\n\
        octog-e2e red --mutant <reclaim-tree|lease-drop> [--workspace <dir>] [--timeout <secs>]\n";
 
 /// The default deadline of one run of the binary.
@@ -52,6 +61,7 @@ fn main() -> ExitCode {
         }
         "run" => run(rest),
         "isolation-check" => isolation(rest),
+        "identity-rebuild" => identity_rebuild(rest),
         "red" => red_baseline(rest),
         other => {
             eprintln!("unknown command `{other}`\n{USAGE}");
@@ -233,6 +243,39 @@ fn isolation(args: &[String]) -> ExitCode {
             println!("isolation-check: FAIL ({error})");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn identity_rebuild(args: &[String]) -> ExitCode {
+    let Ok(shared) = parse(args) else {
+        return ExitCode::from(2);
+    };
+    if shared.case.is_some() || shared.mutant.is_some() {
+        eprintln!("identity-rebuild takes no --case or --mutant\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    println!(
+        "octog-e2e identity-rebuild: building octog twice with different OCTOG_COMMIT values from {}",
+        shared.workspace.display()
+    );
+    let target = match tempfile::TempDir::new() {
+        Ok(dir) => dir,
+        Err(error) => {
+            println!("identity-rebuild: FAIL (no temporary target directory: {error})");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = identity_rebuild::run(&shared.workspace, target.path());
+    print_substitution_statement();
+    for line in &report.evidence {
+        println!("    {line}");
+    }
+    if report.passed {
+        println!("identity-rebuild: PASS");
+        ExitCode::SUCCESS
+    } else {
+        println!("identity-rebuild: FAIL");
+        ExitCode::FAILURE
     }
 }
 

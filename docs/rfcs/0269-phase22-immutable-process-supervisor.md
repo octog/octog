@@ -102,6 +102,8 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
     为当时的 Cargo 行为添加的，已于 2026-12-31 移除）。该行为依赖工具链的 dep-info 追踪；
     若所用工具链不再提供该追踪，需恢复 `build.rs` 并声明
     `cargo:rerun-if-env-changed=OCTOG_COMMIT`。
+    CI 的 `real-binary-e2e` job 执行 `octog-e2e identity-rebuild`：用两个不同的 `OCTOG_COMMIT` 构建两次，
+    要求第二个二进制嵌入第二个 commit；工具链升级若丢失该追踪，该 job 失败，而不是交付过期身份。
 - **`/healthz`**：`200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`。
   它只证明进程能执行一个路由并报告身份，不证明存储可用。
 - **`/readyz`**：不变（`{ready: true|false}`，存储故障时 `503`）。Supervisor 不使用 `/readyz`
@@ -540,3 +542,6 @@ crates/octog-supervisor/
   下实测：rustc 把 `option_env!("OCTOG_COMMIT")` 记为 dep-info 的 `env-dep:`，Cargo 在变量变化
   （含未设置 ↔ 已设置）时自动重编该 crate，`build.rs` 声明成为冗余；§1 的实现约束同步改为依赖
   工具链 dep-info 追踪，并保留工具链不提供该追踪时恢复 `build.rs` 的条件。
+- 2026-12-31（#153）：上述约束由 CI `real-binary-e2e` job 中的 `octog-e2e identity-rebuild` 固定
+  （用两个不同的 `OCTOG_COMMIT` 在同一 target 目录构建两次；第二个二进制必须报告第二个 commit，
+  第三次同值构建必须保持 fresh），工具链升级若丢失该追踪则 CI 失败。

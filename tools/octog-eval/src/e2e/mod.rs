@@ -17,6 +17,7 @@ pub mod admission;
 pub mod build;
 pub mod cases;
 pub mod fixtures;
+pub mod identity_rebuild;
 pub mod isolation_check;
 pub mod red;
 pub mod sandbox;

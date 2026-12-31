@@ -129,6 +129,10 @@ Three open risks without this contract:
     the root `build.rs` for the Cargo behaviour of that time; it was removed on 2026-12-31).
     That behaviour depends on the toolchain's dep-info tracking; if a toolchain no longer
     provides it, restore `build.rs` with `cargo:rerun-if-env-changed=OCTOG_COMMIT`.
+    The CI `real-binary-e2e` job runs `octog-e2e identity-rebuild`, which builds the binary
+    twice with two values of `OCTOG_COMMIT` and requires the second to embed the second commit,
+    so a toolchain upgrade that drops the tracking fails that job instead of shipping a stale
+    identity.
 - **`/healthz`**: `200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`.
   It proves only that the process can execute a route and report its identity, not that storage is
   available.
@@ -646,3 +650,7 @@ None expected. Verification result:
   the `build.rs` declaration is redundant. The §1 implementation constraint now relies on the
   toolchain's dep-info tracking and keeps the condition for restoring `build.rs` if a toolchain
   does not provide it.
+- 2026-12-31 (#153): the constraint above is pinned by `octog-e2e identity-rebuild` in the CI
+  `real-binary-e2e` job (two builds with different `OCTOG_COMMIT` values into one target
+  directory; the second binary must report the second commit and an unchanged third build must
+  stay fresh), so a toolchain upgrade that drops the tracking fails CI.

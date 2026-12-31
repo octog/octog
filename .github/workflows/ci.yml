@@ -272,6 +272,11 @@ jobs:
       - name: Run the target's isolation self-check
         run: cargo run --locked --quiet -p octog-eval --bin octog-e2e -- isolation-check
 
+      # Pins RFC 0269 §1: a changed OCTOG_COMMIT must rebuild the binary after the root
+      # build.rs was removed; a toolchain upgrade that drops dep-info env tracking fails here.
+      - name: Run the build-identity rebuild probe
+        run: cargo run --locked --quiet -p octog-eval --bin octog-e2e -- identity-rebuild
+
       - name: Run the red baseline of the target
         run: |
           cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant reclaim-tree
