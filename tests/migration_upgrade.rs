@@ -514,3 +514,98 @@ async fn legacy_child_survives_upgrade_and_reopen() {
         pool.close().await;
     }
 }
+
+/// #136: the inbox `cancelled` kind is added by rebuilding `agent_inbox`; every v23 row,
+/// its id and its constraints survive.
+#[tokio::test]
+async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = database_at_version(dir.path(), 23).await;
+    sqlx::query("INSERT INTO tasks(id, status, updated_at) VALUES ('parent', 'running', 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tasks(id, status, updated_at) VALUES ('child', 'failed', 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions(id, created_at) VALUES ('session', 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts(id, task_id, session_id, reason, started_at)
+         VALUES ('attempt', 'parent', 'session', 'initial', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO parent_waits(parent_task_id, parent_attempt_id, deadline_millis, woken_seq, created_at_millis)
+         VALUES ('parent', 'attempt', 100, 7, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let legacy = "INSERT INTO agent_inbox(parent_task_id, key, child_task_id, kind, seq, consumed_at_millis, created_at_millis) VALUES ('parent', ?, 'child', ?, 1, NULL, 1)";
+    sqlx::query(legacy)
+        .bind("legacy-failed")
+        .bind("failed")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query(legacy)
+            .bind("cancelled-too-early")
+            .bind("cancelled")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "the v23 constraint rejects the new kind"
+    );
+
+    assert_eq!(migration_delta_after_second_run(&pool).await.unwrap(), 0);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT id, key, kind FROM agent_inbox WHERE parent_task_id = 'parent'"
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap(),
+        vec![(1, "legacy-failed".to_string(), "failed".to_string())]
+    );
+    sqlx::query(legacy)
+        .bind("cancelled")
+        .bind("cancelled")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query(legacy)
+            .bind("unknown")
+            .bind("unknown")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "the rebuilt table keeps its CHECK"
+    );
+    assert!(
+        sqlx::query(legacy)
+            .bind("legacy-failed")
+            .bind("failed")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "the rebuilt table keeps its UNIQUE key"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT woken_seq FROM parent_waits WHERE parent_task_id = 'parent'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        7,
+        "the wait row and its watermark survive the upgrade"
+    );
+}
