@@ -69,6 +69,49 @@ pub(super) struct SpawnedAgent {
     stderr_reader: JoinHandle<()>,
 }
 
+/// How the driver stops a process it does not own: the owner's tree stop.
+///
+/// For a child Task the `WorkerLauncher` keeps the `Child` (its live map is what `terminate` /
+/// `wait` and the C-18 stop verdict need), so the session only receives the pipes and this hook.
+/// Closing stdin is the first stage of every stop below; the hook is the escalation.
+pub(crate) type TreeStop = Box<dyn FnOnce() + Send>;
+
+/// An agent process that another owner spawned and still owns.
+///
+/// Holds the protocol pipes and the stderr tally only. Exit status and tree termination belong
+/// to the owner, so `terminate` closes stdin, waits for the transport to reach EOF, and then
+/// asks the owner to stop the tree.
+pub(super) struct AttachedProcess {
+    stderr: Arc<Mutex<StderrTally>>,
+    stderr_reader: JoinHandle<()>,
+    stop: Option<TreeStop>,
+}
+
+/// The process side of a session: either owned outright or attached to an owner's process.
+pub(super) enum AgentProcess {
+    /// The engine spawned the agent and owns its whole tree.
+    Spawned(SpawnedAgent),
+    /// A `WorkerLauncher` spawned the agent and owns its whole tree.
+    Attached(Box<AttachedProcess>),
+}
+
+impl std::fmt::Debug for AttachedProcess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AttachedProcess")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AgentProcess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawned(agent) => agent.fmt(formatter),
+            Self::Attached(process) => process.fmt(formatter),
+        }
+    }
+}
+
 impl SpawnedAgent {
     /// Spawns the agent with the isolated environment from [`AcpEngineConfig`].
     ///
@@ -119,6 +162,29 @@ impl SpawnedAgent {
             stdin,
             stdout,
         ))
+    }
+
+    /// Wraps the pipes of a process another owner spawned and still owns.
+    ///
+    /// `stop` escalates to the owner's tree stop; it is called at most once, after stdin reached
+    /// EOF and the transport had its grace period to end on its own.
+    pub(super) fn attach(
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+        stop: TreeStop,
+    ) -> (AgentProcess, ChildStdin, ChildStdout) {
+        let tally = Arc::new(Mutex::new(StderrTally::default()));
+        let stderr_reader = spawn_stderr_reader(stderr, tally.clone());
+        (
+            AgentProcess::Attached(Box::new(AttachedProcess {
+                stderr: tally,
+                stderr_reader,
+                stop: Some(stop),
+            })),
+            stdin,
+            stdout,
+        )
     }
 
     /// The size of the stderr written so far, as text that is safe to render.
@@ -225,6 +291,75 @@ impl SpawnedAgent {
     pub(super) async fn finish(&mut self) {
         if !self.stderr_reader.is_finished() {
             let _ = timeout(Duration::from_millis(500), &mut self.stderr_reader).await;
+        }
+    }
+}
+
+impl AttachedProcess {
+    /// Same contract as [`SpawnedAgent::stderr_notice`].
+    fn stderr_notice(&self) -> Option<String> {
+        self.stderr
+            .lock()
+            .ok()
+            .and_then(|tally| tally.withheld_notice())
+    }
+
+    /// The exit status is the owner's to observe; this side can only say the connection closed.
+    async fn early_exit_error(&mut self, engine_id: &str) -> AgentError {
+        self.finish().await;
+        let reason = match self.stderr_notice() {
+            Some(stderr) => format!(
+                "the agent connection closed during the handshake (exit status is observed by the \
+                 worker launcher); agent stderr: {stderr} (agent output can carry credentials)"
+            ),
+            None => "the agent connection closed during the handshake (exit status is observed by \
+                     the worker launcher)"
+                .to_string(),
+        };
+        startup_failed(engine_id, reason)
+    }
+
+    /// Closes the transport and hands the tree stop to the owner.
+    ///
+    /// stdin is already at EOF here (the driver dropped it before calling); there is no
+    /// `Child` to signal, so the owner's stop is the only escalation.
+    async fn terminate(&mut self, grace: Duration) {
+        self.finish().await;
+        let _ = grace;
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+
+    async fn finish(&mut self) {
+        if !self.stderr_reader.is_finished() {
+            let _ = timeout(Duration::from_millis(500), &mut self.stderr_reader).await;
+        }
+    }
+}
+
+impl AgentProcess {
+    /// Same contract as [`SpawnedAgent::stderr_notice`].
+    pub(super) fn stderr_notice(&self) -> Option<String> {
+        match self {
+            Self::Spawned(agent) => agent.stderr_notice(),
+            Self::Attached(process) => process.stderr_notice(),
+        }
+    }
+
+    /// Same contract as [`SpawnedAgent::early_exit_error`].
+    pub(super) async fn early_exit_error(&mut self, engine_id: &str) -> AgentError {
+        match self {
+            Self::Spawned(agent) => agent.early_exit_error(engine_id).await,
+            Self::Attached(process) => process.early_exit_error(engine_id).await,
+        }
+    }
+
+    /// Same contract as [`SpawnedAgent::terminate`].
+    pub(super) async fn terminate(&mut self, engine_id: &str, grace: Duration) {
+        match self {
+            Self::Spawned(agent) => agent.terminate(engine_id, grace).await,
+            Self::Attached(process) => process.terminate(grace).await,
         }
     }
 }

@@ -25,6 +25,7 @@ mod events;
 pub mod plugin;
 pub mod preset;
 mod process;
+pub(crate) use self::process::TreeStop;
 pub mod readiness;
 pub mod worker;
 
@@ -66,7 +67,7 @@ use crate::kernel::tool_name::{NormalizedTool, normalize_tool_call};
 
 use self::config::AcpEngineConfig;
 use self::events::{Mapped, map_update};
-use self::process::SpawnedAgent;
+use self::process::{AgentProcess, SpawnedAgent};
 
 /// Number of commands a Session can queue before `prompt`/`close` have to wait.
 const COMMAND_QUEUE: usize = 8;
@@ -240,6 +241,107 @@ impl AcpEngine {
     pub fn config(&self) -> &AcpEngineConfig {
         &self.config
     }
+
+    /// The isolated launch command of a child of this engine's harness, for the launcher
+    /// to spawn and own (octog/octog#141 v2, decision 1).
+    ///
+    /// Same preparation and construction as a brain session; the returned guard must live as
+    /// long as the child process because its drop removes the profile.
+    pub(crate) fn child_launch_command(
+        &self,
+        workdir: &std::path::Path,
+        permission_mode: crate::contracts::ports::PermissionMode,
+    ) -> Result<
+        (
+            tokio::process::Command,
+            Option<crate::adapters::engines::acp::config::RunDirectory>,
+        ),
+        AgentError,
+    > {
+        self.config
+            .child_launch_command(self.id, workdir, permission_mode)
+    }
+
+    /// Opens a Session on a process a `WorkerLauncher` already spawned and still owns.
+    ///
+    /// Enforcement point: this never spawns. The launcher built the process with the same
+    /// isolation and credential code path as a brain session (`LocalWorkerLauncher::launch`),
+    /// recorded its identity before this call, and keeps the handle for `terminate` / `wait`.
+    /// The Session receives the pipes only; when it closes, `attached.stop` asks the owner to
+    /// stop the tree. `options` must be a `Worker` session: a brain needs the mount Phase A that
+    /// runs inside `create_session`, and a child is never a brain.
+    pub async fn attach_session(
+        &self,
+        attached: AttachedProcess,
+        options: SessionOptions,
+    ) -> Result<Box<dyn AgentSession>, AgentError> {
+        if options.role != SessionRole::Worker {
+            return Err(AgentError::Engine(EngineError::StartupFailed {
+                engine: self.id.to_string(),
+                reason: "only a worker session can attach to a launched child process".to_string(),
+            }));
+        }
+        options.validate()?;
+        let session = AcpSession::connect(
+            self.id,
+            self.config.clone(),
+            self.permission.clone(),
+            self.audit.clone(),
+            None,
+            options,
+            Some(attached),
+        )
+        .await?;
+        Ok(Box::new(session))
+    }
+}
+
+/// The protocol side of a child process another owner spawned and still owns.
+///
+/// Carries the three pipes and the owner's tree stop. It never carries a process handle: the
+/// `Child` stays with the `WorkerLauncher` implementation, which is what `terminate` / `wait`
+/// and the C-18 stop verdict read (octog/octog#141 v2, decision 1).
+pub struct AttachedProcess {
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    stop: TreeStop,
+}
+
+impl std::fmt::Debug for AttachedProcess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AttachedProcess")
+            .finish_non_exhaustive()
+    }
+}
+
+impl AttachedProcess {
+    /// Binds the pipes of a launched child and the stop that escalates to its owner.
+    pub fn new(
+        stdin: tokio::process::ChildStdin,
+        stdout: tokio::process::ChildStdout,
+        stderr: tokio::process::ChildStderr,
+        stop: TreeStop,
+    ) -> Self {
+        Self {
+            stdin,
+            stdout,
+            stderr,
+            stop,
+        }
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        tokio::process::ChildStdin,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStderr,
+        TreeStop,
+    ) {
+        (self.stdin, self.stdout, self.stderr, self.stop)
+    }
 }
 
 /// Prints the id and command only: the permission handler is a trait object and printing it would
@@ -276,6 +378,7 @@ impl ExecutionEnginePort for AcpEngine {
             self.audit.clone(),
             self.brain_mount.clone(),
             options,
+            None,
         )
         .await?;
         Ok(Box::new(session))
@@ -346,6 +449,7 @@ impl AcpSession {
         audit: DenialAudit,
         brain_mount: Option<Arc<dyn BrainMountHooks>>,
         options: SessionOptions,
+        attached: Option<AttachedProcess>,
     ) -> Result<Self, AgentError> {
         let workdir = PathBuf::from(&options.workdir);
         if !workdir.is_absolute() {
@@ -381,8 +485,12 @@ impl AcpSession {
         };
         let finished = Arc::new(Notify::new());
         let reclaimed = finished.clone();
+        let source = match attached {
+            Some(attached) => SpawnSource::Attached(attached.into_parts()),
+            None => SpawnSource::Spawn,
+        };
         let driver = tokio::spawn(async move {
-            run_driver(state, commands_rx, ready).await;
+            run_driver(state, source, commands_rx, ready).await;
             drop(profile);
             reclaimed.notify_one();
         });
@@ -646,21 +754,43 @@ impl DriverState {
     }
 }
 
+/// Where the driver gets its agent process from.
+enum SpawnSource {
+    /// The engine spawns the agent through `AcpEngineConfig::build_command`.
+    Spawn,
+    /// A `WorkerLauncher` already spawned it; the driver only takes the pipes.
+    Attached(
+        (
+            tokio::process::ChildStdin,
+            tokio::process::ChildStdout,
+            tokio::process::ChildStderr,
+            TreeStop,
+        ),
+    ),
+}
+
 /// Runs one agent process and one protocol connection for a single Session.
 async fn run_driver(
     state: DriverState,
+    source: SpawnSource,
     mut commands: mpsc::Receiver<Command>,
     ready: HandshakeSlot,
 ) {
     let engine_id = state.engine_id;
-    let (agent, stdin, stdout) =
-        match SpawnedAgent::spawn(&state.config, engine_id, &state.workdir).await {
-            Ok(parts) => parts,
-            Err(error) => {
-                report_handshake(&ready, Err(error));
-                return;
+    let (agent, stdin, stdout) = match source {
+        SpawnSource::Spawn => {
+            match SpawnedAgent::spawn(&state.config, engine_id, &state.workdir).await {
+                Ok((agent, stdin, stdout)) => (AgentProcess::Spawned(agent), stdin, stdout),
+                Err(error) => {
+                    report_handshake(&ready, Err(error));
+                    return;
+                }
             }
-        };
+        }
+        SpawnSource::Attached((stdin, stdout, stderr, stop)) => {
+            SpawnedAgent::attach(stdin, stdout, stderr, stop)
+        }
+    };
 
     let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
     let agent = Arc::new(AsyncMutex::new(agent));
@@ -794,7 +924,7 @@ where
 async fn run_session(
     cx: &ConnectionTo<Agent>,
     state: &DriverState,
-    agent: &AsyncMutex<SpawnedAgent>,
+    agent: &AsyncMutex<AgentProcess>,
     commands: &mut mpsc::Receiver<Command>,
     ready: &HandshakeSlot,
 ) -> Result<(), AgentError> {

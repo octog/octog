@@ -964,6 +964,31 @@ impl AcpEngineConfig {
 
         Ok((command, profile))
     }
+
+    /// The isolated launch of a child Task's bridge: the same preparation and the same
+    /// command construction as a brain session, for a `Worker` session.
+    ///
+    /// Enforcement point: a child gets exactly the isolation and the credentials a brain
+    /// session of the same engine gets - one code path, nothing copied (octog/octog#141 v2,
+    /// decision 1). The caller spawns the command itself and keeps the process; the returned
+    /// guard must live as long as the process, because its drop removes the profile.
+    pub(crate) fn child_launch_command(
+        &self,
+        engine_id: &str,
+        workdir: &Path,
+        permission_mode: crate::contracts::ports::PermissionMode,
+    ) -> Result<(Command, Option<RunDirectory>), AgentError> {
+        let mut config = self.clone();
+        let mut options = SessionOptions {
+            role: crate::contracts::ports::SessionRole::Worker,
+            permission_mode,
+            workdir: workdir.display().to_string(),
+            ..SessionOptions::default()
+        };
+        let guard = config.prepare_session(engine_id, &mut options)?;
+        let (command, _profile) = config.build_command(engine_id, workdir)?;
+        Ok((command, guard))
+    }
 }
 
 /// The `<name>` part of `<kind>:<name>`, used as the per-agent directory name.

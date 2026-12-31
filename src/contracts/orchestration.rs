@@ -683,12 +683,57 @@ pub trait WorkerLauncher: Send + Sync {
     /// The launcher command of the harness a child runs as, or `None` when unknown.
     fn command_of(&self, harness_id: &str) -> Option<LaunchCommand>;
 
+    /// Whether a child of `harness` can be launched with a session: an engine is registered
+    /// for it, so the launch uses the engine's isolation and credential path and the process
+    /// keeps its pipes for [`WorkerLauncher::attach_session`].
+    fn supports_sessions(&self, harness_id: &str) -> bool {
+        let _ = harness_id;
+        false
+    }
+
     /// Spawns the worker in `workdir` with a cleared environment and records its identity.
     async fn launch(
         &self,
         command: &LaunchCommand,
         workdir: &str,
     ) -> Result<LaunchedWorker, StorageError>;
+
+    /// Launches a child of `harness` for a session: the engine's isolated command, piped
+    /// stdio, the profile held as long as the process lives.
+    ///
+    /// Returns `StorageError::PreconditionFailed` when the harness has no session path; the
+    /// caller then falls back to [`WorkerLauncher::launch`] or fails the child.
+    async fn launch_for_session(
+        &self,
+        harness_id: &str,
+        workdir: &str,
+        permission_mode: crate::contracts::ports::PermissionMode,
+    ) -> Result<LaunchedWorker, StorageError> {
+        let _ = (harness_id, workdir, permission_mode);
+        Err(StorageError::PreconditionFailed {
+            reason: "this launcher cannot launch a child with a session".to_string(),
+        })
+    }
+
+    /// Opens the session of a launched child on the process the launcher still owns.
+    ///
+    /// Enforcement point: the pipes are handed over once and the process handle never leaves
+    /// the launcher; the session's stop escalates to the launcher's tree stop.
+    async fn attach_session(
+        &self,
+        worker: &LaunchedWorker,
+        harness_id: &str,
+        options: crate::contracts::ports::SessionOptions,
+    ) -> Result<Box<dyn crate::contracts::ports::AgentSession>, crate::contracts::errors::AgentError>
+    {
+        let _ = (worker, harness_id, options);
+        Err(crate::contracts::errors::AgentError::Engine(
+            crate::contracts::errors::EngineError::StartupFailed {
+                engine: harness_id.to_string(),
+                reason: "this launcher cannot attach a session".to_string(),
+            },
+        ))
+    }
 
     /// Requests the stop of the worker's whole process tree.
     async fn terminate(&self, worker: &LaunchedWorker) -> Result<(), StorageError>;
