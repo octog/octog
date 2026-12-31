@@ -284,10 +284,10 @@ impl WorkerLauncher for MixedExitLauncher {
 }
 
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
-/// `ask_timeout: 3` for the deadline row: the persisted deadline is compared as a value,
+/// `ask_timeout: 5` for the deadline row: the persisted deadline is compared as a value,
 /// so the test does not depend on the duration, but the failure's decision turn must
 /// finish before the first deadline passes and a slow runner needs that headroom.
-const ROOT_DEADLINE_ROW_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 3\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
+const ROOT_DEADLINE_ROW_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 5\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const ROOT_SHORT_TIMEOUT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nguardrails:\n  ask_timeout: 1\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
 
@@ -1998,7 +1998,7 @@ async fn a04b_completed_exit_on_a_running_root_survives_the_repark() {
 }
 
 /// A-09 (#136): a re-park keeps the original wait deadline; when it passes, the root is
-/// `Blocked` (`NeedsHumanCheck`) with no extension. `ask_timeout: 3` leaves the failure's
+/// `Blocked` (`NeedsHumanCheck`) with no extension. `ask_timeout: 5` leaves the failure's
 /// decision turn room to finish before the first deadline on a slow runner. The deadline
 /// persisted by the first park is read while the failure's decision turn is held, so
 /// before any re-park, and must be the value that survives the re-park, independent of
@@ -2392,21 +2392,25 @@ async fn a14_observers_are_not_duplicated_across_a_repark() {
     assert_eq!(wake_count(&fx, &parked.root).await, 1, "one wake so far");
     // The hanging worker's observer already polled before the re-park (it is what
     // observed the failure), so the counters cannot be awaited from zero. Sample them
-    // over a window that spans the re-park's wake / re-subscribe and fail on every
-    // sample if a second observer ever polls: a duplicate would raise `live_waits`
-    // to 2 while both poll, or `wait_calls` past 1 even if they never overlap.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        for _ in 0..30 {
-            assert!(
-                launcher.live_waits() <= 1,
-                "a duplicate observer is polling: live {}",
-                launcher.live_waits()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the sampling window ends");
+    // over a window while the run keeps being polled, so the re-park's reconcile and
+    // the parked wait really execute; a duplicate observer would raise `live_waits` to
+    // 2 while both poll, or `wait_calls` past 1 even if they never overlap.
+    tokio::select! {
+        outcome = &mut run => panic!(
+            "run_root returned during the sampling window: {outcome:?}; ledger {}",
+            ledger_dump(&fx).await
+        ),
+        window = async {
+            for _ in 0..30 {
+                assert!(
+                    launcher.live_waits() <= 1,
+                    "a duplicate observer is polling: live {}",
+                    launcher.live_waits()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => window,
+    }
     assert_eq!(
         launcher.live_waits(),
         1,
