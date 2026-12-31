@@ -309,35 +309,77 @@ macro_rules! q05_row {
             .expect("launches");
             assert_eq!(launches, DEFAULT_QUOTA, "one recorded launch per admitted child");
 
-            // Six dispatch rows, one per admitted child, each with a real process identity.
+            // Six dispatch rows, none for the seventh, and each one is bound to exactly one
+            // process identity of the same child and operation: the chain
+            // dispatch -> operation -> child_processes must hold row by row, not only in count.
+            let processes: Vec<(String, i64, String)> = sqlx::query_as(
+                "SELECT d.child_task_id, cp.pid, cp.process_start
+                 FROM dispatches d
+                 JOIN child_processes cp ON cp.operation_id = d.operation_id
+                 WHERE d.parent_task_id = ? AND cp.child_task_id = d.child_task_id
+                 ORDER BY d.seq",
+            )
+            .bind(&root)
+            .fetch_all(&fx.pool)
+            .await
+            .expect("processes");
             let dispatches: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dispatches WHERE parent_task_id = ?")
                 .bind(&root)
                 .fetch_one(&fx.pool)
                 .await
                 .expect("dispatches");
             assert_eq!(dispatches, DEFAULT_QUOTA, "six dispatch rows, none for the seventh");
-            let processes: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT pid, process_start FROM child_processes ORDER BY pid",
-            )
-            .fetch_all(&fx.pool)
-            .await
-            .expect("processes");
             assert_eq!(processes.len() as i64, DEFAULT_QUOTA, "six processes: {processes:?}");
-            let distinct: std::collections::BTreeSet<i64> = processes.iter().map(|(pid, _)| *pid).collect();
+            let linked_children: std::collections::BTreeSet<&str> =
+                processes.iter().map(|(child, _, _)| child.as_str()).collect();
+            assert_eq!(
+                linked_children.len(),
+                DEFAULT_QUOTA as usize,
+                "every dispatch is bound to the process identity of its own child: {processes:?}"
+            );
+            let distinct: std::collections::BTreeSet<i64> = processes.iter().map(|(_, pid, _)| *pid).collect();
             assert_eq!(distinct.len(), DEFAULT_QUOTA as usize, "six distinct processes");
             #[cfg(target_os = "linux")]
-            for (pid, start) in &processes {
+            for (_, pid, start) in &processes {
                 assert!(!start.is_empty(), "pid {pid} carries its /proc start time");
             }
-            // The refusal reached the model as the tool result, and the brain kept going.
+            // The refusal reached the model as the tool result of the seventh call only: the
+            // tool message with `tool_call_id = c7` carries it, and the six admitted results
+            // are the tool messages of `c1`..`c6`.
             let requests = fx.provider.requests();
             assert!(requests.len() >= 2, "the brain ran a turn after the tool results");
-            let second = requests[1].to_string();
-            assert!(
-                second.contains("dispatch quota exhausted: 6/6 used"),
-                "the refusal is in the tool-result message of the next request: {}",
-                ledger(&fx.pool, &root).await
+            let tool_messages: Vec<(String, String)> = requests[1]["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .map(|message| {
+                    (
+                        message["tool_call_id"].as_str().unwrap_or_default().to_string(),
+                        message["content"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                tool_messages.len(),
+                REQUESTED_DISPATCHES,
+                "one tool result per call: {tool_messages:?}"
             );
+            for (id, content) in &tool_messages {
+                if id == "c7" {
+                    assert_eq!(
+                        content,
+                        r#"{"error":"dispatch quota exhausted: 6/6 used"}"#,
+                        "the seventh result is the typed refusal"
+                    );
+                } else {
+                    assert!(
+                        serde_json::from_str::<serde_json::Value>(content).expect("JSON result")["child_task_id"]
+                            .is_string(),
+                        "the admitted result of {id} names its child: {content}"
+                    );
+                }
+            }
             let RunOutcome::Completed { summary, .. } = outcome else {
                 panic!("the brain finished its turn: {}", ledger(&fx.pool, &root).await);
             };
