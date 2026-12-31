@@ -131,8 +131,9 @@ Three open risks without this contract:
     provides it, restore `build.rs` with `cargo:rerun-if-env-changed=OCTOG_COMMIT`.
     The CI `real-binary-e2e` job runs `octog-e2e identity-rebuild`, which builds the binary
     twice with two values of `OCTOG_COMMIT` and requires the second to embed the second commit,
-    so a toolchain upgrade that drops the tracking fails that job instead of shipping a stale
-    identity.
+    then once more unchanged and requires that build to stay fresh, so a toolchain upgrade that
+    drops the tracking fails that job instead of shipping a stale identity, and a toolchain
+    that recompiles unconditionally cannot pass by accident.
 - **`/healthz`**: `200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`.
   It proves only that the process can execute a route and report its identity, not that storage is
   available.

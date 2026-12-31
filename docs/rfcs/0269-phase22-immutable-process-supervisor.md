@@ -103,7 +103,8 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
     若所用工具链不再提供该追踪，需恢复 `build.rs` 并声明
     `cargo:rerun-if-env-changed=OCTOG_COMMIT`。
     CI 的 `real-binary-e2e` job 执行 `octog-e2e identity-rebuild`：用两个不同的 `OCTOG_COMMIT` 构建两次，
-    要求第二个二进制嵌入第二个 commit；工具链升级若丢失该追踪，该 job 失败，而不是交付过期身份。
+    要求第二个二进制嵌入第二个 commit；再以同一值构建第三次并要求保持 fresh。工具链升级若丢失该追踪，
+    该 job 失败，而不是交付过期身份；无条件重编的工具链也无法侥幸通过。
 - **`/healthz`**：`200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`。
   它只证明进程能执行一个路由并报告身份，不证明存储可用。
 - **`/readyz`**：不变（`{ready: true|false}`，存储故障时 `503`）。Supervisor 不使用 `/readyz`

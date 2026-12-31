@@ -181,7 +181,7 @@ fn build(workspace: &Path, target: &Path, commit: &str) -> Result<(PathBuf, bool
             "cargo build failed",
             &format!(
                 "OCTOG_COMMIT={commit}: {}",
-                String::from_utf8_lossy(&output.stderr)
+                truncate(&String::from_utf8_lossy(&output.stderr))
             ),
         ));
     }

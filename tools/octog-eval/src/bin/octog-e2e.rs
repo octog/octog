@@ -16,10 +16,11 @@
 //! staged or the build failed; `2` argument error. The target never enters the offline
 //! `cargo test --locked --workspace` gate; it is its own command.
 //!
-//! `identity-rebuild` is not an acceptance-matrix case: it builds the binary twice into a
-//! target directory of its own with two values of `OCTOG_COMMIT` and requires the second
-//! binary to report the second commit (RFC 0269 §1), which pins the toolchain's dep-info
-//! tracking after the root `build.rs` was removed.
+//! `identity-rebuild` is not an acceptance-matrix case: it builds the binary three times into
+//! a target directory of its own, twice with different values of `OCTOG_COMMIT` (the second
+//! binary must report the second commit) and once unchanged (the build must stay fresh)
+//! (RFC 0269 §1), which pins the toolchain's dep-info tracking after the root `build.rs` was
+//! removed.
 //!
 //! The ACP backend is an independently built fake executable. The run path stages the
 //! admission inputs of that fake bridge inside each temporary root (see
@@ -250,12 +251,12 @@ fn identity_rebuild(args: &[String]) -> ExitCode {
     let Ok(shared) = parse(args) else {
         return ExitCode::from(2);
     };
-    if shared.case.is_some() || shared.mutant.is_some() {
-        eprintln!("identity-rebuild takes no --case or --mutant\n{USAGE}");
+    if shared.case.is_some() || shared.mutant.is_some() || shared.explicit_timeout.is_some() {
+        eprintln!("identity-rebuild takes no --case, --mutant or --timeout\n{USAGE}");
         return ExitCode::from(2);
     }
     println!(
-        "octog-e2e identity-rebuild: building octog twice with different OCTOG_COMMIT values from {}",
+        "octog-e2e identity-rebuild: building octog three times (two OCTOG_COMMIT values, then one unchanged) from {}",
         shared.workspace.display()
     );
     let target = match tempfile::TempDir::new() {
