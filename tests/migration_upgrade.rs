@@ -587,7 +587,7 @@ async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
     assert_eq!(
         sqlx::query_as::<_, (i64, String, String, String, String, i64, Option<i64>, i64)>(
             "SELECT id, parent_task_id, key, child_task_id, kind, seq, consumed_at_millis, created_at_millis
-             FROM agent_inbox"
+             FROM agent_inbox ORDER BY id"
         )
         .fetch_all(&pool)
         .await

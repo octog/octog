@@ -1579,6 +1579,14 @@ async fn ledger_dump(fx: &Fixture) -> String {
     format!("tasks {tasks:?}; wakes {wakes}; waits {waits}; inbox {inbox}; root events {events}")
 }
 
+/// Wall-clock epoch milliseconds, the base of the persisted wait deadlines.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_millis() as i64
+}
+
 async fn wake_count(fx: &Fixture, root: &str) -> i64 {
     scalar_of(
         fx,
@@ -2090,10 +2098,14 @@ async fn a09_repark_keeps_the_original_wait_deadline() {
         1,
         "only the first park so far"
     );
+    // The run bound follows the persisted deadline instead of a fixed wall-clock
+    // budget: the deadline counts from the first park, which may be long past on a
+    // loaded runner, so wait for the remaining time plus a fixed margin.
+    let remaining_millis = u64::try_from(deadline_after_first_park - now_millis()).unwrap_or(0);
     open_gate
         .send(())
         .expect("the gated request is still waiting");
-    let outcome = tokio::time::timeout(Duration::from_secs(10), run)
+    let outcome = tokio::time::timeout(Duration::from_millis(remaining_millis + 5_000), run)
         .await
         .expect("the original deadline ends the run")
         .expect("run");
