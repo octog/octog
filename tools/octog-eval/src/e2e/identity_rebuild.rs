@@ -115,7 +115,7 @@ fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, (E2eError, Vec<
     evidence.push(format!(
         "build 3 with OCTOG_COMMIT={SECOND_COMMIT} unchanged: crate fresh={fresh}"
     ));
-    if fresh {
+    if !fresh {
         return fail(
             E2eError::new(
                 "identity",
@@ -144,8 +144,8 @@ fn cargo_version() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Builds `octog` with `commit` and returns the executable and whether cargo recompiled the
-/// `octog` crate (as opposed to reporting it fresh).
+/// Builds `octog` with `commit` and returns the executable and cargo's `fresh` flag for the
+/// `octog` binary: `true` when the previous build was reused, `false` when it recompiled.
 fn build(workspace: &Path, target: &Path, commit: &str) -> Result<(PathBuf, bool), E2eError> {
     let output = Command::new("cargo")
         .args([
@@ -187,7 +187,7 @@ fn build(workspace: &Path, target: &Path, commit: &str) -> Result<(PathBuf, bool
 struct Artifact {
     /// The built executable.
     executable: PathBuf,
-    /// Whether cargo reused the previous build instead of recompiling.
+    /// Cargo's `fresh` flag: `true` when the previous build was reused.
     fresh: bool,
 }
 
