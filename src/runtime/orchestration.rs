@@ -1293,6 +1293,11 @@ where
         self.launcher.clone()
     }
 
+    /// The current status of a Task, for the child session's one-writer check.
+    pub async fn task_status(&self, task_id: &TaskId) -> Result<TaskStatus, StorageError> {
+        Ok(self.tasks.get(task_id).await?.status)
+    }
+
     /// The purpose a dispatched child runs under, decided against the standing
     /// authorization (RFC §2.3, C-11 / C-19 / C-23).
     ///

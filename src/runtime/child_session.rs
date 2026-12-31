@@ -16,7 +16,8 @@
 //! - the Session could not be opened before the prompt: the process is stopped; a confirmed
 //!   stop writes the fenced `complete_child(failed)`, an unconfirmed one leaves the Operation
 //!   `Executing` for restart reconciliation;
-//! - the turn was cancelled: nothing is written, the cancel path owns the outcome;
+//! - the turn was cancelled, or the child is no longer `Running` when this task gets to its
+//!   outcome: nothing is written, the cancel path owns the outcome (C-18);
 //! - the prompt was sent and the turn then failed: the process is stopped and, on a confirmed
 //!   stop, [`SubTaskOrchestrator::complete_child_unknown`] settles the Operation as `Unknown`
 //!   and moves the child to `NeedsHumanCheck`; nothing is replayed;
@@ -25,7 +26,7 @@
 use std::sync::Arc;
 
 use crate::contracts::errors::AgentError;
-use crate::contracts::models::TaskId;
+use crate::contracts::models::{TaskId, TaskStatus};
 use crate::contracts::orchestration::{
     AgentInbox, ParentWaitRepository, Purpose, StopVerdict, SubTaskRepository,
 };
@@ -158,6 +159,12 @@ where
         Err(AgentError::Cancelled) => ChildSessionOutcome::Cancelled,
         Err(error) => {
             tracing::warn!(child = %child_task_id, %error, "child turn failed after the prompt");
+            // The cancel cascade (C-18) stops the worker first and writes the child's outcome
+            // itself; the Session then ends with a transport error, not `Cancelled`. Once the
+            // child left `Running` that outcome is written and nothing may be put on top of it.
+            if !child_is_running(&orchestration, &child_task_id).await {
+                return ChildSessionOutcome::Cancelled;
+            }
             let recorded = stop_confirmed(&orchestration, &child_task_id).await;
             if !recorded {
                 tracing::error!(
@@ -173,6 +180,23 @@ where
             ChildSessionOutcome::Unknown { recorded }
         }
     }
+}
+
+/// Whether the child Task is still `Running`, i.e. no other writer settled it.
+async fn child_is_running<S, I, W, T>(
+    orchestration: &SubTaskOrchestrator<S, I, W, T>,
+    child_task_id: &TaskId,
+) -> bool
+where
+    S: SubTaskRepository,
+    I: AgentInbox,
+    W: ParentWaitRepository,
+    T: TaskRepository,
+{
+    matches!(
+        orchestration.task_status(child_task_id).await,
+        Ok(TaskStatus::Running)
+    )
 }
 
 /// Stops the child and reports whether the stop was confirmed (decision 4).
@@ -203,7 +227,8 @@ where
     W: ParentWaitRepository,
     T: TaskRepository,
 {
-    let recorded = stop_confirmed(&orchestration, child_task_id).await
+    let recorded = child_is_running(&orchestration, child_task_id).await
+        && stop_confirmed(&orchestration, child_task_id).await
         && orchestration
             .complete_child(child_task_id, None, true)
             .await

@@ -79,6 +79,7 @@ lines.on('line', line => {
         case 'session/prompt': {
             note('prompt:' + (params.prompt[0] && params.prompt[0].text));
             if (scenario === 'prompt-crash') { note('crash'); process.exit(7); }
+            if (scenario === 'prompt-hold-crash') { const t = setInterval(() => { if (fs.existsSync(log + '.release')) { clearInterval(t); note('crash'); process.exit(7); } }, 20); return; }
             if (scenario === 'ok-text') send({method:'session/update', params:{sessionId:'child-1', update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'child says done'}}}});
             return send({id, result:{stopReason:'end_turn'}});
         }
@@ -749,4 +750,60 @@ async fn b09c_unconfirmed_stop_writes_nothing_and_leaves_the_dispatch_executing(
         inbox(&fx, "parent").await.is_empty(),
         "no wake on an unconfirmed stop"
     );
+}
+
+/// B-09 d (one terminal writer, C-18): the cancel cascade settles the child while the child
+/// turn is still pending; the Session then ends with a transport error, not `Cancelled`. The
+/// session task must not write on top of the settled outcome.
+#[tokio::test]
+async fn b09d_a_child_settled_by_the_cancel_cascade_is_not_overwritten() {
+    let fx = fixture("prompt-hold-crash").await;
+    let child = dispatch_child(&fx, "parent", "att").await;
+    let spawned = fx
+        .orchestration
+        .spawn_worker_with_session(&child, None)
+        .await
+        .expect("spawn");
+    let mut session_task = tokio::spawn(run_child_session(
+        Arc::clone(&fx.orchestration),
+        Arc::clone(&fx.orchestrator),
+        brain_options(),
+        spawned,
+    ));
+    // Wait for the prompt to be in flight, then settle the child as the cancel cascade does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !transcript(&fx).await.contains("prompt:") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the prompt was never sent"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fx.orchestration
+        .complete_child(&child, None, true)
+        .await
+        .expect("cascade completion");
+    assert_eq!(status(&fx, &child).await, TaskStatus::Failed);
+    // Release the bridge: the Session ends with a transport error.
+    std::fs::write(fx.log.with_extension("log.release"), "").expect("release");
+    let outcome = tokio::time::timeout(Duration::from_secs(30), &mut session_task)
+        .await
+        .expect("the session task ends")
+        .expect("task");
+    assert!(
+        matches!(outcome, ChildSessionOutcome::Cancelled),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        status(&fx, &child).await,
+        TaskStatus::Failed,
+        "not overwritten"
+    );
+    assert_eq!(
+        launch_operation(&fx, &child).await,
+        "Failed",
+        "the cascade's outcome is the one recorded"
+    );
+    let events = events(&fx, &child).await;
+    assert!(!events.contains(&"child.unknown".to_string()), "{events:?}");
 }
