@@ -16,6 +16,8 @@ read-only reconciliation, the Supervisor, and the isolated-session run readiness
   任何消费者，`web-ai-review` skill 使用自己目录内的同名脚本在本地取快照。
 - 移除 `CODEOWNERS` 中指向 `reference/` 的规则，并把 `AGENTS.md` 与 `tools/archcheck` 文档头里对 `reference/` 的
   过期描述改为门禁实际执行的规则（`reference/` 不得出现在 workspace members）；该目录在仓库更名为 octog 时已随上游迁移移除。
+- 移除根目录 `build.rs`（`cargo:rerun-if-env-changed=OCTOG_COMMIT`）：固定工具链 1.95.0 下 Cargo
+  已通过 dep-info 的 `env-dep` 追踪 `option_env!` 的变量变化，RFC 0269 §1 与 RFC 0291 同步修订。
 
 ### Changed
 

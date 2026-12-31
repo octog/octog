@@ -24,7 +24,6 @@ description: "仓库布局提案：把产品包迁到仓库根目录并改名为
 ```text
 octog/
 ├── Cargo.toml          # [package] name = "octog" + [workspace]
-├── build.rs
 ├── src/                # contracts / kernel / domain / runtime / adapters / bootstrap
 ├── migrations/
 ├── tests/
@@ -81,7 +80,7 @@ octog/
 ## 2. 源码、测试与迁移路径
 
 `src/`、`tests/`、`migrations/`、`build.rs` 整体 `git mv` 到根目录，`git log --follow`
-保留历史。需要同步的点：
+保留历史（`build.rs` 后于 2026-12-31 移除，见 Amendments）。需要同步的点：
 
 - 库 crate 名 `octog_core` → `octog`（`use octog::…`）。
 - `CARGO_MANIFEST_DIR/../..`（Core 源目录、E-01 检出、`primary_checkout` 判定）→
@@ -147,3 +146,8 @@ octog/
 验收：`cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、
 `cargo test --locked --workspace`、`cargo run --locked --quiet -p octog-archcheck`，
 证据记录在 Tracking Issue 的关闭评论。
+
+# Amendments
+
+- 2026-12-31：根 `build.rs` 已移除（`OCTOG_COMMIT` 依赖 Cargo 的 dep-info `env-dep` 追踪，见
+  [RFC 0269](0269-phase22-immutable-process-supervisor.md) §1）；上面的目录树已不含该文件。

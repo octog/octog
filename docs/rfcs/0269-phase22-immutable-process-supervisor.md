@@ -48,7 +48,7 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
   永久禁止修改的路径。
 - `src/runtime/watchdog.rs`：`TaskWatchdog` 只按超时把 Task 迁到 `Failed`。
 - octog 没有专用的数据目录租约退出码，也没有 `build.rs`；任何启动错误都以退出码 1 结束。
-  （P22-B 已改变：退出码 2/3/4 见 §4a；`build.rs` 声明 `cargo:rerun-if-env-changed=OCTOG_COMMIT` 见 §1。）
+  （P22-B 已改变：退出码 2/3/4 见 §4a；`build.rs` 曾按 §1 声明 `cargo:rerun-if-env-changed=OCTOG_COMMIT`，2026-12-31 已移除。）
 - 根 `Cargo.toml` 的 `phase = 21`；`tools/archcheck` 的 `PHASE_SCOPES` 实现到 Phase 21。
   （此后已上调，以根 `Cargo.toml` 的 `phase` 为准。）
 
@@ -96,9 +96,12 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
   字面量 `unknown`；值存在但不是 40 位小写十六进制（短 SHA、带后缀的 `git describe`
   输出、带空白）同样视为 `unknown`（P22-B 实现校验）。Supervisor 把 `unknown` 视为
   **不可证明**：不写锚点、不判健康、不回退（见 §6 的 E0）。
-  - 实现约束（P22-B）：`option_env!` 不会因环境变量变化触发重编译，octog 必须增加
-    `build.rs` 并声明 `cargo:rerun-if-env-changed=OCTOG_COMMIT`，否则回退后重建的二进制
-    可能仍嵌入旧提交。
+  - 实现约束：`OCTOG_COMMIT` 的变化必须触发重编译，否则回退后重建的二进制可能仍嵌入旧提交。
+    固定工具链 1.95.0 下 rustc 会把 `option_env!` 的读取写入 dep-info 的 `env-dep:` 记录，
+    Cargo 据此在变量变化时自动重编 crate，因此不需要 `build.rs`（根目录 `build.rs` 是 P22-B
+    为当时的 Cargo 行为添加的，已于 2026-12-31 移除）。该行为依赖工具链的 dep-info 追踪；
+    若所用工具链不再提供该追踪，需恢复 `build.rs` 并声明
+    `cargo:rerun-if-env-changed=OCTOG_COMMIT`。
 - **`/healthz`**：`200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`。
   它只证明进程能执行一个路由并报告身份，不证明存储可用。
 - **`/readyz`**：不变（`{ready: true|false}`，存储故障时 `503`）。Supervisor 不使用 `/readyz`
@@ -533,3 +536,7 @@ crates/octog-supervisor/
   reset 之前再次检查，重建等待可取消并终止构建进程树，`UnhealthyAfterRollback` 一律退出码 23。
 - 2026-12-26（#75）：crate 与路径名统一为根包 `octog`（RFC 0291）；Motivation 中的“代码事实”列表
   改为标注 `main@2b4be09` 当时的状态，并对 P22-B 已取代的两条就地标注。
+- 2026-12-31：移除根 `build.rs`（`cargo:rerun-if-env-changed=OCTOG_COMMIT`）。固定工具链 1.95.0
+  下实测：rustc 把 `option_env!("OCTOG_COMMIT")` 记为 dep-info 的 `env-dep:`，Cargo 在变量变化
+  （含未设置 ↔ 已设置）时自动重编该 crate，`build.rs` 声明成为冗余；§1 的实现约束同步改为依赖
+  工具链 dep-info 追踪，并保留工具链不提供该追踪时恢复 `build.rs` 的条件。

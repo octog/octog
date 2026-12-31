@@ -58,7 +58,8 @@ changed are marked; they are kept as the "before" state the three risks below re
   timeout.
 - octog has no dedicated data-directory lease exit code and no `build.rs`; every startup
   error ends with exit code 1. (Changed by P22-B: exit codes 2/3/4 per §4a, and `build.rs`
-  declares `cargo:rerun-if-env-changed=OCTOG_COMMIT` per §1.)
+  declared `cargo:rerun-if-env-changed=OCTOG_COMMIT` per §1; that file was removed on
+  2026-12-31.)
 - Root `Cargo.toml` has `phase = 21`; `tools/archcheck`'s `PHASE_SCOPES` is implemented up to
   Phase 21. (Since raised: see `phase` in the root `Cargo.toml`.)
 
@@ -121,10 +122,13 @@ Three open risks without this contract:
   lowercase hex characters (a short SHA, suffixed `git describe` output, surrounding whitespace)
   is likewise `unknown` (validated by P22-B). The Supervisor treats `unknown` as
   **unprovable**: no anchor is written, nothing is judged healthy, no rollback (see E0 in §6).
-  - Implementation constraint (P22-B): `option_env!` does not trigger a rebuild when the variable
-    changes, so octog must add a `build.rs` declaring
-    `cargo:rerun-if-env-changed=OCTOG_COMMIT`; otherwise the binary rebuilt after a rollback may
-    still embed the old commit.
+  - Implementation constraint: a change to `OCTOG_COMMIT` must trigger a rebuild; otherwise the
+    binary rebuilt after a rollback may still embed the old commit. On the pinned toolchain
+    1.95.0, rustc records reads through `option_env!` as `env-dep:` entries in dep-info, and
+    Cargo rebuilds the crate when the variable changes, so no `build.rs` is needed (P22-B added
+    the root `build.rs` for the Cargo behaviour of that time; it was removed on 2026-12-31).
+    That behaviour depends on the toolchain's dep-info tracking; if a toolchain no longer
+    provides it, restore `build.rs` with `cargo:rerun-if-env-changed=OCTOG_COMMIT`.
 - **`/healthz`**: `200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`.
   It proves only that the process can execute a route and report its identity, not that storage is
   available.
@@ -636,3 +640,9 @@ None expected. Verification result:
 - 2026-12-26 (#75): crate and path names updated to the root package `octog` (RFC 0291), and
   the "code facts" list in the Motivation is now labelled as the state at `main@2b4be09` with
   the two items P22-B superseded marked in place.
+- 2026-12-31: the root `build.rs` (`cargo:rerun-if-env-changed=OCTOG_COMMIT`) is removed. Verified
+  on the pinned toolchain 1.95.0: rustc records `option_env!("OCTOG_COMMIT")` in dep-info as
+  `env-dep:`, and Cargo rebuilds the crate when the variable changes (including unset ↔ set), so
+  the `build.rs` declaration is redundant. The §1 implementation constraint now relies on the
+  toolchain's dep-info tracking and keeps the condition for restoring `build.rs` if a toolchain
+  does not provide it.

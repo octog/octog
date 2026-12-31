@@ -222,7 +222,6 @@ octog/
 ├── .gitignore
 ├── .gitattributes
 ├── AGENTS.md
-├── build.rs
 │
 ├── config/             # 示例环境配置
 │   └── octog.example.env

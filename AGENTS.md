@@ -28,7 +28,7 @@ New capabilities follow Discussion (optional) → RFC PR → implementation PR. 
 
 Spec §3.1 defines the target structure; files for phases not yet started are not required in advance:
 
-- The repository root is the **product package `octog`** (`Cargo.toml` declares both `[package]` and `[workspace]`; `src/`, `tests/`, `migrations/`, and `build.rs` live at the root, RFC 0291). It also retains **project-level metadata** (`README.md`, `README.zh-CN.md`, `LICENSE`, `AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, `rust-toolchain.toml`, `.gitignore`, `.gitattributes`); this file and `docs/PROJECT_SPEC.md` form the “read before changing code” layer, and no separate architecture or implementation-plan documents are maintained.
+- The repository root is the **product package `octog`** (`Cargo.toml` declares both `[package]` and `[workspace]`; `src/`, `tests/`, and `migrations/` live at the root, RFC 0291). It also retains **project-level metadata** (`README.md`, `README.zh-CN.md`, `LICENSE`, `AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, `rust-toolchain.toml`, `.gitignore`, `.gitattributes`); this file and `docs/PROJECT_SPEC.md` form the “read before changing code” layer, and no separate architecture or implementation-plan documents are maintained.
 - `docs/`: default location for project documentation. `docs/PROJECT_SPEC.md` is the spec (single source of truth for requirements); `docs/DEPLOYMENT.md` covers deployment and rollback; `docs/rfcs/` holds substantial design proposals.
 - `src/` (root package `octog`, library name also `octog`, binary `octog`): layered internally as `contracts/`, `kernel/`, `domain/`, `runtime/`, `adapters/`, `bootstrap/`. Phase 0 landed `contracts/`, `domain/`, `kernel/`, `bootstrap/`; Phase 1 landed `adapters/engines/{registry,router}.rs`, `adapters/engines/{acp,llm}/`, and `bootstrap/composition_root.rs`; `runtime/` appears with Phase 3.
 - `crates/octog-supervisor/`: independent product crate (RFC 0269), isolated from the business runtime; `crates/` only holds such isolated product crates.
@@ -214,7 +214,7 @@ The repository contains both Chinese and English text. English is the default fo
 
 | Location | Language | Sync requirement |
 | --- | --- | --- |
-| Code (`src/**`, `tests/**`, `crates/**`, `tools/**`, `build.rs`, and scripts/configuration/templates under `.github/**`) | **English only** | — |
+| Code (`src/**`, `tests/**`, `crates/**`, `tools/**`, and scripts/configuration/templates under `.github/**`) | **English only** | — |
 | `README.md` / `README.zh-CN.md` | English / Chinese | Both versions kept in sync |
 | Operations and index docs (`docs/README.md`, `docs/API.md`, `docs/CONFIGURATION.md`, `docs/DATA_LAYOUT.md`, `docs/DEPLOYMENT.md`, `docs/TROUBLESHOOTING.md`) and matching `*.zh-CN.md` | English / Chinese | Both versions kept in sync |
 | `docs/rfcs/NNNN-*.md` / `NNNN-*.en.md` | Chinese / English | Both versions kept in sync |
@@ -224,7 +224,7 @@ The repository contains both Chinese and English text. English is the default fo
 
 1. **No Chinese in code**: identifiers, line comments, doc comments (`//!`, `///`), logs, error messages, and test assertion messages must all be English. Source code must not contain Chinese characters or Chinese comments; when a Chinese explanation is needed, put it in `docs/` or the PR description. Self-check (works on POSIX / macOS / Git Bash without GNU `grep -P`; empty output means pass):
 
-   `find src tests crates tools .github build.rs -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.yml' \) -exec perl -CSD -ne 'print "$ARGV:$.:$_" if /\p{Han}/; close ARGV if eof' {} +`
+   `find src tests crates tools .github -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.yml' \) -exec perl -CSD -ne 'print "$ARGV:$.:$_" if /\p{Han}/; close ARGV if eof' {} +`
 
    (`close ARGV if eof` is required: `$.` does not reset between files in `@ARGV`, so without it the reported line numbers accumulate from the second file onward. The only allowed Chinese text in code is the existing intentional Unicode test data in `tools/archcheck/src/lib.rs` and `tools/archcheck/tests/isolation_fixtures/f6_home_env_after_unicode_comment/`, which verify comment stripping and byte-offset handling; do not add Chinese anywhere else.)
 

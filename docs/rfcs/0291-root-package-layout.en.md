@@ -24,7 +24,6 @@ This RFC moves the product package to the repository root and renames it to `oct
 ```text
 octog/
 ├── Cargo.toml          # [package] name = "octog" + [workspace]
-├── build.rs
 ├── src/                # contracts / kernel / domain / runtime / adapters / bootstrap
 ├── migrations/
 ├── tests/
@@ -87,7 +86,8 @@ manifest. The `Cargo.lock` diff is the package rename plus alphabetical reorderi
 ## 2. Sources, tests and migration paths
 
 `src/`, `tests/`, `migrations/` and `build.rs` move with `git mv`, so `git log --follow` keeps
-the history. The points that must follow:
+the history (`build.rs` was later removed on 2026-12-31, see Amendments). The points that
+must follow:
 
 - Library crate name `octog_core` → `octog` (`use octog::…`).
 - `CARGO_MANIFEST_DIR/../..` (the Core source directory, the E-01 checkout, the `primary_checkout`
@@ -160,3 +160,9 @@ change to Supervisor isolation is the name of the forbidden business package.
 Acceptance: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets
 -- -D warnings`, `cargo test --locked --workspace`, `cargo run --locked --quiet -p
 octog-archcheck`; evidence is recorded in the Tracking Issue's closing comment.
+
+# Amendments
+
+- 2026-12-31: the root `build.rs` is removed (`OCTOG_COMMIT` relies on Cargo's dep-info
+  `env-dep` tracking, see [RFC 0269](0269-phase22-immutable-process-supervisor.en.md) §1); the
+  directory tree above no longer contains the file.
