@@ -181,10 +181,6 @@ impl MixedExitLauncher {
             }
         });
     }
-
-    fn released_count(&self) -> usize {
-        self.release.borrow().0
-    }
 }
 
 #[async_trait::async_trait]
@@ -1145,20 +1141,25 @@ async fn children_state(fx: &Fixture, expected: usize) -> Option<ChildrenState> 
     if children.len() != expected {
         return None;
     }
+    let failed_inbox = scalar_of(
+        fx,
+        "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
+        &root,
+    )
+    .await;
+    let completed_inbox = scalar_of(
+        fx,
+        "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'completed'",
+        &root,
+    )
+    .await;
+    // Read last: the status a caller compares against the inbox counts is taken after
+    // them, never before.
+    let root_status = status(fx, &root).await;
     Some(ChildrenState {
-        root_status: status(fx, &root).await,
-        failed_inbox: scalar_of(
-            fx,
-            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'failed'",
-            &root,
-        )
-        .await,
-        completed_inbox: scalar_of(
-            fx,
-            "SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id = ? AND kind = 'completed'",
-            &root,
-        )
-        .await,
+        root_status,
+        failed_inbox,
+        completed_inbox,
         root,
         children,
     })
@@ -1877,8 +1878,16 @@ async fn a04b_completed_exit_on_a_running_root_survives_the_repark() {
         },
     };
     // The re-park is not woken for the completed entry: the root stays parked with
-    // one wake until the third child settles.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // one wake until the third child settles. The run is polled throughout the
+    // window, so the `reconcile_wake` that follows the re-park really runs and a
+    // wrong wake shows as the run leaving the park, not as a sleeping test.
+    tokio::select! {
+        outcome = &mut run => panic!(
+            "the re-park was woken for a completed entry with a live sibling: {outcome:?}; ledger {}",
+            ledger_dump(&fx).await
+        ),
+        () = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
     assert_eq!(
         status(&fx, &reparked).await,
         TaskStatus::WaitingChildren,
@@ -1894,6 +1903,40 @@ async fn a04b_completed_exit_on_a_running_root_survives_the_repark() {
         fx.served_requests(),
         3,
         "no turn ran for the completed entry"
+    );
+    // The completed exit itself must survive the re-park: the inbox row is still
+    // there, unread, and the wake watermark has not been pushed past it.
+    let completed_exit: Option<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT child_task_id, seq, consumed_at_millis FROM agent_inbox
+         WHERE parent_task_id = ? AND key = ?",
+    )
+    .bind(&reparked)
+    .bind(format!("child-{}-completed", settled.children[1]))
+    .fetch_optional(&fx.pool)
+    .await
+    .expect("the completed exit row read");
+    let Some(completed_exit) = completed_exit else {
+        panic!(
+            "the completed exit was dropped by the re-park; ledger {}",
+            ledger_dump(&fx).await
+        );
+    };
+    assert_eq!(
+        completed_exit.0, settled.children[1],
+        "the row names the second child"
+    );
+    assert_eq!(completed_exit.2, None, "the exit is still unread");
+    let watermark: i64 = scalar_of(
+        &fx,
+        "SELECT COALESCE(woken_seq, -1) FROM parent_waits WHERE parent_task_id = ?",
+        &reparked,
+    )
+    .await;
+    assert!(
+        watermark < completed_exit.1,
+        "the watermark {watermark} has not been pushed past the completed exit seq {}; ledger {}",
+        completed_exit.1,
+        ledger_dump(&fx).await
     );
     // Release the third child: its exit wakes the parked root once and the summary
     // turn completes the root with every child terminal.
@@ -1976,15 +2019,15 @@ async fn a09_repark_keeps_the_original_wait_deadline() {
         ));
     // The decision turn is held at the provider (third request recorded, not answered),
     // so the re-park cannot have happened yet: the persisted deadline is the first
-    // park's, whatever a wrong re-park would later write. The wait is bounded well
-    // inside `ask_timeout`: a runner too slow to reach this point in time would let the
-    // deadline expire first and fail for a reason this row does not test.
+    // park's, whatever a wrong re-park would later write. The gate, not the clock,
+    // is the guarantee; should the first deadline expire before the gate opens, the
+    // run still ends `Blocked` and the deadline comparison below still holds.
     let held = tokio::select! {
         outcome = run.as_mut() => panic!(
             "the held decision turn started: run_root returned first: {outcome:?}; ledger {}",
             ledger_dump(&fx).await
         ),
-        state = tokio::time::timeout(Duration::from_millis(1500), async {
+        state = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(state) = two_child_state(&fx).await
                     && state.failed_inbox == 1
@@ -1994,7 +2037,7 @@ async fn a09_repark_keeps_the_original_wait_deadline() {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }) => state.expect("the runner is too slow for ask_timeout 3: the failure's wake and the held decision turn did not start in 1.5 s"),
+        }) => state.expect("the failure wakes the root and the held decision turn starts"),
     };
     let wait_rows: i64 = scalar_of(
         &fx,
@@ -2237,10 +2280,12 @@ async fn a10_sequential_failures_never_amplify_wakes() {
             2 + step,
             "exactly one decision turn per wake (step {step})"
         );
+        let children = children_of(&fx).await;
+        let hanging = &children[3];
         assert_eq!(
-            launcher.released_count(),
-            step,
-            "the hanging child is released last and only by the test"
+            status(&fx, hanging).await,
+            TaskStatus::Running,
+            "the hanging child is still live at step {step}: only the failures were released"
         );
     }
     let attempts: i64 = scalar_of(
@@ -2345,22 +2390,23 @@ async fn a14_observers_are_not_duplicated_across_a_repark() {
     };
     assert_eq!(fx.served_requests(), 3, "the failure's decision turn ran");
     assert_eq!(wake_count(&fx, &parked.root).await, 1, "one wake so far");
-    // The observer is created after the re-park and counted once its `wait` is polled.
-    // Poll until it shows up and fail on every sample if a duplicate ever polls, so the
-    // check does not depend on one non-atomic read.
+    // The hanging worker's observer already polled before the re-park (it is what
+    // observed the failure), so the counters cannot be awaited from zero. Sample them
+    // over a window that spans the re-park's wake / re-subscribe and fail on every
+    // sample if a second observer ever polls: a duplicate would raise `live_waits`
+    // to 2 while both poll, or `wait_calls` past 1 even if they never overlap.
     tokio::time::timeout(Duration::from_secs(3), async {
-        while launcher.wait_calls() == 0 || launcher.live_waits() == 0 {
+        for _ in 0..30 {
             assert!(
-                launcher.wait_calls() <= 1 && launcher.live_waits() <= 1,
-                "a duplicate observer is polling: wait_calls {}, live {}",
-                launcher.wait_calls(),
+                launcher.live_waits() <= 1,
+                "a duplicate observer is polling: live {}",
                 launcher.live_waits()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the hanging worker's observer starts");
+    .expect("the sampling window ends");
     assert_eq!(
         launcher.live_waits(),
         1,

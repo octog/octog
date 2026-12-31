@@ -547,15 +547,31 @@ async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
     .execute(&pool)
     .await
     .unwrap();
-    let legacy = "INSERT INTO agent_inbox(parent_task_id, key, child_task_id, kind, seq, consumed_at_millis, created_at_millis) VALUES ('parent', ?, 'child', ?, 1, NULL, 1)";
+    let legacy = "INSERT INTO agent_inbox(parent_task_id, key, child_task_id, kind, seq, consumed_at_millis, created_at_millis) VALUES ('parent', ?, 'child', ?, ?, ?, ?)";
+    let probe = "INSERT INTO agent_inbox(parent_task_id, key, child_task_id, kind, seq, consumed_at_millis, created_at_millis) VALUES ('parent', ?, 'child', ?, 21, NULL, 201)";
+    // Two legacy rows with distinct, non-default values in every column, one unread
+    // and one already consumed: a column dropped, reset or mapped onto another by the
+    // rebuild shows as a different value, not as a coincidence of equal sentinels.
     sqlx::query(legacy)
         .bind("legacy-failed")
         .bind("failed")
+        .bind(11_i64)
+        .bind(Option::<i64>::None)
+        .bind(101_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(legacy)
+        .bind("legacy-consumed-notice")
+        .bind("notice")
+        .bind(12_i64)
+        .bind(102_i64)
+        .bind(103_i64)
         .execute(&pool)
         .await
         .unwrap();
     assert!(
-        sqlx::query(legacy)
+        sqlx::query(probe)
             .bind("cancelled-too-early")
             .bind("cancelled")
             .execute(&pool)
@@ -576,25 +592,37 @@ async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
         .fetch_all(&pool)
         .await
         .unwrap(),
-        vec![(
-            1,
-            "parent".to_string(),
-            "legacy-failed".to_string(),
-            "child".to_string(),
-            "failed".to_string(),
-            1,
-            None,
-            1,
-        )]
+        vec![
+            (
+                1,
+                "parent".to_string(),
+                "legacy-failed".to_string(),
+                "child".to_string(),
+                "failed".to_string(),
+                11,
+                None,
+                101,
+            ),
+            (
+                2,
+                "parent".to_string(),
+                "legacy-consumed-notice".to_string(),
+                "child".to_string(),
+                "notice".to_string(),
+                12,
+                Some(102),
+                103,
+            ),
+        ]
     );
-    sqlx::query(legacy)
+    sqlx::query(probe)
         .bind("cancelled")
         .bind("cancelled")
         .execute(&pool)
         .await
         .unwrap();
     assert!(
-        sqlx::query(legacy)
+        sqlx::query(probe)
             .bind("unknown")
             .bind("unknown")
             .execute(&pool)
@@ -603,7 +631,7 @@ async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
         "the rebuilt table keeps its CHECK"
     );
     assert!(
-        sqlx::query(legacy)
+        sqlx::query(probe)
             .bind("legacy-failed")
             .bind("failed")
             .execute(&pool)
@@ -620,5 +648,21 @@ async fn inbox_cancelled_kind_preserves_v23_rows_on_upgrade() {
         .unwrap(),
         7,
         "the wait row and its watermark survive the upgrade"
+    );
+    // The table rebuild must carry the unread-inbox index over as well: without it the
+    // delivery path stays correct but scans the whole inbox on every wake.
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'agent_inbox'
+             ORDER BY name"
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap(),
+        vec![
+            "idx_agent_inbox_unconsumed".to_string(),
+            "sqlite_autoindex_agent_inbox_1".to_string(),
+        ],
+        "the rebuilt inbox keeps its index and its UNIQUE key's index"
     );
 }
