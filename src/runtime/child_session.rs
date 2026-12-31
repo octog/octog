@@ -22,6 +22,10 @@
 //!   stop, [`SubTaskOrchestrator::complete_child_unknown`] settles the Operation as `Unknown`
 //!   and moves the child to `NeedsHumanCheck`; nothing is replayed;
 //! - the turn completed: the fenced `complete_child` with the child's output.
+//!
+//! Every path that leaves the turn (completed, failed or unknown) also releases the process
+//! from the launcher: the launcher owns the `Child` and the isolated profile, and a session
+//! child has no exit observer to do that on its behalf.
 
 use std::sync::Arc;
 
@@ -144,6 +148,9 @@ where
         .await;
     match result.output {
         Ok(output) => {
+            // The Session close already dropped stdin and the bridge exited; this is the
+            // release of the launcher's handle and profile, not a kill of a live worker.
+            let _ = orchestration.stop_child_worker(&child_task_id).await;
             if let Err(error) = orchestration
                 .complete_child(&child_task_id, Some(&output), false)
                 .await

@@ -116,6 +116,11 @@ impl LocalWorkerLauncher {
         self.engines.get(harness).cloned()
     }
 
+    /// Number of child processes this launcher still owns (handle and profile).
+    pub async fn live_count(&self) -> usize {
+        self.live.lock().await.len()
+    }
+
     /// Opens the child's session on the process the launcher owns.
     ///
     /// Enforcement point: the pipes are taken once. A second attach, or an attach to a worker

@@ -1890,12 +1890,20 @@ where
         &self,
         child_task_id: &TaskId,
     ) -> Result<StopVerdict, StorageError> {
+        // Same rule as `cancel_tree`: only a child that never started (`Queued`, no dispatch)
+        // is stopped by definition. A launched child without a dispatch row or without
+        // process evidence has nothing that proves a stop, so the verdict is `Unconfirmed`.
+        let status = self.tasks.get(child_task_id).await?.status;
         let dispatch = self.subtasks.latest_dispatch(child_task_id).await?;
         let Some(dispatch) = dispatch else {
-            return Ok(StopVerdict::Confirmed);
+            return Ok(if status == TaskStatus::Queued {
+                StopVerdict::Confirmed
+            } else {
+                StopVerdict::Unconfirmed
+            });
         };
         let Some(worker) = self.stops.evidence(child_task_id).await? else {
-            return Ok(StopVerdict::Confirmed);
+            return Ok(StopVerdict::Unconfirmed);
         };
         if worker.operation_id != dispatch.operation_id {
             return Ok(StopVerdict::Unconfirmed);

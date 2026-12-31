@@ -534,15 +534,17 @@ async fn b01_completed_child_turn_completes_the_child_and_wakes_the_parent() {
         events.contains(&"child.completed".to_string()),
         "{events:?}"
     );
-    // The Session close dropped stdin, so the bridge exits on its own; the launcher observes it.
+    // The Session close dropped stdin, the bridge exited and the session task released the
+    // launcher's handle (B-01 b asserts the release). A released worker is no longer waitable.
     assert!(
         fx.launcher
             .wait(&spawned_worker(&fx, &child).await, CancellationToken::new())
             .await
             .unwrap()
-            .is_some_and(|exit| exit.success),
-        "the process exited on the close"
+            .is_none(),
+        "the session task released the process from the launcher"
     );
+
     let transcript = transcript(&fx).await;
     assert!(
         transcript.contains("mode:read-only"),
@@ -806,4 +808,63 @@ async fn b09d_a_child_settled_by_the_cancel_cascade_is_not_overwritten() {
     );
     let events = events(&fx, &child).await;
     assert!(!events.contains(&"child.unknown".to_string()), "{events:?}");
+}
+
+/// After a completed child turn the launcher no longer owns the process or the isolated
+/// profile: a session child has no exit observer, so the session task is what releases it.
+#[tokio::test]
+async fn b01b_a_completed_child_releases_the_launcher_handle_and_profile() {
+    let fx = fixture("ok-text").await;
+    let child = dispatch_child(&fx, "parent", "att").await;
+    let outcome = run(&fx, &child).await;
+    assert!(
+        matches!(outcome, ChildSessionOutcome::Completed),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fx.launcher.live_count().await,
+        0,
+        "the launcher released the child handle and its profile"
+    );
+}
+
+/// A launched child whose process evidence is missing has nothing that proves a stop:
+/// `stop_child_worker` answers `Unconfirmed`, never `Confirmed` by absence (decision 4).
+#[tokio::test]
+async fn b09e_a_launched_child_without_evidence_is_never_confirmed_stopped() {
+    let fx = fixture("ok-text").await;
+    let child = dispatch_child(&fx, "parent", "att").await;
+    let spawned = fx
+        .orchestration
+        .spawn_worker_with_session(&child, None)
+        .await
+        .expect("spawn");
+    sqlx::query("DELETE FROM child_processes WHERE child_task_id = ?")
+        .bind(child.as_str())
+        .execute(&fx.pool)
+        .await
+        .expect("drop the evidence");
+    let verdict = fx.orchestration.stop_child_worker(&child).await;
+    assert_eq!(
+        verdict.expect("verdict"),
+        octog::contracts::orchestration::StopVerdict::Unconfirmed,
+        "absence of evidence is not a confirmed stop"
+    );
+    // Release the process the test started.
+    fx.launcher
+        .terminate(&spawned.worker)
+        .await
+        .expect("terminate");
+}
+
+/// A child that never started (`Queued`, no dispatch) is stopped by definition.
+#[tokio::test]
+async fn b09f_a_queued_child_without_a_dispatch_is_confirmed_stopped() {
+    let fx = fixture("ok-text").await;
+    let child = dispatch_child(&fx, "parent", "att").await;
+    let verdict = fx.orchestration.stop_child_worker(&child).await;
+    assert_eq!(
+        verdict.expect("verdict"),
+        octog::contracts::orchestration::StopVerdict::Confirmed
+    );
 }
