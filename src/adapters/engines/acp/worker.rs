@@ -18,6 +18,11 @@
 //! - without one, the bare command of AGENTS.md invariant 8 (`env_clear()` + an explicit
 //!   allowlist, stdio null), the no-bridge path the quota and restart rows of #139 use.
 //!
+//! Commands and engines are keyed by canonical harness id only. A name that reaches the
+//! launcher as written in an AgentSpec (`executor.config.harness`) is first resolved with the
+//! same `descriptor::resolve` that validation and readiness use (octog/octog#149), so
+//! `codex-native` and `acp:codex` reach the same entry; an exact id still wins over an alias.
+//!
 //! The process identity returned to the runtime is whatever the platform can prove (Linux: the
 //! `/proc` start time; elsewhere an empty identity, which keeps the worker's stop
 //! **unconfirmed** rather than guessing).
@@ -27,10 +32,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::adapters::engines::acp::config::resolve_executable;
+use crate::adapters::engines::acp::descriptor::{self, Resolution};
 use crate::adapters::engines::acp::{AcpEngine, AttachedProcess, TreeStop};
 use crate::adapters::mcp::proxy::kill_process_tree;
 use crate::adapters::storage::sqlite::orchestration::process_start;
 use crate::contracts::errors::{AgentError, StorageError};
+use crate::contracts::harness::HarnessDescriptor;
 use crate::contracts::orchestration::{LaunchCommand, LaunchedWorker, WorkerExit, WorkerLauncher};
 use crate::contracts::ports::{AgentSession, SessionOptions};
 
@@ -71,6 +78,8 @@ type LiveChildren = Arc<tokio::sync::Mutex<std::collections::HashMap<u32, LiveCh
 pub struct LocalWorkerLauncher {
     commands: Arc<std::collections::BTreeMap<String, LaunchCommand>>,
     engines: Arc<std::collections::BTreeMap<String, Arc<AcpEngine>>>,
+    /// The plugin descriptors an alias may resolve to; built-ins are always consulted.
+    plugins: Arc<Vec<HarnessDescriptor>>,
     live: LiveChildren,
 }
 
@@ -80,25 +89,29 @@ impl LocalWorkerLauncher {
         Self {
             commands: Arc::new(commands.into_iter().collect()),
             engines: Arc::new(std::collections::BTreeMap::new()),
+            plugins: Arc::new(Vec::new()),
             live: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
-    /// Builds a launcher over the descriptors of every enabled harness plugin.
+    /// Builds a launcher over the descriptors of every enabled harness, with those descriptors
+    /// also used to resolve the aliases an AgentSpec may name the harness by.
     pub fn from_plugins(
         descriptors: impl IntoIterator<Item = crate::contracts::harness::HarnessDescriptor>,
     ) -> Self {
-        Self::new(descriptors.into_iter().map(|descriptor| {
-            (
-                descriptor.id.clone(),
-                LaunchCommand {
-                    executable: descriptor.command.clone(),
-                    arguments: descriptor.args.clone(),
-                    env_allowlist: descriptor.env_allowlist.clone(),
-                    vendor: descriptor.vendor.clone(),
-                },
-            )
-        }))
+        let descriptors: Vec<HarnessDescriptor> = descriptors.into_iter().collect();
+        let commands = descriptors.iter().map(command_of_descriptor);
+        Self::new(commands).with_plugins(descriptors)
+    }
+
+    /// Lets an AgentSpec name a harness by an alias of one of these enabled plugin descriptors.
+    ///
+    /// The descriptors are consulted only for names that are not already a key; an id that
+    /// is registered directly always wins.
+    #[must_use]
+    pub fn with_plugins(mut self, plugins: impl IntoIterator<Item = HarnessDescriptor>) -> Self {
+        self.plugins = Arc::new(plugins.into_iter().collect());
+        self
     }
 
     /// Registers the engine whose isolation and credentials a child of `harness` is launched
@@ -113,7 +126,19 @@ impl LocalWorkerLauncher {
 
     /// The engine a child of `harness` attaches its session to, when one is registered.
     pub fn engine_of(&self, harness: &str) -> Option<Arc<AcpEngine>> {
-        self.engines.get(harness).cloned()
+        self.engines.get(&self.canonical(harness)).cloned()
+    }
+
+    /// The key a harness name is stored under: the name itself when it is already a key of
+    /// this launcher, otherwise the canonical id its alias resolves to.
+    fn canonical(&self, harness: &str) -> String {
+        if self.commands.contains_key(harness) || self.engines.contains_key(harness) {
+            return harness.to_string();
+        }
+        match descriptor::resolve(harness, &self.plugins) {
+            Resolution::Resolved(found) => found.id,
+            Resolution::Unresolved(_) => harness.to_string(),
+        }
     }
 
     /// Number of child processes this launcher still owns (handle and profile).
@@ -132,7 +157,7 @@ impl LocalWorkerLauncher {
         harness: &str,
         options: SessionOptions,
     ) -> Result<Box<dyn AgentSession>, AgentError> {
-        let engine = self.engines.get(harness).ok_or_else(|| {
+        let engine = self.engines.get(&self.canonical(harness)).ok_or_else(|| {
             AgentError::Engine(crate::contracts::errors::EngineError::StartupFailed {
                 engine: harness.to_string(),
                 reason: "no engine is registered for this child's harness".to_string(),
@@ -186,14 +211,27 @@ impl std::fmt::Debug for LocalWorkerLauncher {
     }
 }
 
+/// The bare launcher command of a harness descriptor, keyed by its canonical id.
+fn command_of_descriptor(descriptor: &HarnessDescriptor) -> (String, LaunchCommand) {
+    (
+        descriptor.id.clone(),
+        LaunchCommand {
+            executable: descriptor.command.clone(),
+            arguments: descriptor.args.clone(),
+            env_allowlist: descriptor.env_allowlist.clone(),
+            vendor: descriptor.vendor.clone(),
+        },
+    )
+}
+
 #[async_trait]
 impl WorkerLauncher for LocalWorkerLauncher {
     fn command_of(&self, harness_id: &str) -> Option<LaunchCommand> {
-        self.commands.get(harness_id).cloned()
+        self.commands.get(&self.canonical(harness_id)).cloned()
     }
 
     fn supports_sessions(&self, harness_id: &str) -> bool {
-        self.engines.contains_key(harness_id)
+        self.engines.contains_key(&self.canonical(harness_id))
     }
 
     async fn launch_for_session(
@@ -202,12 +240,12 @@ impl WorkerLauncher for LocalWorkerLauncher {
         workdir: &str,
         permission_mode: crate::contracts::ports::PermissionMode,
     ) -> Result<LaunchedWorker, StorageError> {
-        let engine =
-            self.engines
-                .get(harness_id)
-                .ok_or_else(|| StorageError::PreconditionFailed {
-                    reason: format!("no engine is registered for harness `{harness_id}`"),
-                })?;
+        let engine = self
+            .engines
+            .get(&self.canonical(harness_id))
+            .ok_or_else(|| StorageError::PreconditionFailed {
+                reason: format!("no engine is registered for harness `{harness_id}`"),
+            })?;
         let (mut command, profile) = engine
             .child_launch_command(std::path::Path::new(workdir), permission_mode)
             .map_err(|error| StorageError::Unavailable {
@@ -386,5 +424,121 @@ impl WorkerLauncher for LocalWorkerLauncher {
                 _ = cancellation.cancelled() => return Ok(None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::engines::acp::config::AcpEngineConfig;
+    use crate::adapters::engines::acp::preset::CODEX;
+    use crate::contracts::harness::{HarnessCapabilities, HarnessTransport};
+    use crate::kernel::permission::DenyAllTools;
+
+    fn command(executable: &str) -> LaunchCommand {
+        LaunchCommand {
+            executable: executable.to_string(),
+            arguments: Vec::new(),
+            env_allowlist: Vec::new(),
+            vendor: Some("test-vendor".to_string()),
+        }
+    }
+
+    fn plugin(id: &str, aliases: &[&str]) -> HarnessDescriptor {
+        HarnessDescriptor {
+            id: id.to_string(),
+            aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
+            transport: HarnessTransport::AcpStdio,
+            command: "plugin-launcher".to_string(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            capabilities: HarnessCapabilities {
+                system_prompt: None,
+                mcp_injection: false,
+            },
+            vendor: None,
+        }
+    }
+
+    /// A launcher built the way the composition root builds one: commands keyed by canonical
+    /// id, plugins given for alias resolution (octog/octog#149).
+    fn production_like() -> LocalWorkerLauncher {
+        LocalWorkerLauncher::from_plugins(descriptor::builtins())
+    }
+
+    #[test]
+    fn built_in_aliases_reach_the_canonical_command() {
+        let launcher = production_like();
+        for (alias, canonical) in [
+            ("codex-native", CODEX.engine_id),
+            ("claude-native", "acp:claude-code"),
+            ("claude-sdk", "acp:claude-code"),
+        ] {
+            let by_alias = launcher
+                .command_of(alias)
+                .unwrap_or_else(|| panic!("{alias} resolved to no command"));
+            let by_id = launcher
+                .command_of(canonical)
+                .unwrap_or_else(|| panic!("{canonical} resolved to no command"));
+            assert_eq!(by_alias.executable, by_id.executable, "{alias}");
+            assert_eq!(by_alias.arguments, by_id.arguments, "{alias}");
+            assert_eq!(by_alias.vendor, by_id.vendor, "{alias}");
+        }
+    }
+
+    #[test]
+    fn canonical_ids_and_unknown_names_are_unchanged() {
+        let launcher = production_like();
+        assert!(launcher.command_of(CODEX.engine_id).is_some());
+        assert!(launcher.command_of("no-such-harness").is_none());
+        assert!(launcher.command_of("").is_none());
+        assert!(!launcher.supports_sessions("no-such-harness"));
+    }
+
+    #[test]
+    fn plugin_aliases_resolve_and_builtins_win_over_a_plugin_alias() {
+        let mut descriptors = descriptor::builtins();
+        descriptors.push(plugin("acp:y", &["codex-native"]));
+        descriptors.push(plugin("acp:z", &["zeta"]));
+        let launcher = LocalWorkerLauncher::from_plugins(descriptors);
+        let builtin = launcher.command_of("acp:codex").expect("built-in");
+        let collision = launcher.command_of("codex-native").expect("collision");
+        assert_eq!(collision.executable, builtin.executable);
+        assert_ne!(collision.executable, "plugin-launcher");
+        let zeta = launcher.command_of("zeta").expect("plugin alias");
+        assert_eq!(zeta.executable, "plugin-launcher");
+        assert!(launcher.command_of("acp:y").is_some());
+    }
+
+    #[test]
+    fn an_exact_registered_key_wins_over_alias_resolution() {
+        // A launcher whose caller registered the alias itself keeps answering to it directly.
+        let launcher = LocalWorkerLauncher::new([("codex-native".to_string(), command("direct"))]);
+        assert_eq!(
+            launcher
+                .command_of("codex-native")
+                .expect("direct")
+                .executable,
+            "direct"
+        );
+        assert!(launcher.command_of("acp:codex").is_none());
+    }
+
+    #[test]
+    fn engine_lookups_resolve_the_alias_too() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let engine = AcpEngine::new(
+            CODEX.engine_id,
+            AcpEngineConfig::new("node", temp.path()),
+            Arc::new(DenyAllTools),
+        )
+        .expect("engine");
+        let engine = Arc::new(engine);
+        let launcher = production_like().with_engine(CODEX.engine_id, Arc::clone(&engine));
+        assert!(launcher.supports_sessions("codex-native"));
+        assert!(launcher.supports_sessions(CODEX.engine_id));
+        assert!(!launcher.supports_sessions("claude-native"));
+        assert!(launcher.engine_of("codex-native").is_some());
+        assert!(launcher.engine_of("no-such-harness").is_none());
     }
 }

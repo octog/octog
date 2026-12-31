@@ -1925,13 +1925,12 @@ async fn build_persistent_with_registry(
     );
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
     // Use the same validated declaration and launcher descriptors for D7 and dispatch.
-    let commands = harness_launch_commands(config);
-    let root_vendor = directory.as_ref().and_then(|agent| {
-        commands
-            .iter()
-            .find(|(id, _)| id == &agent.spec.executor.config.harness)
-            .and_then(|(_, command)| command.vendor.clone())
-    });
+    let launch = harness_launch(config);
+    // The root agent may name its harness by an alias (RFC 0006 §1.4); the vendor D7
+    // compares is the one of the descriptor that name resolves to (octog/octog#149).
+    let root_vendor = directory
+        .as_ref()
+        .and_then(|agent| launch.root_vendor(&agent.spec.executor.config.harness));
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
@@ -1940,7 +1939,7 @@ async fn build_persistent_with_registry(
         &pool,
         core_inputs.as_ref(),
         directory,
-        commands,
+        launch,
         launcher,
         // The worker launcher opens a child session on an ACP engine that carries the same
         // permission handler and denial ledger as the brain engines (octog/octog#141 v2
@@ -2339,7 +2338,7 @@ fn build_orchestration(
     pool: &crate::adapters::storage::sqlite::Pool,
     core_inputs: Option<&CoreInputs>,
     directory: Option<AgentDirectory>,
-    commands: Vec<(String, LaunchCommand)>,
+    launch: HarnessLaunch,
     launcher_override: Option<Arc<dyn WorkerLauncher>>,
     engines: &[(String, Arc<AcpEngine>)],
 ) -> SubTaskOrchestrator<
@@ -2381,7 +2380,8 @@ fn build_orchestration(
             // prompt runs as a governed turn (octog/octog#141 v2); without one it keeps the
             // bare no-bridge launch of the T4-a acceptance.
             launcher: Some(launcher_override.unwrap_or_else(|| {
-                let mut launcher = LocalWorkerLauncher::new(commands);
+                let mut launcher =
+                    LocalWorkerLauncher::new(launch.commands).with_plugins(launch.plugins);
                 for (harness, engine) in engines {
                     launcher = launcher.with_engine(harness.clone(), Arc::clone(engine));
                 }
@@ -2429,11 +2429,34 @@ fn child_engines(
         })
         .collect()
 }
+/// The harness launch surface of the composition: the bare command of every resolvable
+/// harness keyed by canonical id, and the enabled plugin descriptors an AgentSpec alias may
+/// resolve to (octog/octog#149). Built-ins are always consulted by `descriptor::resolve`
+/// and are not part of `plugins`.
+struct HarnessLaunch {
+    commands: Vec<(String, LaunchCommand)>,
+    plugins: Vec<crate::contracts::harness::HarnessDescriptor>,
+}
+
+impl HarnessLaunch {
+    /// The vendor of the harness the root agent runs on, named by id or by an alias.
+    /// An unresolvable name has no vendor, so D7 treats it as undeclared.
+    fn root_vendor(&self, harness: &str) -> Option<String> {
+        let Resolution::Resolved(found) = descriptor::resolve(harness, &self.plugins) else {
+            return None;
+        };
+        self.commands
+            .iter()
+            .find(|(key, _)| key == &found.id)
+            .and_then(|(_, command)| command.vendor.clone())
+    }
+}
+
 /// The launcher command of every resolvable harness (built-in presets and enabled plugins).
 ///
 /// Resolution is the same one the engine registry uses, so a child is always started by the
 /// launcher its harness resolves to, never by a separately configured command.
-fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
+fn harness_launch(config: &Config) -> HarnessLaunch {
     // Use the settings validated before opening storage. Re-reading the YAML here could
     // reject a different version of the file after reconciliation has already committed.
     let loaded = plugin::load(&plugin::PluginDiscovery {
@@ -2442,7 +2465,7 @@ fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
         ..Default::default()
     });
     let plugins = loaded.list();
-    descriptor::builtins()
+    let commands = descriptor::builtins()
         .iter()
         .chain(plugins.iter())
         .map(|descriptor| {
@@ -2456,7 +2479,8 @@ fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
                 },
             )
         })
-        .collect()
+        .collect();
+    HarnessLaunch { commands, plugins }
 }
 
 /// The agent resolver used when no agent directory is declared: nothing is spawnable.
@@ -2937,6 +2961,52 @@ mod monitoring_tests {
         let events = ledger.events(&b.task_id).await.unwrap();
         assert_eq!(events.len(), 3);
         assert!(events.iter().all(|event| event.kind != "task.timeout"));
+    }
+}
+
+#[cfg(test)]
+mod harness_vendor_tests {
+    use super::{HarnessLaunch, descriptor};
+    use crate::adapters::engines::acp::preset::CODEX;
+
+    fn launch() -> HarnessLaunch {
+        let commands = descriptor::builtins()
+            .into_iter()
+            .map(|found| {
+                (
+                    found.id,
+                    crate::contracts::orchestration::LaunchCommand {
+                        executable: found.command,
+                        arguments: found.args,
+                        env_allowlist: found.env_allowlist,
+                        vendor: found.vendor,
+                    },
+                )
+            })
+            .collect();
+        HarnessLaunch {
+            commands,
+            plugins: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn root_vendor_is_found_by_alias_and_by_canonical_id() {
+        let launch = launch();
+        let by_alias = launch.root_vendor("codex-native");
+        let by_id = launch.root_vendor(CODEX.engine_id);
+        assert_eq!(by_alias, by_id);
+        assert!(
+            by_alias.is_some(),
+            "the built-in codex descriptor declares a vendor"
+        );
+    }
+
+    #[test]
+    fn root_vendor_of_an_unknown_harness_is_undeclared() {
+        let launch = launch();
+        assert_eq!(launch.root_vendor("no-such-harness"), None);
+        assert_eq!(launch.root_vendor(""), None);
     }
 }
 
@@ -3732,9 +3802,19 @@ mod preflight_tests {
         let temp = tempfile::tempdir().unwrap();
         let config = Config::new(temp.path());
         let pool = open(&config.database_path()).await.unwrap();
-        let service =
-            build_orchestration(&config, &pool, None, Some(directory), Vec::new(), None, &[])
-                .with_harnesses(snapshot);
+        let service = build_orchestration(
+            &config,
+            &pool,
+            None,
+            Some(directory),
+            HarnessLaunch {
+                commands: Vec::new(),
+                plugins: Vec::new(),
+            },
+            None,
+            &[],
+        )
+        .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
         assert!(expected.declared_package_harnesses.is_empty());
         assert_eq!(
