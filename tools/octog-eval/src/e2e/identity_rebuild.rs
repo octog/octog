@@ -85,6 +85,24 @@ fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, (E2eError, Vec<
     evidence.push(format!(
         "build 2 with OCTOG_COMMIT={SECOND_COMMIT}: /healthz commit={second_commit}, crate fresh={second_fresh}"
     ));
+    // Checked before the commit comparison: a fresh binary here is the direct evidence that the
+    // toolchain did not record the changed variable, and it necessarily still embeds the first
+    // commit, so the comparison below would only restate that from the wrong angle.
+    if second_fresh {
+        return fail(
+            E2eError::new(
+                "identity",
+                "a changed OCTOG_COMMIT was reported fresh by cargo",
+                &format!(
+                    "cargo reused the first build although the variable changed; the toolchain \
+                     does not track OCTOG_COMMIT through dep-info (cargo {}). Restore a build.rs \
+                     with cargo:rerun-if-env-changed=OCTOG_COMMIT (RFC 0269 §1)",
+                    cargo_version(),
+                ),
+            ),
+            evidence,
+        );
+    }
     if second_commit != SECOND_COMMIT {
         return fail(
             E2eError::new(
@@ -94,17 +112,6 @@ fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, (E2eError, Vec<
                     "/healthz reported `{second_commit}` after building with `{SECOND_COMMIT}`; \
                  restore a build.rs with cargo:rerun-if-env-changed=OCTOG_COMMIT (RFC 0269 §1)"
                 ),
-            ),
-            evidence,
-        );
-    }
-    if second_fresh {
-        return fail(
-            E2eError::new(
-                "identity",
-                "a changed OCTOG_COMMIT was reported fresh by cargo",
-                "the second build did not recompile although the commit changed; the binary \
-                 matched only because the first build did not embed the first commit",
             ),
             evidence,
         );
@@ -258,5 +265,11 @@ fn reported_commit(executable: &Path) -> Result<String, E2eError> {
             &format!("{error}: {}", truncate(&health)),
         )
     })?;
-    Ok(value["commit"].as_str().unwrap_or("").to_string())
+    value["commit"].as_str().map(str::to_string).ok_or_else(|| {
+        E2eError::new(
+            "health",
+            "/healthz did not report a string commit field",
+            &truncate(&health),
+        )
+    })
 }
