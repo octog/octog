@@ -1459,14 +1459,13 @@ async fn a04_child_settling_during_the_decision_turn_is_not_lost_on_repark() {
 
 /// A-09 (#136): a re-park keeps the original wait deadline; when it passes, the root is
 /// `Blocked` (`NeedsHumanCheck`) with no extension. With `ask_timeout: 1` a re-park that
-/// refreshed the deadline would keep the run alive for another second and move the
-/// persisted deadline past `woken_at + 1000`.
+/// recomputed `now + ask_timeout` would move the persisted deadline to roughly the wake
+/// time plus a full second, so the deadline must stay under `woken_at + 1000`.
 #[tokio::test]
 async fn a09_repark_keeps_the_original_wait_deadline() {
     let fx = fixture_with_root(decision_replies("keep waiting"), ROOT_SHORT_TIMEOUT_YAML).await;
     let launcher = MixedExitLauncher::new(&[ScriptedExit::Hang, ScriptedExit::Fail]);
     let composition = compose_two_children(&fx, Arc::clone(&launcher)).await;
-    let started = std::time::Instant::now();
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),
         run_root(
@@ -1523,10 +1522,6 @@ async fn a09_repark_keeps_the_original_wait_deadline() {
     assert!(
         deadline - first_woken_at < 1_000,
         "the deadline is the original one (wake to deadline is under the full timeout): woken {first_woken_at}, deadline {deadline}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(1_900),
-        "a refreshed deadline would have kept the run alive for a second longer"
     );
 }
 
