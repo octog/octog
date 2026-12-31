@@ -62,8 +62,9 @@ fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, (E2eError, Vec<
     let mut evidence = Vec::new();
     let fail = |error: E2eError, evidence: Vec<String>| Err((error, evidence));
 
-    let (first, first_fresh) = build(workspace, target, FIRST_COMMIT)?;
-    let first_commit = reported_commit(&first)?;
+    let (first, first_fresh) =
+        build(workspace, target, FIRST_COMMIT).map_err(|error| (error, evidence.clone()))?;
+    let first_commit = reported_commit(&first).map_err(|error| (error, evidence.clone()))?;
     evidence.push(format!(
         "build 1 with OCTOG_COMMIT={FIRST_COMMIT}: /healthz commit={first_commit}, crate fresh={first_fresh}"
     ));
@@ -78,8 +79,9 @@ fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, (E2eError, Vec<
         );
     }
 
-    let (second, second_fresh) = build(workspace, target, SECOND_COMMIT)?;
-    let second_commit = reported_commit(&second)?;
+    let (second, second_fresh) =
+        build(workspace, target, SECOND_COMMIT).map_err(|error| (error, evidence.clone()))?;
+    let second_commit = reported_commit(&second).map_err(|error| (error, evidence.clone()))?;
     evidence.push(format!(
         "build 2 with OCTOG_COMMIT={SECOND_COMMIT}: /healthz commit={second_commit}, crate fresh={second_fresh}"
     ));
@@ -108,7 +110,8 @@ fn probe(workspace: &Path, target: &Path) -> Result<Vec<String>, (E2eError, Vec<
         );
     }
 
-    let (_, fresh) = build(workspace, target, SECOND_COMMIT)?;
+    let (_, fresh) =
+        build(workspace, target, SECOND_COMMIT).map_err(|error| (error, evidence.clone()))?;
     evidence.push(format!(
         "build 3 with OCTOG_COMMIT={SECOND_COMMIT} unchanged: crate fresh={fresh}"
     ));
