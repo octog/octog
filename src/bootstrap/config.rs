@@ -2270,7 +2270,7 @@ mod yaml_config_tests {
             ),
             ("https://", "must be an absolute http(s) URL with a host"),
             (
-                "https://user:pw@SECRET-HOST.example/v1",
+                "https://user:pw@127.0.0.1/v1",
                 "must not carry userinfo",
             ),
             (
