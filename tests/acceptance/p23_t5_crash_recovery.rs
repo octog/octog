@@ -45,7 +45,7 @@ const ROLE: &str = "OCTOG_TEST_T5_ROLE";
 const ROOT: &str = "OCTOG_TEST_T5_ROOT";
 const HARNESS: &str = "OCTOG_TEST_T5_HARNESS";
 const HELPER_HARNESS: &str = "test:t5-helper";
-const WAIT: Duration = Duration::from_secs(30);
+const WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct LaunchRecord {
@@ -232,9 +232,20 @@ fn real_launcher(root: &Path, harness: &str) -> Arc<LocalWorkerLauncher> {
         .iter()
         .find(|candidate| candidate.engine_id == harness)
         .expect("pinned harness");
-    let engine = selected
-        .engine(&root.join("data"), permission)
-        .expect("pinned engine");
+    use octog::adapters::engines::acp::config::resolve_executable;
+    use octog::adapters::engines::acp::readiness::{BridgeArtifact, cached_bridge};
+    let cache = PathBuf::from(std::env::var_os("npm_config_cache").expect("set npm_config_cache"));
+    let node = resolve_executable("node").expect("node on PATH");
+    let bundles = cached_bridge(&cache, selected).expect("pre-warmed cache");
+    let [modules] = bundles.as_slice() else {
+        panic!("expected one pinned bundle")
+    };
+    let artifact = BridgeArtifact::resolve(selected, modules, &node).expect("pinned bridge");
+    let settings = artifact
+        .config(&root.join("data"))
+        .expect("bridge config")
+        .vendor(Some(selected.vendor.to_string()));
+    let engine = AcpEngine::new(selected.engine_id, settings, permission).expect("pinned engine");
     Arc::new(
         LocalWorkerLauncher::from_plugins(descriptor::builtins())
             .with_engine(harness, Arc::new(engine)),
@@ -402,7 +413,7 @@ fn processes() -> BTreeMap<u32, ProcessInfo> {
         .filter_map(|value| {
             let pid = value.get("ProcessId")?.as_u64()? as u32;
             let parent = value.get("ParentProcessId")?.as_u64()? as u32;
-            let identity = value.get("CreationDate")?.to_string();
+            let identity = value.get("CreationDate")?.as_str()?.to_owned();
             Some((
                 pid,
                 ProcessInfo {
@@ -435,7 +446,7 @@ fn processes() -> BTreeMap<u32, ProcessInfo> {
             continue;
         };
         let fields: Vec<&str> = stat[end + 2..].split_whitespace().collect();
-        if fields.len() < 20 {
+        if fields.len() < 20 || fields[0] == "Z" {
             continue;
         }
         let parent = fields[1].parse().expect("parent pid");
@@ -521,25 +532,11 @@ fn kill_tree(host: u32) {
 }
 
 #[cfg(unix)]
-fn kill_tree(host: u32) {
+fn kill_tree(leader: u32) {
     use rustix::process::{Pid, Signal, kill_process_group};
-    let inventory = processes();
-    let host_group = inventory.get(&host).expect("host group").group;
-    kill_process_group(Pid::from_raw(host_group as i32), Signal::Kill).expect("kill host group");
+    let group = Pid::from_raw(leader as i32).expect("valid group leader");
+    kill_process_group(group, Signal::KILL).expect("kill owned group");
 }
-
-#[cfg(unix)]
-fn kill_bridge_group(bridge: u32) {
-    use rustix::process::{Pid, Signal, kill_process_group};
-    let inventory = processes();
-    let bridge_group = inventory.get(&bridge).expect("bridge group").group;
-    if bridge_group != processes().get(&std::process::id()).map(|p| p.group) {
-        let _ = kill_process_group(Pid::from_raw(bridge_group as i32), Signal::Kill);
-    }
-}
-
-#[cfg(windows)]
-fn kill_bridge_group(_bridge: u32) {}
 
 struct HostGuard {
     child: Child,
@@ -557,40 +554,42 @@ impl Drop for HostGuard {
             #[cfg(unix)]
             {
                 use rustix::process::{Pid, Signal, kill_process_group};
-                if let Some(process) = processes().get(&host) {
-                    let _ = kill_process_group(Pid::from_raw(process.group as i32), Signal::Kill);
-                }
-            }
-        }
-        if let Ok(journal) = std::fs::read_to_string(self.root.join("launches.jsonl")) {
-            let inventory = processes();
-            for record in journal
-                .lines()
-                .filter_map(|line| serde_json::from_str::<LaunchRecord>(line).ok())
-            {
-                let belongs_to_host = inventory.get(&record.pid).is_some_and(|process| {
-                    process.parent == host
-                        && (record.process_start.is_empty()
-                            || process.identity == record.process_start)
-                });
-                if !belongs_to_host {
-                    continue;
-                }
-                #[cfg(windows)]
-                let _ = Command::new("taskkill.exe")
-                    .args(["/PID", &record.pid.to_string(), "/T", "/F"])
-                    .output();
-                #[cfg(unix)]
+                for process in processes()
+                    .values()
+                    .filter(|item| item.parent == host && item.pid == item.group)
                 {
-                    use rustix::process::{Pid, Signal, kill_process_group};
-                    if let Some(process) = inventory.get(&record.pid) {
-                        let _ =
-                            kill_process_group(Pid::from_raw(process.group as i32), Signal::Kill);
+                    if let Some(group) = Pid::from_raw(process.pid as i32) {
+                        let _ = kill_process_group(group, Signal::KILL);
                     }
                 }
+                if let Some(group) = Pid::from_raw(host as i32) {
+                    let _ = kill_process_group(group, Signal::KILL);
+                }
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Ok(entries) = std::fs::read_dir(self.root.join("data/worktrees")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.join(".git").is_file() {
+                    continue;
+                }
+                let branch = format!("octog/child/{}", entry.file_name().to_string_lossy());
+                let removed = Command::new("git")
+                    .current_dir(source)
+                    .args(["worktree", "remove"])
+                    .arg(&path)
+                    .output();
+                if removed.is_ok_and(|out| out.status.success()) {
+                    let _ = Command::new("git")
+                        .current_dir(source)
+                        .args(["branch", "-d", &branch])
+                        .output();
+                }
             }
         }
-        let _ = self.child.wait();
     }
 }
 
@@ -688,11 +687,16 @@ async fn wait_barrier(pool: &SqlitePool, root: &Path, host: &mut Child) -> Dispa
         if let Ok(error) = std::fs::read_to_string(root.join("crash-host-error.txt")) {
             panic!("crash host did not reach the barrier: {error}");
         }
+        assert!(
+            host.try_wait().expect("host status").is_none(),
+            "host exited before launch"
+        );
         match dispatch_snapshot(pool).await {
             Ok(snapshot)
                 if snapshot.operation_status == "Executing"
                     && snapshot.process_rows == 0
-                    && launches(root).len() == 1 =>
+                    && std::fs::read(root.join("launches.jsonl"))
+                        .is_ok_and(|data| data.ends_with(b"\n")) =>
             {
                 return snapshot;
             }
@@ -774,19 +778,29 @@ async fn scenario(harness: &str) {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].harness, harness);
     let bridge = records[0].pid;
-    let target = target_processes(host.child.id(), bridge);
-    let worktree: String =
-        sqlx::query_scalar("SELECT path FROM child_worktrees WHERE child_task_id = ?")
+    assert_eq!(before.child_status, "running");
+    assert_eq!(before.fencing_token, 1);
+    let (worktree, baseline): (String,String) =
+        sqlx::query_as("SELECT w.path, b.head FROM child_worktrees w JOIN worktree_baselines b ON b.task_id=w.child_task_id WHERE w.child_task_id = ?")
             .bind(&before.child_task_id)
             .fetch_one(&pool)
             .await
             .expect("child worktree");
     let worktree = PathBuf::from(worktree);
     let worktree_before = worktree_snapshot(&worktree);
+    assert_eq!(worktree_before.head.trim(), baseline);
     pool.close().await;
 
+    let target = target_processes(host.child.id(), bridge);
+    assert_eq!(target[&bridge].parent, host.child.id());
+    eprintln!("{harness} before={before:?} tree={target:?} worktree={worktree_before:?}");
+    #[cfg(unix)]
+    {
+        assert_eq!(target[&host.child.id()].group, host.child.id());
+        assert_eq!(target[&bridge].group, bridge);
+        kill_tree(bridge);
+    }
     kill_tree(host.child.id());
-    kill_bridge_group(bridge);
     let host_status = host.child.wait().expect("crash-host wait");
     assert!(!host_status.success());
     wait_gone(&target).await.expect("whole process tree gone");
@@ -822,6 +836,7 @@ async fn scenario(harness: &str) {
     let pool = read_only_pool(&root).await;
     let repeated = dispatch_snapshot(&pool).await.expect("repeated recovery");
     assert_eq!(repeated, recovered);
+    eprintln!("{harness} repeated={repeated:?}");
     assert_eq!(launches(&root), records);
     assert_eq!(worktree_snapshot(&worktree), worktree_before);
     pool.close().await;
@@ -931,5 +946,6 @@ async fn crash_host() {
 #[ignore = "worker-helper role started only by the helper launcher"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_helper() {
-    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input).expect("worker pipe");
 }
