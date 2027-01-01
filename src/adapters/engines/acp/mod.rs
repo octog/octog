@@ -227,6 +227,25 @@ impl AcpEngine {
         self
     }
 
+    /// Declares the child provider binding of this engine (octog/octog#156 v2). Only the
+    /// launcher's child engines receive one; the probe / brain path never does. The names go
+    /// through the same `env_as` destination allowlist as every other credential, so an
+    /// unexpected destination is refused by `isolate()` exactly as before.
+    pub fn with_provider_binding(
+        mut self,
+        key_target: &str,
+        key_host_name: &str,
+        url_target: &str,
+        url_host_name: &str,
+    ) -> Self {
+        self.config = self
+            .config
+            .clone()
+            .env_as(key_target, key_host_name)
+            .env_as(url_target, url_host_name);
+        self
+    }
+
     /// Observe brain denials for the confinement audit. The observer has no authority
     /// to release a call and never receives arguments or model output.
     pub fn on_brain_denial(
@@ -1590,6 +1609,49 @@ mod tests {
     use agent_client_protocol::v1::schema::{
         PermissionOption, ToolCallUpdate, ToolCallUpdateFields,
     };
+
+    #[test]
+    fn provider_binding_reaches_only_the_declared_engine_through_the_env_allowlist() {
+        struct Allow;
+        #[async_trait]
+        impl PermissionHandler for Allow {
+            async fn decide(
+                &self,
+                _: &PermissionRequest,
+            ) -> Result<PermissionDecision, crate::contracts::errors::PermissionError> {
+                Ok(PermissionDecision::AllowOnce)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let codex = preset::CODEX
+            .engine(dir.path(), Arc::new(Allow))
+            .unwrap()
+            .with_provider_binding(
+                "OPENAI_API_KEY",
+                "OCTOG_PROVIDER_KEY",
+                "OPENAI_BASE_URL",
+                "OCTOG_PROVIDER_URL",
+            );
+        let mut config = codex.config().clone();
+        // The key is only honoured once the launch is isolated.
+        assert!(!config.has_provider_key(preset::CODEX.engine_id));
+        let _guard = config.isolate(preset::CODEX.engine_id).unwrap();
+        assert!(config.has_provider_key(preset::CODEX.engine_id));
+        // The same destinations are refused for the other bridge: `isolate()` keeps its
+        // per-engine destination allowlist, so a binding cannot cross engines.
+        let mut claude = codex.config().clone();
+        assert!(matches!(
+            claude.isolate(preset::CLAUDE_CODE.engine_id),
+            Err(AgentError::Engine(EngineError::Admission(
+                ReadinessReason::IsolationUnsupported
+            )))
+        ));
+        // Without a binding the engine carries no provider key, exactly as before.
+        let plain = preset::CODEX.engine(dir.path(), Arc::new(Allow)).unwrap();
+        let mut plain = plain.config().clone();
+        let _guard = plain.isolate(preset::CODEX.engine_id).unwrap();
+        assert!(!plain.has_provider_key(preset::CODEX.engine_id));
+    }
 
     #[cfg(windows)]
     #[tokio::test]

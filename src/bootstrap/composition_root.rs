@@ -2411,7 +2411,9 @@ fn build_orchestration(
 /// The ACP engines the worker launcher opens child sessions on, one per built-in preset,
 /// keyed by engine id. Built from the same declaration as the registry, with the same
 /// permission handler and denial ledger; the brain-tool mount is a brain-session hook and
-/// is not part of a child session (octog/octog#141 v2 decision 5).
+/// is not part of a child session (octog/octog#141 v2 decision 5). A declared
+/// `agent_defaults.worker_provider_*` binding (octog/octog#156 v2) reaches only the child
+/// engine of its own preset; the probe / brain engines never receive one.
 fn child_engines(
     config: &Config,
     permission: Arc<dyn PermissionHandler>,
@@ -2420,12 +2422,23 @@ fn child_engines(
     preset::PRESETS
         .iter()
         .filter_map(|preset| {
-            let engine = preset
+            let mut engine = preset
                 .engine(config.data_dir(), Arc::clone(&permission))
                 .ok()?
-                .with_denial_ledger(Arc::clone(&ledger))
-                .for_service();
-            Some((preset.engine_id.to_string(), Arc::new(engine)))
+                .with_denial_ledger(Arc::clone(&ledger));
+            if let Some(binding) = config
+                .child_provider_bindings()
+                .iter()
+                .find(|binding| binding.engine_id == preset.engine_id)
+            {
+                engine = engine.with_provider_binding(
+                    binding.key_target,
+                    &binding.key_host_name,
+                    binding.url_target,
+                    &binding.url_host_name,
+                );
+            }
+            Some((preset.engine_id.to_string(), Arc::new(engine.for_service())))
         })
         .collect()
 }
@@ -3233,7 +3246,96 @@ mod tests {
 #[cfg(test)]
 mod preflight_tests {
     use super::*;
+    use crate::contracts::ports::PermissionDenial;
     use crate::contracts::readiness::release;
+    use async_trait::async_trait;
+
+    struct NoLedger;
+
+    #[async_trait]
+    impl ToolOperationLedger for NoLedger {
+        async fn append_permission_denial(&self, _: PermissionDenial) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn begin_tool_operation(
+            &self,
+            _: crate::contracts::ports::ToolOperationStart,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn finish_tool_operation(
+            &self,
+            _: crate::contracts::ports::ToolOperationFinish,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    /// `bootstrap/config.rs` may not reference `adapters/`, so its provider-binding preset
+    /// table is a literal copy. Pin it here against the real preset declaration and the
+    /// destination each preset's run key admits.
+    #[test]
+    fn child_provider_presets_match_the_acp_presets() {
+        let declared: Vec<(&str, &str, &str)> = preset::PRESETS
+            .iter()
+            .map(|preset| {
+                let (key, _) = preset.run_key().expect("every preset binds a provider");
+                let url = if preset.engine_id == preset::CODEX.engine_id {
+                    "OPENAI_BASE_URL"
+                } else {
+                    "ANTHROPIC_BASE_URL"
+                };
+                (preset.engine_id, key, url)
+            })
+            .collect();
+        assert_eq!(
+            declared,
+            vec![
+                ("acp:claude-code", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
+                ("acp:codex", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_engines_receive_only_their_own_provider_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "agent_defaults:\n  worker_provider_codex_api_key_env: OCTOG_PROVIDER_TEST_156_KEY\n  worker_provider_codex_base_url_env: OCTOG_PROVIDER_TEST_156_URL\n";
+        let config = Config::new(dir.path())
+            .with_child_provider_bindings_yaml(yaml, |name: &str| {
+                (name.starts_with("OCTOG_PROVIDER_TEST_156_"))
+                    .then(|| "https://example.com/v1".to_string())
+            })
+            .unwrap();
+        assert_eq!(config.child_provider_bindings().len(), 1);
+        let engines = child_engines(
+            &config,
+            Arc::new(DenyAllTools) as Arc<dyn PermissionHandler>,
+            Arc::new(NoLedger) as Arc<dyn ToolOperationLedger>,
+        );
+        assert_eq!(engines.len(), preset::PRESETS.len());
+        for (id, engine) in &engines {
+            let env = engine.config().environment();
+            let bound = env.get("OPENAI_API_KEY").map(String::as_str)
+                == Some("OCTOG_PROVIDER_TEST_156_KEY")
+                && env.get("OPENAI_BASE_URL").map(String::as_str)
+                    == Some("OCTOG_PROVIDER_TEST_156_URL");
+            assert_eq!(bound, id == "acp:codex", "{id}");
+            // No binding ever names the other bridge's destinations.
+            assert!(!env.contains_key("ANTHROPIC_API_KEY"), "{id}");
+        }
+        // Without a declaration every child engine stays unbound, exactly as before.
+        let engines = child_engines(
+            &Config::new(dir.path()),
+            Arc::new(DenyAllTools) as Arc<dyn PermissionHandler>,
+            Arc::new(NoLedger) as Arc<dyn ToolOperationLedger>,
+        );
+        assert!(
+            engines
+                .iter()
+                .all(|(_, engine)| engine.config().environment().is_empty())
+        );
+    }
 
     #[test]
     fn cache_discovery_rejects_an_unsafe_manifest_even_beside_a_valid_pin() {

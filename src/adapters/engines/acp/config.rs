@@ -951,6 +951,9 @@ impl AcpEngineConfig {
                     "model_provider = \"octog\"\n[model_providers.octog]\nname = \"octog gateway\"\nbase_url = \"{url}\"\nrequires_openai_auth = true\n"
                 ));
                 std::fs::write(&config, text).map_err(|_| isolation_error())?;
+                // The endpoint reaches the bridge through the isolated config only. The
+                // child environment never carries the resolved URL (octog/octog#156 v2, E-06).
+                continue;
             }
             command.env(child_name, value);
         }
@@ -1288,7 +1291,8 @@ mod tests {
         );
         assert_eq!(
             env_of(&command, "OPENAI_BASE_URL"),
-            Some(PathBuf::from("http://127.0.0.1:3425/v1"))
+            None,
+            "the resolved endpoint is delivered through the isolated config only (octog/octog#156 v2, E-06)"
         );
     }
 

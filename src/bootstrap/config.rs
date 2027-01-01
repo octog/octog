@@ -71,6 +71,34 @@ pub const ENV_SERVICE_SHUTDOWN_TIMEOUT_MS: &str = "OCTOG_SERVICE_SHUTDOWN_TIMEOU
 /// evolution settings.
 pub const ENV_SIGNAL_SOURCES_FILE: &str = "OCTOG_SIGNAL_SOURCES_FILE";
 
+/// Prefix every child provider host variable must carry (octog/octog#156 v2).
+pub const CHILD_PROVIDER_HOST_PREFIX: &str = "OCTOG_PROVIDER_";
+
+/// One declared child provider binding (octog/octog#156 v2, RFC 0006 §2.6 item 4 amendment).
+/// Holds host environment variable NAMES only; the key value is never read into this struct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildProviderBinding {
+    /// Engine id of the built-in preset, e.g. `acp:codex`.
+    pub engine_id: &'static str,
+    /// Child destination name of the API key, e.g. `OPENAI_API_KEY`.
+    pub key_target: &'static str,
+    /// Host variable name that carries the API key (must be `OCTOG_PROVIDER_*`).
+    pub key_host_name: String,
+    /// Child destination name of the base URL, e.g. `OPENAI_BASE_URL`.
+    pub url_target: &'static str,
+    /// Host variable name that carries the base URL (must be `OCTOG_PROVIDER_*`).
+    pub url_host_name: String,
+}
+
+/// The built-in presets a provider binding may name, with the child destination each one
+/// admits (mirrors `AcpPreset::run_key` and the `isolate()` allowlist in the ACP adapter;
+/// `bootstrap/config.rs` may not reference `adapters/`, and the cross-check lives in the
+/// composition root tests).
+const CHILD_PROVIDER_PRESETS: [(&str, &str, &str); 2] = [
+    ("acp:codex", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
+    ("acp:claude-code", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
+];
+
 /// Strict shape of every configuration surface in the unified settings file.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -178,6 +206,14 @@ struct AgentDefaultsFile {
     agent_dir: Option<String>,
     #[serde(default)]
     workspace_plugin_paths: Option<Vec<String>>,
+    #[serde(default)]
+    worker_provider_codex_api_key_env: Option<String>,
+    #[serde(default)]
+    worker_provider_codex_base_url_env: Option<String>,
+    #[serde(default)]
+    worker_provider_claude_code_api_key_env: Option<String>,
+    #[serde(default)]
+    worker_provider_claude_code_base_url_env: Option<String>,
     #[serde(default, deserialize_with = "declared_grant_field")]
     standing_authorization_purpose: Option<Option<String>>,
     #[serde(default, deserialize_with = "declared_grant_field")]
@@ -305,6 +341,15 @@ pub fn standing_authorization_from_yaml(
     Ok(standing_authorization_from_settings(settings.agent_defaults)?.map(|grant| grant.settings))
 }
 
+/// Parses the strict `agent_defaults.worker_provider_*` binding fields, validating every
+/// declared host variable through `lookup`. The resolved values are validated and dropped.
+pub(super) fn child_provider_bindings_from_yaml(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<ChildProviderBinding>, ConfigError> {
+    child_provider_bindings_from_settings(parse_settings(input)?.agent_defaults, lookup)
+}
+
 fn agent_dir_from_settings(
     defaults: Option<AgentDefaultsFile>,
 ) -> Result<Option<PathBuf>, ConfigError> {
@@ -336,6 +381,159 @@ fn agent_defaults_from_settings(
         ));
     }
     Ok(paths.into_iter().map(PathBuf::from).collect())
+}
+
+fn child_provider_bindings_from_settings(
+    defaults: Option<AgentDefaultsFile>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<ChildProviderBinding>, ConfigError> {
+    let Some(defaults) = defaults else {
+        return Ok(Vec::new());
+    };
+    let declared = [
+        (
+            CHILD_PROVIDER_PRESETS[0],
+            (
+                "worker_provider_codex_api_key_env",
+                defaults.worker_provider_codex_api_key_env,
+                "worker_provider_codex_base_url_env",
+                defaults.worker_provider_codex_base_url_env,
+            ),
+        ),
+        (
+            CHILD_PROVIDER_PRESETS[1],
+            (
+                "worker_provider_claude_code_api_key_env",
+                defaults.worker_provider_claude_code_api_key_env,
+                "worker_provider_claude_code_base_url_env",
+                defaults.worker_provider_claude_code_base_url_env,
+            ),
+        ),
+    ];
+    let mut bindings = Vec::new();
+    for ((engine_id, key_target, url_target), (key_field, key, url_field, url)) in declared {
+        match (key, url) {
+            (None, None) => {}
+            (Some(_), None) => {
+                return Err(agent_defaults_error(
+                    key_field,
+                    "must be declared together with its paired provider_env field",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(agent_defaults_error(
+                    url_field,
+                    "must be declared together with its paired provider_env field",
+                ));
+            }
+            (Some(key), Some(url)) => {
+                check_host_name(key_field, &key)?;
+                check_host_name(url_field, &url)?;
+                check_host_value(key_field, &key, &lookup)?;
+                check_provider_url(url_field, &url, &lookup)?;
+                bindings.push(ChildProviderBinding {
+                    engine_id,
+                    key_target,
+                    key_host_name: key,
+                    url_target,
+                    url_host_name: url,
+                });
+            }
+        }
+    }
+    Ok(bindings)
+}
+
+fn check_host_name(field: &'static str, name: &str) -> Result<(), ConfigError> {
+    let valid = name
+        .strip_prefix(CHILD_PROVIDER_HOST_PREFIX)
+        .is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(agent_defaults_error(
+            field,
+            "must name an OCTOG_PROVIDER_* host variable",
+        ))
+    }
+}
+
+fn check_host_value(
+    field: &'static str,
+    name: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<(), ConfigError> {
+    match lookup(name) {
+        Some(value) if !value.trim().is_empty() => Ok(()),
+        _ => Err(agent_defaults_error(
+            field,
+            "references a host variable that is unset or empty",
+        )),
+    }
+}
+
+fn check_provider_url(
+    field: &'static str,
+    name: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<(), ConfigError> {
+    let Some(url) = lookup(name) else {
+        return Err(agent_defaults_error(
+            field,
+            "references a host variable that is unset or empty",
+        ));
+    };
+    if url.trim().is_empty() {
+        return Err(agent_defaults_error(
+            field,
+            "references a host variable that is unset or empty",
+        ));
+    }
+    let (scheme, rest) = url
+        .strip_prefix("https://")
+        .map(|rest| ("https", rest))
+        .or_else(|| url.strip_prefix("http://").map(|rest| ("http", rest)))
+        .ok_or_else(|| {
+            agent_defaults_error(field, "must be an absolute http(s) URL with a host")
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
+    if host.is_empty() {
+        return Err(agent_defaults_error(
+            field,
+            "must be an absolute http(s) URL with a host",
+        ));
+    }
+    if authority.contains('@') {
+        return Err(agent_defaults_error(field, "must not carry userinfo"));
+    }
+    if url.contains('?') {
+        return Err(agent_defaults_error(
+            field,
+            "must not carry a query or fragment",
+        ));
+    }
+    if url.contains('#') {
+        return Err(agent_defaults_error(
+            field,
+            "must not carry a query or fragment",
+        ));
+    }
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    if scheme == "http" && !loopback {
+        return Err(agent_defaults_error(
+            field,
+            "must be https unless the host is a literal loopback",
+        ));
+    }
+    Ok(())
 }
 
 fn standing_authorization_from_settings(
@@ -595,6 +793,7 @@ pub struct Config {
     workspace_plugin_paths: Vec<PathBuf>,
     agent_dir: Option<PathBuf>,
     standing_authorization: Option<ValidatedStandingAuthorization>,
+    child_provider_bindings: Vec<ChildProviderBinding>,
 }
 
 /// Plain settings of one `signal_sources` sequence entry; concrete adapters are built only by the
@@ -746,6 +945,7 @@ impl Config {
             workspace_plugin_paths: Vec::new(),
             agent_dir: None,
             standing_authorization: None,
+            child_provider_bindings: Vec::new(),
         }
     }
 
@@ -781,6 +981,7 @@ impl Config {
         self.agent_dir = agent_dir_from_yaml(input)?;
         self.standing_authorization =
             standing_authorization_from_settings(parse_settings(input)?.agent_defaults)?;
+        self.child_provider_bindings = child_provider_bindings_from_yaml(input, host_variable)?;
         self.signal_sources = signal_sources_from_yaml(input)?;
         self.notification_policy = notification_policy_from_yaml(input)?;
         self.resolve_evolution_paths()?;
@@ -868,6 +1069,7 @@ impl Config {
         let standing_authorization = loaded.standing_authorization;
         let signal_sources = loaded.signal_sources;
         let notification_policy = loaded.notification_policy;
+        let child_provider_bindings = loaded.child_provider_bindings;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
         let task = std::env::var(ENV_ENGINE_TASK).ok();
         let fallback_chat = std::env::var(ENV_ENGINE_FALLBACK_CHAT).ok();
@@ -943,6 +1145,7 @@ impl Config {
             workspace_plugin_paths,
             agent_dir,
             standing_authorization,
+            child_provider_bindings,
         };
         config.resolve_evolution_paths()?;
         Ok(config)
@@ -972,6 +1175,25 @@ impl Config {
         self.standing_authorization
             .as_ref()
             .map(|grant| &grant.settings)
+    }
+
+    /// Child provider bindings declared under `agent_defaults.worker_provider_*`
+    /// (octog/octog#156 v2). Empty when none is declared: child engines then receive no
+    /// provider credential, exactly as before.
+    pub fn child_provider_bindings(&self) -> &[ChildProviderBinding] {
+        &self.child_provider_bindings
+    }
+
+    /// Declares child provider bindings from the strict settings document, resolving every
+    /// declared host variable through `lookup`. The test seam of `with_signal_sources_yaml`
+    /// for the `worker_provider_*` fields; production reads the process environment.
+    pub fn with_child_provider_bindings_yaml(
+        mut self,
+        input: &str,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        self.child_provider_bindings = child_provider_bindings_from_yaml(input, lookup)?;
+        Ok(self)
     }
 
     /// Grant validated before storage is opened, ready for orchestration.
@@ -1333,6 +1555,12 @@ struct LoadedSettingsFile {
     workspace_plugin_paths: Vec<PathBuf>,
     agent_dir: Option<PathBuf>,
     standing_authorization: Option<ValidatedStandingAuthorization>,
+    child_provider_bindings: Vec<ChildProviderBinding>,
+}
+
+/// Resolves a host variable for the production settings loader.
+fn host_variable(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, ConfigError> {
@@ -1344,6 +1572,7 @@ fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, Config
             workspace_plugin_paths: Vec::new(),
             agent_dir: None,
             standing_authorization: None,
+            child_provider_bindings: Vec::new(),
         });
     };
     let bytes = std::fs::read(path).map_err(|_| ConfigError::InvalidSignalSourceFile {
@@ -1364,6 +1593,8 @@ fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, Config
     let agent_dir = agent_dir_from_settings(settings.agent_defaults.clone())?;
     let standing_authorization =
         standing_authorization_from_settings(settings.agent_defaults.clone())?;
+    let child_provider_bindings =
+        child_provider_bindings_from_settings(settings.agent_defaults, host_variable)?;
     let notification_policy = notification_policy_settings(settings.notification_policy)?;
     Ok(LoadedSettingsFile {
         signal_sources: sources,
@@ -1372,6 +1603,7 @@ fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, Config
         workspace_plugin_paths,
         agent_dir,
         standing_authorization,
+        child_provider_bindings,
     })
 }
 
@@ -1822,6 +2054,277 @@ mod yaml_config_tests {
         }
         let invalid_tag = "agent_defaults:\n  standing_authorization_purpose: !!null review\n  standing_authorization_tools: [sys_read_inbox]\n  standing_authorization_ttl_secs: 60\n";
         assert!(standing_authorization_from_yaml(invalid_tag).is_err());
+    }
+
+    /// E-15 at unit level: the error names the field and category only.
+    fn assert_invalid(
+        result: Result<Vec<ChildProviderBinding>, ConfigError>,
+        field: &str,
+        reason: &str,
+        secrets: &[&str],
+    ) {
+        let error = result.expect_err(field);
+        let text = error.to_string();
+        assert!(
+            matches!(
+                &error,
+                ConfigError::InvalidAgentDefaults { field: actual, reason: actual_reason }
+                    if *actual == field && *actual_reason == reason
+            ),
+            "{text}"
+        );
+        for secret in secrets {
+            assert!(!text.contains(secret), "{text} must not contain {secret:?}");
+        }
+    }
+
+    fn provider_yaml(key: &str, url: &str) -> String {
+        format!(
+            "agent_defaults:\n  worker_provider_codex_api_key_env: {key}\n  worker_provider_codex_base_url_env: {url}\n"
+        )
+    }
+
+    fn provider_lookup(name: &str) -> Option<String> {
+        match name {
+            "OCTOG_PROVIDER_CODEX_KEY" => Some("sk-SECRET-KEY-VALUE".to_string()),
+            "OCTOG_PROVIDER_CODEX_URL" => Some("https://SECRET-HOST.example/v1".to_string()),
+            "OCTOG_PROVIDER_EMPTY" => Some("   ".to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn provider_binding_is_undeclared_by_default_and_resolves_both_presets() {
+        let lookup: fn(&str) -> Option<String> = provider_lookup;
+        assert!(
+            child_provider_bindings_from_yaml("agent_defaults: {}\n", lookup)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            child_provider_bindings_from_yaml("signal_sources: []\n", lookup)
+                .unwrap()
+                .is_empty()
+        );
+        let yaml = provider_yaml("OCTOG_PROVIDER_CODEX_KEY", "OCTOG_PROVIDER_CODEX_URL");
+        let bindings = child_provider_bindings_from_yaml(&yaml, lookup).unwrap();
+        assert_eq!(
+            bindings,
+            vec![ChildProviderBinding {
+                engine_id: "acp:codex",
+                key_target: "OPENAI_API_KEY",
+                key_host_name: "OCTOG_PROVIDER_CODEX_KEY".to_string(),
+                url_target: "OPENAI_BASE_URL",
+                url_host_name: "OCTOG_PROVIDER_CODEX_URL".to_string(),
+            }]
+        );
+        let yaml = "agent_defaults:\n  worker_provider_claude_code_api_key_env: OCTOG_PROVIDER_CODEX_KEY\n  worker_provider_claude_code_base_url_env: OCTOG_PROVIDER_CODEX_URL\n";
+        let bindings = child_provider_bindings_from_yaml(yaml, lookup).unwrap();
+        assert_eq!(bindings[0].engine_id, "acp:claude-code");
+        assert_eq!(bindings[0].key_target, "ANTHROPIC_API_KEY");
+        assert_eq!(bindings[0].url_target, "ANTHROPIC_BASE_URL");
+        // The Config surface exposes the same bindings without any resolved value.
+        let config = Config::new("unused");
+        assert!(config.child_provider_bindings().is_empty());
+    }
+
+    #[test]
+    fn provider_binding_rejects_every_non_namespaced_or_unresolvable_name() {
+        let lookup: fn(&str) -> Option<String> = provider_lookup;
+        let valid_url = "OCTOG_PROVIDER_CODEX_URL";
+        // E-13: names outside the OCTOG_PROVIDER_* namespace are refused.
+        for name in [
+            "AWS_SECRET_ACCESS_KEY",
+            "OPENAI_API_KEY",
+            "OCTOG_PROVIDER_",
+            "octog_provider_key",
+            "OCTOG_PROVIDER_KEY-VALUE",
+        ] {
+            let yaml = provider_yaml(name, valid_url);
+            assert_invalid(
+                child_provider_bindings_from_yaml(&yaml, lookup),
+                "worker_provider_codex_api_key_env",
+                "must name an OCTOG_PROVIDER_* host variable",
+                &[],
+            );
+        }
+        let yaml = provider_yaml("OCTOG_PROVIDER_CODEX_KEY", "OCTOG_PROVIDER_URL");
+        assert_invalid(
+            child_provider_bindings_from_yaml(&yaml, lookup),
+            "worker_provider_codex_base_url_env",
+            "references a host variable that is unset or empty",
+            &[],
+        );
+        // E-13: an explicitly empty declaration is refused, not treated as undeclared.
+        let yaml = provider_yaml("''", valid_url);
+        assert_invalid(
+            child_provider_bindings_from_yaml(&yaml, lookup),
+            "worker_provider_codex_api_key_env",
+            "must name an OCTOG_PROVIDER_* host variable",
+            &[],
+        );
+        // E-03: a declared name that is unset or empty on the host is refused.
+        for (key, url, field) in [
+            (
+                "OCTOG_PROVIDER_UNSET",
+                valid_url,
+                "worker_provider_codex_api_key_env",
+            ),
+            (
+                "OCTOG_PROVIDER_EMPTY",
+                valid_url,
+                "worker_provider_codex_api_key_env",
+            ),
+            (
+                "OCTOG_PROVIDER_CODEX_KEY",
+                "OCTOG_PROVIDER_UNSET",
+                "worker_provider_codex_base_url_env",
+            ),
+            (
+                "OCTOG_PROVIDER_CODEX_KEY",
+                "OCTOG_PROVIDER_EMPTY",
+                "worker_provider_codex_base_url_env",
+            ),
+        ] {
+            let yaml = provider_yaml(key, url);
+            assert_invalid(
+                child_provider_bindings_from_yaml(&yaml, lookup),
+                field,
+                "references a host variable that is unset or empty",
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn provider_binding_requires_the_pair() {
+        let lookup: fn(&str) -> Option<String> = provider_lookup;
+        for (yaml, field) in [
+            (
+                "agent_defaults:\n  worker_provider_codex_api_key_env: OCTOG_PROVIDER_CODEX_KEY\n",
+                "worker_provider_codex_api_key_env",
+            ),
+            (
+                "agent_defaults:\n  worker_provider_codex_base_url_env: OCTOG_PROVIDER_CODEX_URL\n",
+                "worker_provider_codex_base_url_env",
+            ),
+            (
+                "agent_defaults:\n  worker_provider_claude_code_api_key_env: OCTOG_PROVIDER_CODEX_KEY\n",
+                "worker_provider_claude_code_api_key_env",
+            ),
+            (
+                "agent_defaults:\n  worker_provider_claude_code_base_url_env: OCTOG_PROVIDER_CODEX_URL\n",
+                "worker_provider_claude_code_base_url_env",
+            ),
+        ] {
+            assert_invalid(
+                child_provider_bindings_from_yaml(yaml, lookup),
+                field,
+                "must be declared together with its paired provider_env field",
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn provider_binding_validates_the_resolved_url_and_drops_it() {
+        let key = "OCTOG_PROVIDER_CODEX_KEY";
+        // E-14: literal loopback over http and any https host are accepted.
+        for url in [
+            "http://127.0.0.1:3425/v1",
+            "http://localhost:3425/v1",
+            "http://[::1]:3425/v1",
+            "https://example.com/v1",
+        ] {
+            let yaml = provider_yaml(key, "OCTOG_PROVIDER_URL");
+            let lookup = |name: &str| match name {
+                "OCTOG_PROVIDER_URL" => Some(url.to_string()),
+                other => provider_lookup(other),
+            };
+            let bindings = child_provider_bindings_from_yaml(&yaml, lookup).unwrap();
+            assert_eq!(bindings[0].url_host_name, "OCTOG_PROVIDER_URL");
+            let debug = format!("{bindings:?}");
+            assert!(!debug.contains(url), "{debug} must not carry the URL");
+        }
+        // E-03 / E-15: every refused URL shape names the field and category only.
+        for (url, reason) in [
+            (
+                "api.example.com/v1",
+                "must be an absolute http(s) URL with a host",
+            ),
+            (
+                "file:///tmp/x",
+                "must be an absolute http(s) URL with a host",
+            ),
+            ("https://", "must be an absolute http(s) URL with a host"),
+            (
+                "https://user:pw@SECRET-HOST.example/v1",
+                "must not carry userinfo",
+            ),
+            (
+                "https://SECRET-HOST.example/v1?api_key=SECRET-QUERY",
+                "must not carry a query or fragment",
+            ),
+            (
+                "https://SECRET-HOST.example/v1#SECRET-FRAGMENT",
+                "must not carry a query or fragment",
+            ),
+            (
+                "http://SECRET-HOST.example/v1",
+                "must be https unless the host is a literal loopback",
+            ),
+            (
+                "http://localhost.example.com/v1",
+                "must be https unless the host is a literal loopback",
+            ),
+        ] {
+            let yaml = provider_yaml(key, "OCTOG_PROVIDER_URL");
+            let lookup = |name: &str| match name {
+                "OCTOG_PROVIDER_URL" => Some(url.to_string()),
+                other => provider_lookup(other),
+            };
+            assert_invalid(
+                child_provider_bindings_from_yaml(&yaml, lookup),
+                "worker_provider_codex_base_url_env",
+                reason,
+                &["SECRET"],
+            );
+        }
+        // The key value never reaches the error text either.
+        let yaml = provider_yaml("https://SECRET-HOST.example/v1", "OCTOG_PROVIDER_CODEX_URL");
+        assert_invalid(
+            child_provider_bindings_from_yaml(&yaml, provider_lookup),
+            "worker_provider_codex_api_key_env",
+            "must name an OCTOG_PROVIDER_* host variable",
+            &["sk-SECRET-KEY-VALUE", "SECRET-HOST"],
+        );
+    }
+
+    #[test]
+    fn provider_binding_validates_both_bridges_globally() {
+        let lookup: fn(&str) -> Option<String> = provider_lookup;
+        // A valid codex binding does not hide an invalid claude-code one.
+        let yaml = "agent_defaults:\n  worker_provider_codex_api_key_env: OCTOG_PROVIDER_CODEX_KEY\n  worker_provider_codex_base_url_env: OCTOG_PROVIDER_CODEX_URL\n  worker_provider_claude_code_api_key_env: AWS_SECRET_ACCESS_KEY\n  worker_provider_claude_code_base_url_env: OCTOG_PROVIDER_CODEX_URL\n";
+        assert_invalid(
+            child_provider_bindings_from_yaml(yaml, lookup),
+            "worker_provider_claude_code_api_key_env",
+            "must name an OCTOG_PROVIDER_* host variable",
+            &[],
+        );
+        // The Config surface refuses a binding whose host variables are not resolvable.
+        let config = Config::new("unused")
+            .with_child_provider_bindings_yaml(
+                "agent_defaults:\n  worker_provider_codex_api_key_env: OCTOG_PROVIDER_HOST_UNSET\n  worker_provider_codex_base_url_env: OCTOG_PROVIDER_HOST_UNSET\n",
+                |_| None,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            config,
+            ConfigError::InvalidAgentDefaults {
+                field: "worker_provider_codex_api_key_env",
+                reason: "references a host variable that is unset or empty"
+            }
+        ));
     }
 
     #[test]

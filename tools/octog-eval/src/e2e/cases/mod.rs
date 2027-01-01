@@ -7,6 +7,7 @@
 //! A case fails by returning an [`E2eError`] whose message names the assertion that did not
 //! hold and whose detail carries the observed exit status, output, file or process state.
 
+pub mod child_provider;
 pub mod run_path;
 pub mod service;
 

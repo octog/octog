@@ -444,3 +444,21 @@ Gate 0 在仓库外以真实两桥执行（`claude-agent-acp@0.117.1`、`codex-a
 ## 2026-12-25
 
 - 将内置 worker 名册与 `examples/polly` 样例收窄为 `claude_code` 与 `codex`，移除五个条件别名及对应 worker 目录。
+
+## 2027-01-01：子会话提供方绑定（[octog/octog#156](https://github.com/octog/octog/issues/156)）
+
+- **引用**：落实 §2.6 第 4 条"隔离后 `base_url` 与凭据均须由 octog 显式白名单注入"，适用于生产子会话。
+  本修订仅是 §2.6 下的配置面变更，不修订 `PROJECT_SPEC`。
+- **键**：`agent_defaults` 下新增四个设置文件键：`worker_provider_codex_api_key_env`、
+  `worker_provider_codex_base_url_env`、`worker_provider_claude_code_api_key_env` 与
+  `worker_provider_claude_code_base_url_env`。每个值都是 `OCTOG_PROVIDER_*` 命名空间下的宿主变量名。目标由
+  preset 固定：`codex` → `OPENAI_API_KEY` + `OPENAI_BASE_URL`（URL 写入隔离的 `CODEX_HOME/config.toml`，
+  从不进入子进程环境）；`claude_code` → `ANTHROPIC_API_KEY` + `ANTHROPIC_BASE_URL`。绑定仅在构造子引擎时
+  应用；同一 bridge 上的所有 worker 共用；brain 路径不变，这些键永远不会到达 brain。
+- **fail-closed**：未声明 = 不注入（维持现有行为：子进程启动时不带 key 或 endpoint，要求认证的 bridge
+  拒绝会话）。已声明 = 原子绑定：key 与 URL 成对、命名空间校验、宿主变量已设置且非空、URL 为带 host 的
+  绝对 `http(s)` 地址、不含 userinfo / query / fragment、除非 host 是字面 loopback 地址否则必须 `https`。
+  校验在启动时全局执行，早于任何进程启动（含 brain probe）；诊断只给出 bridge + 字段 + 失败类别。
+- **脱敏**：key 值、解析后的 URL 与生成的 `config.toml` 内容绝不进入日志、错误或证据。
+- **决策记录**（cross-debate 2027-01-01，三方、三轮）：D3 定为本 RFC 的修订（既非新 RFC，也非仅改配置）；
+  Q1 定为仅子会话，brain 作用域键记为后续项；Q3 缓解措施即上述命名空间要求、URL 加固与脱敏。

@@ -10,7 +10,7 @@
 | 配置面 | 入口 | 说明 |
 | --- | --- | --- |
 | 主服务环境变量 | `OCTOG_*` | 由 `src/bootstrap/config.rs` 的 `Config::from_env` 加载 |
-| Signal / Notification Policy / Evolution | `OCTOG_SIGNAL_SOURCES_FILE` 指向的 YAML | 按单个严格 YAML 文档解析；未知键、缺失键或类型错误在启动前拒绝 |
+| Signal / Notification Policy / Evolution / agent defaults | `OCTOG_SIGNAL_SOURCES_FILE` 指向的 YAML | 按单个严格 YAML 文档解析；未知键、缺失键或类型错误在启动前拒绝 |
 | Supervisor | `octog-supervisor run|anchor --config <file>` | 一份严格 YAML 文档：顶层为 `supervisor` 映射，可选 `probe` 子映射；不提供 TOML 兼容层 |
 
 示例模板见 [config/octog.example.env](../config/octog.example.env)。仓库不提供完整生产配置；
@@ -99,6 +99,42 @@
 
 完整字段、默认值、失败语义和审计边界见
 [docs/rfcs/0268-phase21-controlled-evolution.md](rfcs/0268-phase21-controlled-evolution.md)。
+
+### `agent_defaults`
+
+`agent_defaults` 配置声明式 agent 及其派生的子会话。已有键为 `agent_dir`、`workspace_plugin_paths`、
+`standing_authorization_purpose`、`standing_authorization_engine_ids` 和 `standing_authorization_quota`；
+下列四个 `worker_provider_*` 键把模型提供方绑定到子会话 bridge
+（[octog/octog#156](https://github.com/octog/octog/issues/156)，RFC 0006 §2.6 第 4 条修订）。
+
+| 字段 | 语义 |
+| --- | --- |
+| `worker_provider_codex_api_key_env` | 存放 `acp:codex` bridge worker API key 的宿主变量名 |
+| `worker_provider_codex_base_url_env` | 存放 `acp:codex` bridge worker base URL 的宿主变量名 |
+| `worker_provider_claude_code_api_key_env` | 存放 `acp:claude-code` bridge worker API key 的宿主变量名 |
+| `worker_provider_claude_code_base_url_env` | 存放 `acp:claude-code` bridge worker base URL 的宿主变量名 |
+
+```yaml
+agent_defaults:
+  worker_provider_codex_api_key_env: OCTOG_PROVIDER_CODEX_KEY
+  worker_provider_codex_base_url_env: OCTOG_PROVIDER_CODEX_URL
+```
+
+每个值都是宿主环境变量的**名称**，绝不是 key 或 URL 本身。
+
+- **作用域**：仅限子会话。brain 会话保留自己的提供方路径；这些键永远不会到达 brain。绑定按 bridge
+  生效：同一 bridge 上的所有 worker 共用同一绑定。plugin harness 不在覆盖范围内。
+- **目标映射**由 octog 固定、不可配置：`codex` → `OPENAI_API_KEY` + `OPENAI_BASE_URL`
+  （URL 写入隔离的 `CODEX_HOME/config.toml`，从不写入子进程环境）；`claude_code` → `ANTHROPIC_API_KEY` +
+  `ANTHROPIC_BASE_URL`。目标白名单不变。
+- **fail-closed 校验**：已声明的绑定必须在启动时解析成功，且早于任何 bridge 进程启动（含 brain
+  probe）。key 与 URL 必须成对声明；每个名称必须位于 `OCTOG_PROVIDER_*` 命名空间；被引用的宿主变量
+  必须已设置且非空；URL 必须是带 host 的绝对 `http(s)` 地址，不含 userinfo、query 或 fragment，且除非
+  host 是字面 loopback 地址（`127.0.0.1`、`localhost`、`[::1]`），否则必须是 `https`。启动失败时返回
+  指明 bridge 与字段的配置错误；错误信息绝不包含 key 或解析后的 URL。
+- **未声明**保持现有行为：子进程启动时不带 key 或 endpoint，要求认证的 bridge 会拒绝会话。这是
+  #156 之前的行为，不是启动错误。
+- **授权独立**：提供方可解析不等于授予派发授权。派发子会话仍需要 `purpose: implement` 的常设授权。
 
 ## Supervisor 配置
 

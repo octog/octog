@@ -534,3 +534,27 @@ The following are intentionally out of scope and need a separate RFC before impl
 
 - Narrowed the built-in worker roster and the `examples/polly` fixture to `claude_code` and `codex`. The five
   conditional aliases and worker directories were removed.
+
+## 2027-01-01: child provider binding ([octog/octog#156](https://github.com/octog/octog/issues/156))
+
+- **Reference**: implements §2.6 item 4's "after isolation, `base_url` and credentials must be injected
+  explicitly by octog through an allowlist" for production child sessions. The change is configuration-only under
+  §2.6; `PROJECT_SPEC` is not revised.
+- **Keys**: four settings-file keys under `agent_defaults`: `worker_provider_codex_api_key_env`,
+  `worker_provider_codex_base_url_env`, `worker_provider_claude_code_api_key_env` and
+  `worker_provider_claude_code_base_url_env`. Each value names a host variable in the `OCTOG_PROVIDER_*`
+  namespace.
+  Destinations are fixed per preset: `codex` → `OPENAI_API_KEY` + `OPENAI_BASE_URL` (the URL is written into the
+  isolated `CODEX_HOME/config.toml`, never the child environment); `claude_code` → `ANTHROPIC_API_KEY` +
+  `ANTHROPIC_BASE_URL`. The binding is applied only when the child engine is constructed; every worker on a bridge
+  shares it; the brain path is unchanged and these keys never reach the brain.
+- **Fail-closed**: undeclared = absent (today's behaviour: the child starts without key or endpoint and an
+  authenticating bridge refuses the session). Declared = atomic: key and URL together, namespace-checked, host
+  variable set and non-empty, URL absolute `http(s)` with a host, no userinfo / query / fragment, `https` unless
+  the host is a literal loopback address. Validation runs globally at startup, before any process is spawned
+  (brain probe included); diagnostics name only bridge + field + failure category.
+- **Redaction**: the key value, the resolved URL and the generated `config.toml` contents never enter logs,
+  errors or evidence.
+- **Decision record** (cross-debate 2027-01-01, three parties, three rounds): D3 settled as an amendment to this
+  RFC (neither a new RFC nor config-only); Q1 child-only, with brain-scoped keys recorded as a named follow-up;
+  Q3 mitigations are the namespace requirement, URL hardening and redaction above.

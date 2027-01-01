@@ -154,6 +154,7 @@ pub fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     cases::service::register(&mut cases);
     cases::run_path::register(&mut cases);
+    cases::child_provider::register(&mut cases);
     cases
 }
 

@@ -12,7 +12,7 @@ semantics follow [PROJECT_SPEC.md](PROJECT_SPEC.md), and production HTTP behavio
 | Surface | Entry point | Notes |
 | --- | --- | --- |
 | Main service environment variables | `OCTOG_*` | Loaded by `Config::from_env` in `src/bootstrap/config.rs` |
-| Signal / Notification Policy / Evolution | YAML file pointed to by `OCTOG_SIGNAL_SOURCES_FILE` | Parsed as one strict YAML document; unknown keys, missing keys, or type errors are rejected before startup |
+| Signal / Notification Policy / Evolution / agent defaults | YAML file pointed to by `OCTOG_SIGNAL_SOURCES_FILE` | Parsed as one strict YAML document; unknown keys, missing keys, or type errors are rejected before startup |
 | Supervisor | `octog-supervisor run|anchor --config <file>` | One strict YAML document with a top-level `supervisor` mapping and optional `probe` sub-mapping; no TOML compatibility layer |
 
 See [config/octog.example.env](../config/octog.example.env) for a template. The repository ships no
@@ -116,6 +116,44 @@ RFC 0268. Key runtime rules:
 
 See [docs/rfcs/0268-phase21-controlled-evolution.en.md](rfcs/0268-phase21-controlled-evolution.en.md) for
 full fields, defaults, failure semantics, and audit boundaries.
+
+### `agent_defaults`
+
+`agent_defaults` configures declarative agents and the child sessions they spawn. The existing keys are
+`agent_dir`, `workspace_plugin_paths`, `standing_authorization_purpose`, `standing_authorization_engine_ids` and
+`standing_authorization_quota`; the four `worker_provider_*` keys below bind a model provider to a child-session
+bridge ([octog/octog#156](https://github.com/octog/octog/issues/156), RFC 0006 §2.6 item 4 amendment).
+
+| Field | Semantics |
+| --- | --- |
+| `worker_provider_codex_api_key_env` | Name of the host variable holding the API key for workers on the `acp:codex` bridge |
+| `worker_provider_codex_base_url_env` | Name of the host variable holding the base URL for workers on the `acp:codex` bridge |
+| `worker_provider_claude_code_api_key_env` | Name of the host variable holding the API key for workers on the `acp:claude-code` bridge |
+| `worker_provider_claude_code_base_url_env` | Name of the host variable holding the base URL for workers on the `acp:claude-code` bridge |
+
+```yaml
+agent_defaults:
+  worker_provider_codex_api_key_env: OCTOG_PROVIDER_CODEX_KEY
+  worker_provider_codex_base_url_env: OCTOG_PROVIDER_CODEX_URL
+```
+
+Each value is the **name** of a host environment variable, never the key or the URL itself.
+
+- **Scope**: child sessions only. The brain session keeps its own provider path; these keys never reach the
+  brain. The binding is per bridge: every worker on the same bridge shares it. Plugin harnesses are not covered.
+- **Destination mapping** is fixed by octog and not configurable: `codex` → `OPENAI_API_KEY` + `OPENAI_BASE_URL`
+  (the URL is written into the isolated `CODEX_HOME/config.toml`, never into the child environment);
+  `claude_code` → `ANTHROPIC_API_KEY` + `ANTHROPIC_BASE_URL`. The destination allowlist is unchanged.
+- **Fail-closed validation**: a declared binding must resolve at startup, before any bridge process is launched
+  (brain probe included). The key and the URL must be declared together; each name must be in the
+  `OCTOG_PROVIDER_*` namespace; the referenced host variable must be set and non-empty; the URL must be absolute
+  `http(s)` with a host, carry no userinfo, query or fragment, and be `https` unless the host is a literal
+  loopback address (`127.0.0.1`, `localhost`, `[::1]`). Startup fails with a configuration error that names
+  the bridge and the field; the error never includes the key or the resolved URL.
+- **Undeclared** keeps today's behaviour: the child is launched without a key or endpoint, and a bridge that
+  requires authentication refuses the session. This is the pre-#156 behaviour, not a startup error.
+- **Authorization is separate**: a resolvable provider does not grant dispatch authorization. A standing
+  authorization with `purpose: implement` is still required for child dispatch.
 
 ## Supervisor configuration
 
