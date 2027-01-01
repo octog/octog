@@ -8,7 +8,9 @@
 //! binds the reviewer's result to `(snapshot_id, commit_sha, diff_digest, reviewer_engine_id,
 //! vendor)` and refuses a result that does not match the snapshot, and (4) applies the
 //! verdict only while the implementer's worktree still equals the snapshot. A reviewer on the
-//! same model vendor as the implementer needs an explicit operator release (C-15).
+//! same model vendor as the implementer needs an explicit operator release (C-15), and that
+//! release names the one result it releases (octog/octog#165 D4). An undeclared vendor on
+//! either side is refused, never treated as a different vendor.
 
 use std::sync::Arc;
 
@@ -18,16 +20,86 @@ use crate::contracts::orchestration::{
 };
 
 /// Coordinates snapshots, results and the vendor rule.
-pub struct ReviewCoordinator<S, R> {
+pub struct ReviewCoordinator<S: ?Sized, R: ?Sized> {
     snapshots: Arc<S>,
     results: Arc<R>,
 }
 
-impl<S, R> ReviewCoordinator<S, R> {
+impl<S: ?Sized, R: ?Sized> ReviewCoordinator<S, R> {
     /// Builds a coordinator over the snapshot Port and the snapshot repository.
     pub fn new(snapshots: Arc<S>, results: Arc<R>) -> Self {
         Self { snapshots, results }
     }
+}
+
+/// The operator's release of one same-vendor review result (octog/octog#165 D4).
+///
+/// A run-level flag would release every warning of the run, so the credential names the exact
+/// result it releases: the run, the vendor, the snapshot and the digest of the verdict. It is
+/// consumed once; a second result, or the same result presented again, is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorRelease {
+    /// Run the release was issued for.
+    pub run_id: String,
+    /// Vendor both sides run on.
+    pub vendor: String,
+    /// Snapshot the released result is about.
+    pub snapshot_id: String,
+    /// Digest of the released verdict, as [`verdict_digest`] computes it.
+    pub verdict_digest: String,
+}
+
+/// SHA-256 over the canonical JSON of the fields that make one verdict unique.
+#[must_use]
+pub fn verdict_digest(
+    run_id: &str,
+    snapshot_id: &str,
+    commit_sha: &str,
+    diff_digest: &str,
+    accepted: bool,
+) -> String {
+    crate::kernel::json_digest::canonical_sha256(&serde_json::json!({
+        "run_id": run_id,
+        "snapshot_id": snapshot_id,
+        "commit_sha": commit_sha,
+        "diff_digest": diff_digest,
+        "accepted": accepted,
+    }))
+}
+
+/// Parses `run:<vendor>:<snapshot_id>:<verdict_digest>` as written on the command line.
+///
+/// Every field must be non-empty and the digest must be 64 lowercase hex characters; anything
+/// else is refused before a run starts, never silently ignored.
+pub fn parse_vendor_release(raw: &str) -> Result<VendorRelease, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 4 {
+        return Err("a vendor release is run:<vendor>:<snapshot_id>:<verdict_digest>".to_string());
+    }
+    let [run_id, vendor, snapshot_id, verdict_digest] = [parts[0], parts[1], parts[2], parts[3]];
+    for (field, value) in [
+        ("run", run_id),
+        ("vendor", vendor),
+        ("snapshot_id", snapshot_id),
+        ("verdict_digest", verdict_digest),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("vendor release field `{field}` is empty"));
+        }
+    }
+    if verdict_digest.len() != 64
+        || !verdict_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("vendor release field `verdict_digest` is not a SHA-256 digest".to_string());
+    }
+    Ok(VendorRelease {
+        run_id: run_id.to_string(),
+        vendor: vendor.to_string(),
+        snapshot_id: snapshot_id.to_string(),
+        verdict_digest: verdict_digest.to_string(),
+    })
 }
 
 /// Why a review could not be completed.
@@ -39,9 +111,12 @@ pub enum ReviewError {
     /// The result was refused by the review rules.
     #[error(transparent)]
     Refused(#[from] ReviewRefusal),
+    /// The supplied operator release does not name this result.
+    #[error("operator release does not match this review result")]
+    ReleaseMismatch,
 }
 
-impl<S, R> ReviewCoordinator<S, R>
+impl<S: ?Sized, R: ?Sized> ReviewCoordinator<S, R>
 where
     S: ReviewSnapshots,
     R: ReviewSnapshotRepository,
@@ -52,10 +127,11 @@ where
         task_id: &TaskId,
         workdir: &str,
         base: &str,
+        implementer_vendor: Option<&str>,
     ) -> Result<ReviewSnapshot, ReviewError> {
         let snapshot = self
             .snapshots
-            .snapshot(task_id, workdir, base)
+            .snapshot(task_id, workdir, base, implementer_vendor)
             .await
             .map_err(ReviewError::Storage)?;
         self.results
@@ -75,7 +151,7 @@ where
     pub async fn bind(
         &self,
         result: ReviewResult,
-        operator_release: Option<&str>,
+        release: Option<(&VendorRelease, &str)>,
     ) -> Result<(), ReviewError> {
         let snapshot = self
             .results
@@ -89,19 +165,35 @@ where
             }
             .into());
         }
-        // D7: cross-vendor review uses the model vendor. An undeclared vendor on either side
-        // is not "the same vendor" — the rule fires only when both name the same one.
-        let release = match (&snapshot.implementer_vendor, &result.reviewer_vendor) {
-            (Some(implementer), Some(reviewer)) if implementer == reviewer => {
-                let by = operator_release.ok_or_else(|| ReviewRefusal::VendorReleaseRequired {
-                    vendor: reviewer.clone(),
-                })?;
-                Some(by.to_string())
+        // D7: cross-vendor review uses the model vendor, fail-closed. An undeclared vendor on
+        // either side cannot be compared, so it is refused rather than passed as "different".
+        let vendor = named_vendor(&snapshot.implementer_vendor, "implementer")?;
+        let reviewer = named_vendor(&result.reviewer_vendor, "reviewer")?;
+        let release_by = if vendor == reviewer {
+            let (release, operator) = release.ok_or(ReviewRefusal::VendorReleaseRequired {
+                vendor: reviewer.clone(),
+            })?;
+            // The credential names this exact result: a release issued for another snapshot
+            // or another verdict releases nothing here.
+            let expected = verdict_digest(
+                &release.run_id,
+                &result.snapshot_id,
+                &result.commit_sha,
+                &result.diff_digest,
+                result.accepted,
+            );
+            if release.vendor != reviewer
+                || release.snapshot_id != result.snapshot_id
+                || release.verdict_digest != expected
+            {
+                return Err(ReviewError::ReleaseMismatch);
             }
-            _ => None,
+            Some(operator.to_string())
+        } else {
+            None
         };
         let mut result = result;
-        result.vendor_release_by = release;
+        result.vendor_release_by = release_by;
         self.results
             .bind(result)
             .await
@@ -155,4 +247,16 @@ where
         }
         Ok(result.accepted)
     }
+}
+
+/// The non-empty vendor of one side, or `VendorUnknown`.
+fn named_vendor(vendor: &Option<String>, side: &str) -> Result<String, ReviewRefusal> {
+    vendor
+        .as_deref()
+        .map(str::trim)
+        .filter(|vendor| !vendor.is_empty())
+        .map(str::to_string)
+        .ok_or(ReviewRefusal::VendorUnknown {
+            side: side.to_string(),
+        })
 }

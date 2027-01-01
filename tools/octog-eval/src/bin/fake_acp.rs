@@ -266,7 +266,7 @@ fn answer(
                     "sessionId": params.get("sessionId").cloned().unwrap_or(Value::Null),
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "done"}
+                        "content": {"type": "text", "text": prompt_reply(control)}
                     }
                 }
             }),
@@ -279,6 +279,14 @@ fn answer(
         })],
     };
     Some(responses)
+}
+
+/// The text of a prompt answer: `<control>/reply.txt` when the control directory provides
+/// one (a scripted verdict for the review acceptance rows, octog/octog#165), else `done`.
+fn prompt_reply(control: &Path) -> String {
+    std::fs::read_to_string(control.join("reply.txt"))
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|_| "done".to_string())
 }
 
 /// Starts every stdio server of the `mcpServers` array of `session/new` and performs the
@@ -412,10 +420,31 @@ fn handshake(control: PathBuf, name: String, mut child: Child) {
         (_, None) => format!("{name}: tools/list was not answered"),
     };
     relay_log(&control, &line);
+    // A scripted tool call (octog/octog#165 T6-01): when the control directory names one,
+    // this bridge calls it on the mounted server as a real bridge would, and records the
+    // answer. The call is made only on the first mounted server of the session.
+    if let Some(call) = scripted_tool_call(&control)
+        && let Some(answer) = exchange(&mut stdin, &mut stdout, 3, "tools/call", call)
+    {
+        let _ = std::fs::write(control.join("tool-answer.json"), answer.to_string());
+    }
     // Hold the pipes open; the session ends with this process.
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
+}
+
+/// The scripted tool call of a session: `<control>/tool-call.json` holds `{name, arguments}`;
+/// the file is consumed so a second session (a child) does not repeat the brain's call.
+fn scripted_tool_call(control: &Path) -> Option<Value> {
+    let path = control.join("tool-call.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let call: Value = serde_json::from_str(&raw).ok()?;
+    Some(json!({
+        "name": call.get("name")?.as_str()?,
+        "arguments": call.get("arguments").cloned().unwrap_or_else(|| json!({})),
+    }))
 }
 
 /// Sends one JSON-RPC request to the server and waits for the response with the same id.

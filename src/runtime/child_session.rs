@@ -35,7 +35,9 @@ use crate::contracts::orchestration::{
     AgentInbox, ParentWaitRepository, Purpose, StopVerdict, SubTaskRepository,
 };
 use crate::contracts::ports::{SessionOptions, SessionRole, TaskRepository};
-use crate::runtime::orchestration::{SpawnedChild, SubTaskOrchestrator, permission_mode_for};
+use crate::runtime::orchestration::{
+    SpawnedChild, SpawnedReviewer, SubTaskOrchestrator, permission_mode_for,
+};
 use crate::runtime::orchestrator::{Orchestrator, TurnRequest};
 use tokio_util::sync::CancellationToken;
 
@@ -183,6 +185,131 @@ where
                 .await
             {
                 tracing::error!(child = %child_task_id, %error, "child unknown outcome could not be recorded");
+            }
+            ChildSessionOutcome::Unknown { recorded }
+        }
+    }
+}
+
+/// Runs the governed turn of a reviewer child and binds its verdict (octog/octog#165).
+///
+/// Same enforcement as [`run_child_session`]: the Session is opened on the process the
+/// launcher owns and the prompt runs as a governed turn. The reviewer's final text is
+/// only a candidate: the verdict block is parsed, checked against the snapshot identity and
+/// bound from the reviewer's resolved harness vendor by the orchestrator; a refusal is the
+/// child's recorded output so the brain reads it in the inbox and nothing is bound.
+pub async fn run_review_session<S, I, W, T>(
+    orchestration: Arc<SubTaskOrchestrator<S, I, W, T>>,
+    orchestrator: Arc<Orchestrator>,
+    brain: SessionOptions,
+    reviewer: SpawnedReviewer,
+) -> ChildSessionOutcome
+where
+    S: SubTaskRepository,
+    I: crate::contracts::orchestration::AgentInbox,
+    W: crate::contracts::orchestration::ParentWaitRepository,
+    T: TaskRepository,
+{
+    let SpawnedReviewer {
+        spawned,
+        snapshot,
+        implementer_workdir,
+        reviewer_vendor: _,
+    } = reviewer;
+    let SpawnedChild {
+        worker,
+        harness,
+        session: _,
+        workdir,
+        lineage,
+    } = spawned;
+    let reviewer_task_id = lineage.task_id.clone();
+    let Some(launcher) = orchestration.launcher() else {
+        return stop_and_fail(Arc::clone(&orchestration), &reviewer_task_id).await;
+    };
+    let attempt_id = match orchestration.child_attempt(&reviewer_task_id).await {
+        Ok(Some(attempt_id)) => attempt_id,
+        Ok(None) => {
+            tracing::error!(child = %reviewer_task_id, "reviewer has no attempt for its session");
+            return stop_and_fail(orchestration, &reviewer_task_id).await;
+        }
+        Err(error) => {
+            tracing::error!(child = %reviewer_task_id, %error, "reviewer session could not read the child attempt");
+            return stop_and_fail(orchestration, &reviewer_task_id).await;
+        }
+    };
+    let options = child_session_options(&brain, lineage.purpose, &workdir);
+    let session = match launcher
+        .attach_session(&worker, &harness, options.clone())
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(child = %reviewer_task_id, %error, "reviewer session attach failed");
+            return stop_and_fail(Arc::clone(&orchestration), &reviewer_task_id).await;
+        }
+    };
+    let result = orchestrator
+        .run_attached_turn(
+            session,
+            TurnRequest {
+                task_id: reviewer_task_id.clone(),
+                attempt_id,
+                snapshot_hash: lineage.snapshot_hash,
+                input: lineage.prompt,
+                approval_id: None,
+                options,
+                cancellation: CancellationToken::new(),
+            },
+        )
+        .await;
+    match result.output {
+        Ok(output) => {
+            let _ = orchestration.stop_child_worker(&reviewer_task_id).await;
+            let outcome = match orchestration
+                .bind_review_verdict(&reviewer_task_id, &snapshot, &output, &implementer_workdir)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::error!(child = %reviewer_task_id, %error, "review verdict could not be bound");
+                    crate::runtime::orchestration::ReviewOutcome {
+                        snapshot_id: snapshot.snapshot_id.clone(),
+                        commit_sha: snapshot.commit_sha.clone(),
+                        diff_digest: snapshot.diff_digest.clone(),
+                        reviewer_task_id: reviewer_task_id.as_str().to_string(),
+                        verdict: "refused".to_string(),
+                        refusal: Some(format!("verdict binding failed: {error}")),
+                        verdict_digest: None,
+                    }
+                }
+            };
+            let recorded = serde_json::to_string(&outcome).unwrap_or_default();
+            if let Err(error) = orchestration
+                .complete_child(&reviewer_task_id, Some(&recorded), false)
+                .await
+            {
+                tracing::error!(child = %reviewer_task_id, %error, "reviewer completion could not be recorded");
+            }
+            ChildSessionOutcome::Completed
+        }
+        Err(AgentError::Cancelled) => ChildSessionOutcome::Cancelled,
+        Err(error) => {
+            tracing::warn!(child = %reviewer_task_id, %error, "reviewer turn failed after the prompt");
+            if !child_is_running(&orchestration, &reviewer_task_id).await {
+                return ChildSessionOutcome::Cancelled;
+            }
+            let recorded = stop_confirmed(&orchestration, &reviewer_task_id).await;
+            if !recorded {
+                tracing::error!(
+                    child = %reviewer_task_id,
+                    "reviewer stop unconfirmed; the dispatch stays Executing for restart reconciliation"
+                );
+            } else if let Err(error) = orchestration
+                .complete_child_unknown(&reviewer_task_id, &error.to_string())
+                .await
+            {
+                tracing::error!(child = %reviewer_task_id, %error, "reviewer unknown outcome could not be recorded");
             }
             ChildSessionOutcome::Unknown { recorded }
         }

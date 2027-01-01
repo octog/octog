@@ -8,13 +8,31 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use super::composition_root::{
-    RunFailure, RunOutcome, RunReport, ValidationReport, build_persistent_for_run, run_preflight,
-    run_root, validate_agent_directory,
+    RunFailure, RunOutcome, RunReport, ValidationReport, build_persistent_for_run_with_release,
+    run_preflight, run_root, validate_agent_directory,
 };
 use super::{Config, ConfigError};
 
-const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal>\n       octog mcp serve --bridge-dir <dir>";
+const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal> [--release-vendor-review run:<vendor>:<snapshot_id>:<verdict_digest>]\n       octog mcp serve --bridge-dir <dir>";
 const EXIT_USAGE: u8 = 2;
+
+/// Parses `--release-vendor-review <credential>` after the goal; any other trailing
+/// argument is a usage error. `Ok(None)` when the flag is absent.
+fn parse_release(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<Option<crate::runtime::review::VendorRelease>, String> {
+    let Some(flag) = args.next() else {
+        return Ok(None);
+    };
+    if flag != "--release-vendor-review" {
+        return Err("unknown trailing argument".to_string());
+    }
+    let raw = args
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .ok_or_else(|| "missing credential".to_string())?;
+    crate::runtime::review::parse_vendor_release(&raw).map(Some)
+}
 
 struct Validate {
     root: PathBuf,
@@ -60,7 +78,13 @@ fn run_with<L, P, A>(
 where
     L: FnOnce() -> Result<Config, ConfigError>,
     P: FnOnce(&std::path::Path) -> Option<RunReport>,
-    A: FnOnce(&std::path::Path, &str, RunReport, Config) -> ExitCode,
+    A: FnOnce(
+        &std::path::Path,
+        &str,
+        RunReport,
+        Config,
+        Option<crate::runtime::review::VendorRelease>,
+    ) -> ExitCode,
 {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "mcp") {
@@ -69,7 +93,8 @@ where
     }
     if args.peek().is_some_and(|arg| arg == "run") {
         args.next();
-        let (Some(root), Some(goal), None) = (args.next(), args.next(), args.next()) else {
+        let (Some(root), Some(goal), release) = (args.next(), args.next(), parse_release(args))
+        else {
             eprintln!("{USAGE}");
             return ExitCode::from(EXIT_USAGE);
         };
@@ -80,6 +105,15 @@ where
             eprintln!("{USAGE}");
             return ExitCode::from(EXIT_USAGE);
         }
+        // The release credential is validated before preflight: a malformed credential is a
+        // usage error and must not start a bridge probe (#165 T6-07).
+        let release = match release {
+            Ok(release) => release,
+            Err(reason) => {
+                eprintln!("Run refused: --release-vendor-review: {reason}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        };
         // Never pass a user goal into an unverified session.
         let root = PathBuf::from(root);
         // Configuration is loaded exactly once and before preflight: preflight starts the brain
@@ -114,7 +148,7 @@ where
                 Some(RunFailure::NoWorker) => eprintln!("Run refused: no selectable worker"),
                 None => {
                     let goal = goal.to_str().unwrap_or_default().trim().to_string();
-                    return admit(&root, &goal, report, config);
+                    return admit(&root, &goal, report, config, release);
                 }
             }
         } else {
@@ -179,7 +213,13 @@ fn serve_relay(mut args: std::iter::Peekable<impl Iterator<Item = OsString>>) ->
 /// composed `SubTaskOrchestrator` so a dispatch is refused if a bridge is no longer ready.
 /// Configuration was loaded and validated before preflight; the run-root equality check stays
 /// here so its existing post-preflight precedence is unchanged.
-fn run_admitted(root: &std::path::Path, goal: &str, report: RunReport, config: Config) -> ExitCode {
+fn run_admitted(
+    root: &std::path::Path,
+    goal: &str,
+    report: RunReport,
+    config: Config,
+    release: Option<crate::runtime::review::VendorRelease>,
+) -> ExitCode {
     let (Some(harnesses), Some(brain)) = (report.harnesses, report.brain) else {
         eprintln!("Run refused: governed brain turn unavailable");
         return ExitCode::FAILURE;
@@ -202,7 +242,8 @@ fn run_admitted(root: &std::path::Path, goal: &str, report: RunReport, config: C
         }
     };
     let result = runtime.block_on(async move {
-        let (composition, _publisher) = build_persistent_for_run(&config, harnesses, None).await?;
+        let (composition, _publisher) =
+            build_persistent_for_run_with_release(&config, harnesses, None, release).await?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         run_root(&composition, brain, goal, cancellation).await
     });
@@ -323,7 +364,7 @@ mod tests {
                     preflight_calls.set(preflight_calls.get() + 1);
                     None
                 },
-                |_, _, _, _| ExitCode::FAILURE,
+                |_, _, _, _, _| ExitCode::FAILURE,
             );
 
             assert_eq!(code, ExitCode::from(EXIT_USAGE));
@@ -349,7 +390,7 @@ mod tests {
                 order.borrow_mut().push("preflight");
                 None
             },
-            |_, _, _, _| ExitCode::FAILURE,
+            |_, _, _, _, _| ExitCode::FAILURE,
         );
 
         assert_eq!(code, ExitCode::FAILURE);
@@ -391,10 +432,10 @@ mod tests {
                     brain: Some(SessionOptions::default()),
                 })
             },
-            |root, goal, report, config| {
+            |root, goal, report, config, release| {
                 admit_calls.set(admit_calls.get() + 1);
                 order.borrow_mut().push("admit");
-                run_admitted(root, goal, report, config)
+                run_admitted(root, goal, report, config, release)
             },
         );
 

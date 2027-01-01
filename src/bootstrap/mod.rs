@@ -19,7 +19,7 @@ pub use boot_identity::{
 };
 pub use composition_root::{
     Composition, build, build_persistent, build_persistent_for_run,
-    build_persistent_with_core_source,
+    build_persistent_for_run_with_release, build_persistent_with_core_source,
 };
 pub use config::{
     CHILD_PROVIDER_HOST_PREFIX, ChildProviderBinding, Config, ConfigError, ENV_DATA_DIR,

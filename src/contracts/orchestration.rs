@@ -876,6 +876,16 @@ pub enum ReviewRefusal {
         /// The shared vendor.
         vendor: String,
     },
+    /// The vendor of the implementer or of the reviewer is undeclared, so the D7 rule cannot
+    /// decide. Fail-closed: an unknown vendor is never treated as "different vendor".
+    #[error("model vendor undeclared for {side}; review refused")]
+    VendorUnknown {
+        /// Which side has no vendor: `implementer` or `reviewer`.
+        side: String,
+    },
+    /// The reviewer's turn ended without a parseable verdict block for this snapshot.
+    #[error("reviewer gave no verdict for snapshot `{0}`")]
+    NoVerdict(String),
     /// A result was already bound to this snapshot.
     #[error("snapshot `{0}` already has a review result")]
     AlreadyReviewed(String),
@@ -910,12 +920,16 @@ pub trait ReviewSnapshots: Send + Sync {
     async fn head_of(&self, workdir: &str) -> Result<String, StorageError>;
 
     /// Creates a detached worktree of `task_id`'s worktree at its current `HEAD` and returns
-    /// the snapshot identity (commit, diff digest against `base`).
+    /// the snapshot identity (commit, diff digest against `base`). `implementer_vendor` is
+    /// the model vendor of the harness the implementer **child** ran on, resolved by the
+    /// caller from the child's own dispatch record; it is recorded on the snapshot so the D7
+    /// comparison is implementer child vs reviewer, never brain vs reviewer.
     async fn snapshot(
         &self,
         task_id: &TaskId,
         workdir: &str,
         base: &str,
+        implementer_vendor: Option<&str>,
     ) -> Result<ReviewSnapshot, StorageError>;
 }
 

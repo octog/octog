@@ -25,21 +25,18 @@ pub struct GitReviewSnapshots {
     source: PathBuf,
     /// Directory the detached reviewer worktrees live in.
     root: PathBuf,
-    /// Model vendor of the implementer engine, recorded on every snapshot (RFC D7).
-    implementer_vendor: Option<String>,
 }
 
 impl GitReviewSnapshots {
     /// Builds a snapshotter over `source` whose reviewer worktrees live under `root`.
-    pub fn new(
-        source: impl Into<PathBuf>,
-        root: impl Into<PathBuf>,
-        implementer_vendor: Option<String>,
-    ) -> Self {
+    ///
+    /// The implementer vendor is not a property of the snapshotter: every [`Self::snapshot`]
+    /// names the vendor of the implementer child it snapshots (RFC D7), so two children on
+    /// different harnesses never share one recorded vendor.
+    pub fn new(source: impl Into<PathBuf>, root: impl Into<PathBuf>) -> Self {
         Self {
             source: source.into(),
             root: root.into(),
-            implementer_vendor,
         }
     }
 }
@@ -57,19 +54,30 @@ impl ReviewSnapshots for GitReviewSnapshots {
         task_id: &TaskId,
         workdir: &str,
         base: &str,
+        implementer_vendor: Option<&str>,
     ) -> Result<ReviewSnapshot, StorageError> {
         let worktree = Path::new(workdir);
         let head = git_output(worktree, &["rev-parse", "HEAD"])?;
         let head = head.trim();
+        let implementer_vendor = implementer_vendor
+            .map(str::trim)
+            .filter(|vendor| !vendor.is_empty())
+            .map(str::to_string);
         let diff = git_output(worktree, &["diff", "--binary", base, head])?;
         let digest = Sha256::digest(diff.as_bytes());
         let diff_digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         // The path names the commit it pins: two snapshots of the same Task at different
         // commits never collide, and the same commit is idempotent.
         let snapshot_id = format!("review-{task_id}-{}", &head[..12]);
-        let path = self
-            .root
-            .join(format!("{}-{}", task_id.as_str(), &head[..12]));
+        // The directory name is bounded so the detached worktree stays below Windows'
+        // path limit even inside a deep checkout: commit first, then a digest of the Task
+        // id. Two snapshots never collide: the pair (commit, Task) is unique by construction.
+        let task_digest = Sha256::digest(task_id.as_str().as_bytes());
+        let task_digest: String = task_digest[..6]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let path = self.root.join(format!("{}-{task_digest}", &head[..12]));
         if !path.exists() {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| StorageError::Unavailable {
@@ -91,7 +99,7 @@ impl ReviewSnapshots for GitReviewSnapshots {
             diff_digest,
             base_commit: base.to_string(),
             worktree_path: path.to_string_lossy().to_string(),
-            implementer_vendor: self.implementer_vendor.clone(),
+            implementer_vendor,
         })
     }
 }

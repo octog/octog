@@ -18,3 +18,5 @@ mod p23_t5_crash_recovery;
 
 #[path = "../sensitive_output_boundary/support/mod.rs"]
 pub mod boundary_support;
+#[path = "p23_t6_mechanised_review.rs"]
+mod p23_t6_mechanised_review;

@@ -23,9 +23,10 @@ use crate::contracts::orchestration::{
     AgentInbox, AgentResolver, AuthorizationDecision, ChildWorktrees, CreateChildOutcome,
     CreateChildRefusal, CreateChildRequest, DispatchRefusal, DispatchRequest, DriftVerdict,
     InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ParkOutcome,
-    ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
-    StandingAuthorizationStore, StopVerdict, SubTaskLineage, SubTaskRepository, WakeOutcome,
-    WorkerLauncher, WorktreeBaseline, WorktreeBaselineRepository,
+    ProcessEvidence, ProcessStopEvidence, Purpose, ReviewRefusal, ReviewResult, ReviewSnapshot,
+    ReviewSnapshotRepository, ReviewSnapshots, StandingAuthorization, StandingAuthorizationStore,
+    StopVerdict, SubTaskLineage, SubTaskRepository, WakeOutcome, WorkerLauncher, WorktreeBaseline,
+    WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
     CancellationDispatch, DenialExit, DenialSource, PermissionDenial, StoredTaskEvent, TaskRecord,
@@ -109,6 +110,35 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     clock: Clock,
     quota_limit: u32,
     ask_timeout_millis: u64,
+    /// Mechanised review over immutable snapshots (octog/octog#165); `None` when no
+    /// checkout is wired, so `sys_request_review` is refused and nothing is snapshotted.
+    review: Option<ReviewPort>,
+    /// Reviewers `sys_request_review` launched inside the brain's turn; the `octog run`
+    /// driver takes them to run their governed turns (one terminal writer per child).
+    pending_reviewers: std::sync::Mutex<Vec<SpawnedReviewer>>,
+}
+
+/// The review surface of one `octog run`: the snapshot and result ports plus the operator's
+/// single release credential and the identity the run is recorded under.
+pub struct ReviewPort {
+    /// Creates detached snapshots.
+    pub snapshots: Arc<dyn ReviewSnapshots>,
+    /// Persists snapshots and bound results.
+    pub results: Arc<dyn ReviewSnapshotRepository>,
+    /// The operator's release of one same-vendor result, when one was supplied. Its `run_id`
+    /// must equal the root Task id of the run, so a release never crosses runs.
+    pub release: Option<crate::runtime::review::VendorRelease>,
+    /// Who issued the release; recorded in `vendor_release_by`.
+    pub operator: String,
+}
+
+impl std::fmt::Debug for ReviewPort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReviewPort")
+            .field("release", &self.release)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S, I, W, T> std::fmt::Debug for SubTaskOrchestrator<S, I, W, T> {
@@ -157,6 +187,8 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             quota_limit: DEFAULT_DISPATCH_QUOTA,
             ask_timeout_millis: DEFAULT_ASK_TIMEOUT_MILLIS,
             declared_package_harnesses: BTreeMap::new(),
+            review: None,
+            pending_reviewers: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -219,10 +251,20 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
         self.ask_timeout_millis = ask_timeout_millis;
         self
     }
+
+    /// Installs the review surface (octog/octog#165). Without it every review request is
+    /// refused and no snapshot is ever taken.
+    #[must_use]
+    pub fn with_review(mut self, review: ReviewPort) -> Self {
+        self.review = Some(review);
+        self
+    }
 }
 
 /// Normalized `sys_*` tool names.
 pub mod tool_names {
+    /// `sys_request_review`.
+    pub const REQUEST_REVIEW: &str = "sys_request_review";
     /// `sys_session_send`.
     pub const SESSION_SEND: &str = "sys_session_send";
     /// `sys_session_create`.
@@ -239,15 +281,133 @@ pub mod tool_names {
     pub const OS_SHELL: &str = "sys_os_shell";
 
     /// Every `sys_*` orchestration tool, ordered by name.
-    pub const ALL: [&str; 7] = [
+    pub const ALL: [&str; 8] = [
         CANCEL_TASK,
         OS_SHELL,
         READ_INBOX,
+        REQUEST_REVIEW,
         SESSION_CREATE,
         SESSION_GET_HISTORY,
         SESSION_GET_INFO,
         SESSION_SEND,
     ];
+}
+
+/// Arguments of `sys_request_review` (octog/octog#165 D1).
+///
+/// The brain names the implementer child it wants reviewed; nothing else. The reviewer
+/// identity, the snapshot and the verdict binding are decided by octog, never by the model.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRequest {
+    /// The `implement` child whose committed work is reviewed.
+    pub child_task_id: String,
+}
+
+/// Why `sys_request_review` refused a request before any reviewer ran.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReviewRequestRefusal {
+    /// The address is not a descendant of the caller.
+    #[error("{task_id} is not a descendant of the caller")]
+    NotADescendant {
+        /// The address.
+        task_id: String,
+    },
+    /// The child is not an `implement` child.
+    #[error("{task_id} is not an implement child")]
+    NotAnImplementer {
+        /// The address.
+        task_id: String,
+    },
+    /// The child has not reached a terminal status, so there is no committed work to freeze.
+    #[error("{task_id} has not finished; nothing to review yet")]
+    ChildNotFinished {
+        /// The address.
+        task_id: String,
+    },
+    /// No child worktree is allocated for the implementer (no checkout wired).
+    #[error("no worktree is allocated for {task_id}")]
+    NoWorktree {
+        /// The address.
+        task_id: String,
+    },
+    /// The child worktree has no commit yet.
+    #[error("worktree of {task_id} has no commit")]
+    NoCommit {
+        /// The address.
+        task_id: String,
+    },
+    /// No declared agent can review: every other agent has no declared vendor or no
+    /// session-capable harness.
+    #[error("no reviewer is available for an implementer on vendor `{implementer}`")]
+    NoReviewer {
+        /// The implementer child's vendor.
+        implementer: String,
+    },
+    /// The snapshot could not be taken.
+    #[error("review snapshot failed: {0}")]
+    Snapshot(String),
+    /// This implementer commit was already sent to review; a new review needs a new commit.
+    #[error(
+        "snapshot `{snapshot_id}` already has a review request; a new review needs a new commit"
+    )]
+    AlreadyReviewed {
+        /// The snapshot the existing request is about.
+        snapshot_id: String,
+    },
+    /// No review coordinator is wired (no checkout).
+    #[error("review is not available in this run")]
+    Unavailable,
+    /// The reviewer slot could not be created (quota, parent state).
+    #[error("reviewer could not be created: {0}")]
+    Create(String),
+    /// The reviewer could not be launched.
+    #[error(transparent)]
+    Launch(#[from] ToolRefusal),
+    /// Persistence failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+/// Receipt of `sys_request_review`: the review has started; the verdict arrives through
+/// the inbox when the reviewer child finishes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReviewReceipt {
+    /// Snapshot the review is about.
+    pub snapshot_id: String,
+    /// Commit the snapshot pins.
+    pub commit_sha: String,
+    /// Digest of the diff under review.
+    pub diff_digest: String,
+    /// The reviewer child that ran.
+    pub reviewer_task_id: String,
+    /// Vendor recorded for the implementer child (D7).
+    pub implementer_vendor: String,
+    /// Vendor of the selected reviewer's harness.
+    pub reviewer_vendor: String,
+    /// The path the reviewer runs in; never the implementer's workdir.
+    pub snapshot_path: String,
+}
+
+/// Result of one review as the inbox delivers it to the brain.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReviewOutcome {
+    /// Snapshot the review is about.
+    pub snapshot_id: String,
+    /// The reviewer child that produced this outcome.
+    pub reviewer_task_id: String,
+    /// Commit the snapshot pins.
+    pub commit_sha: String,
+    /// Digest of the diff under review.
+    pub diff_digest: String,
+    /// `accepted` / `rejected` when a verdict was bound; `refused` otherwise.
+    pub verdict: String,
+    /// The typed refusal when `verdict` is `refused`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    /// Digest of the bound verdict, so an operator can issue a release for this exact result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict_digest: Option<String>,
 }
 
 /// Arguments of `sys_session_create`.
@@ -1134,7 +1294,7 @@ where
         child_task_id: &TaskId,
         head: Option<&str>,
     ) -> Result<crate::contracts::orchestration::LaunchedWorker, ToolRefusal> {
-        self.spawn_inner(child_task_id, head, Some(false))
+        self.spawn_inner(child_task_id, SpawnSite::Owned(head), Some(false))
             .await
             .map(|spawned| spawned.worker)
     }
@@ -1153,13 +1313,14 @@ where
         child_task_id: &TaskId,
         head: Option<&str>,
     ) -> Result<SpawnedChild, ToolRefusal> {
-        self.spawn_inner(child_task_id, head, None).await
+        self.spawn_inner(child_task_id, SpawnSite::Owned(head), None)
+            .await
     }
 
     async fn spawn_inner(
         &self,
         child_task_id: &TaskId,
-        head: Option<&str>,
+        site: SpawnSite<'_>,
         session: Option<bool>,
     ) -> Result<SpawnedChild, ToolRefusal> {
         // Legacy slots remain readable, but an invalid ID must not open an Attempt
@@ -1218,13 +1379,20 @@ where
                 }),
             })?;
         let dispatch = reservation.dispatch;
-        let workdir = match &self.worktrees {
-            Some(worktrees) => worktrees.ensure(child_task_id, head).await?,
-            None => String::new(),
+        let (workdir, owned) = match site {
+            SpawnSite::Snapshot(path) => (path.to_string(), false),
+            SpawnSite::Owned(head) => {
+                let workdir = match &self.worktrees {
+                    Some(worktrees) => worktrees.ensure(child_task_id, head).await?,
+                    None => String::new(),
+                };
+                (workdir, true)
+            }
         };
         // Drift Check baseline (C-14): taken after the worktree exists and before the worker
         // can touch it, so nothing the worker does is ever part of the baseline.
-        if let (Some(worktrees), Some(baselines)) = (&self.worktrees, &self.baselines) {
+        if let (true, Some(worktrees), Some(baselines)) = (owned, &self.worktrees, &self.baselines)
+        {
             let state = worktrees.state_of(child_task_id).await?;
             baselines
                 .put(
@@ -1285,6 +1453,462 @@ where
             workdir,
             lineage,
             session,
+        })
+    }
+}
+
+/// Where a child's session runs (octog/octog#165 D3).
+enum SpawnSite<'a> {
+    /// The child's own worktree, created at `head` when missing.
+    Owned(Option<&'a str>),
+    /// A detached review snapshot the child must never leave; no worktree is allocated
+    /// for the child and no Drift Check baseline is recorded (the snapshot is immutable
+    /// and read-only, so there is nothing to compare against later).
+    Snapshot(&'a str),
+}
+
+/// A reviewer child started by [`SubTaskOrchestrator::request_review`], with the snapshot
+/// it reviews.
+#[derive(Debug, Clone)]
+pub struct SpawnedReviewer {
+    /// The reviewer child, already launched in the snapshot path.
+    pub spawned: SpawnedChild,
+    /// The immutable snapshot the reviewer was given.
+    pub snapshot: ReviewSnapshot,
+    /// The implementer child's worktree, the place `apply` later checks for movement.
+    pub implementer_workdir: String,
+    /// Vendor the reviewer's harness declares (D7 side of the comparison).
+    pub reviewer_vendor: String,
+}
+
+/// The fence language of the verdict block a reviewer must end its turn with.
+pub const VERDICT_FENCE: &str = "octog-review";
+
+/// The prompt a reviewer child receives: the snapshot identity it must echo, never a path
+/// outside the snapshot (#165 T6-03).
+fn review_prompt(snapshot: &ReviewSnapshot) -> String {
+    format!(
+        "Review the change in this detached snapshot (commit {commit}, base {base}). \
+         Do not modify anything. End your reply with exactly one fenced `{fence}` block \
+         containing JSON {{\"snapshot_id\":\"{snapshot}\",\"commit_sha\":\"{commit}\",\
+         \"diff_digest\":\"{digest}\",\"accepted\":true|false,\"notes\":\"...\"}}. \
+         Echo the three identity fields verbatim; a block that does not match is discarded.",
+        fence = VERDICT_FENCE,
+        snapshot = snapshot.snapshot_id,
+        commit = snapshot.commit_sha,
+        digest = snapshot.diff_digest,
+        base = snapshot.base_commit,
+    )
+}
+
+/// The parsed verdict block of a reviewer turn.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct VerdictBlock {
+    snapshot_id: String,
+    commit_sha: String,
+    diff_digest: String,
+    accepted: bool,
+}
+
+/// Parses the last fenced `octog-review` block of a reviewer's final text; `None` when there
+/// is no such block or it does not carry the four required fields with the right types.
+fn parse_verdict(output: &str) -> Option<VerdictBlock> {
+    let open = format!("```{VERDICT_FENCE}");
+    let mut found = None;
+    let mut rest = output;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let end = after.find("```")?;
+        found = serde_json::from_str::<VerdictBlock>(after[..end].trim()).ok();
+        rest = &after[end + 3..];
+    }
+    found
+}
+
+impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T>
+where
+    S: SubTaskRepository,
+    I: AgentInbox,
+    W: ParentWaitRepository,
+    T: TaskRepository,
+{
+    /// Starts the mechanised review of one finished `implement` child (octog/octog#165).
+    ///
+    /// Enforcement, in order: the implementer is a descendant `implement` child in a terminal
+    /// status; its worktree and its dispatch record exist (the record names the harness whose
+    /// declared vendor is recorded on the snapshot, D7); a detached snapshot is taken at the
+    /// implementer's `HEAD` against the commit its worktree started from; a reviewer agent is
+    /// selected by rule (below); a `review`-purpose child is created through the same
+    /// purpose admission as any dispatch and launched **in the snapshot path**, so no
+    /// worktree of its own is ever allocated and the implementer's workdir never reaches it.
+    /// Nothing is bound here: the verdict is bound by [`Self::bind_review_verdict`] from the
+    /// reviewer's resolved identity, never from the model's text.
+    ///
+    /// Reviewer identity rule: the first declared agent, by name, that is not the
+    /// implementer's agent and whose harness has both a declared vendor and a session path.
+    /// A descriptor override that re-declares a harness under the implementer's vendor is
+    /// therefore selectable, which is how the same-vendor case is produced without a third
+    /// harness (#12 D-T6).
+    pub async fn request_review(
+        &self,
+        parent: &ToolExecutionIdentity,
+        request: ReviewRequest,
+    ) -> Result<SpawnedReviewer, ReviewRequestRefusal> {
+        let Some(review) = &self.review else {
+            return Err(ReviewRequestRefusal::Unavailable);
+        };
+        let Some(launcher) = &self.launcher else {
+            return Err(ReviewRequestRefusal::Unavailable);
+        };
+        let child_task_id = TaskId::new(request.child_task_id.clone());
+        if !child_task_id.is_valid() {
+            return Err(ReviewRequestRefusal::NotADescendant {
+                task_id: request.child_task_id.clone(),
+            });
+        }
+        self.require_descendant(parent, &child_task_id)
+            .await
+            .map_err(|_| ReviewRequestRefusal::NotADescendant {
+                task_id: request.child_task_id.clone(),
+            })?;
+        let lineage = self
+            .subtasks
+            .lineage(&child_task_id)
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?
+            .ok_or(ReviewRequestRefusal::NotADescendant {
+                task_id: request.child_task_id.clone(),
+            })?;
+        if lineage.purpose != Purpose::Implement {
+            return Err(ReviewRequestRefusal::NotAnImplementer {
+                task_id: request.child_task_id.clone(),
+            });
+        }
+        let status = self
+            .tasks
+            .get(&child_task_id)
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?
+            .status;
+        if !status.is_terminal() {
+            return Err(ReviewRequestRefusal::ChildNotFinished {
+                task_id: request.child_task_id.clone(),
+            });
+        }
+        let Some(worktrees) = &self.worktrees else {
+            return Err(ReviewRequestRefusal::NoWorktree {
+                task_id: request.child_task_id.clone(),
+            });
+        };
+        let implementer_workdir = worktrees
+            .ensure(&child_task_id, None)
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?;
+        let dispatch = self
+            .subtasks
+            .latest_dispatch(&child_task_id)
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?
+            .ok_or(ReviewRequestRefusal::NoCommit {
+                task_id: request.child_task_id.clone(),
+            })?;
+        let implementer_vendor = launcher
+            .command_of(&dispatch.engine_id)
+            .and_then(|command| command.vendor)
+            .filter(|vendor| !vendor.trim().is_empty());
+        let Some(implementer_vendor) = implementer_vendor else {
+            return Err(ReviewRequestRefusal::NoReviewer {
+                implementer: String::new(),
+            });
+        };
+        // The base of the diff is the commit the child's worktree started from, recorded
+        // before the worker could touch anything (C-14 baseline).
+        let base = self
+            .baselines
+            .as_ref()
+            .ok_or(ReviewRequestRefusal::NoCommit {
+                task_id: request.child_task_id.clone(),
+            })?
+            .get(&child_task_id)
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?
+            .map(|baseline| baseline.head)
+            .ok_or(ReviewRequestRefusal::NoCommit {
+                task_id: request.child_task_id.clone(),
+            })?;
+        let snapshot = review
+            .snapshots
+            .snapshot(
+                &child_task_id,
+                &implementer_workdir,
+                &base,
+                Some(&implementer_vendor),
+            )
+            .await
+            .map_err(|error| ReviewRequestRefusal::Snapshot(error.to_string()))?;
+        if snapshot.commit_sha == base {
+            return Err(ReviewRequestRefusal::NoCommit {
+                task_id: request.child_task_id.clone(),
+            });
+        }
+        // The snapshot id names the commit, so a bound result under it means this commit was
+        // already reviewed; a pending request for it means a reviewer is already running.
+        if review
+            .results
+            .result_of(&snapshot.snapshot_id)
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?
+            .is_some()
+            || review
+                .results
+                .get(&snapshot.snapshot_id)
+                .await
+                .map_err(ReviewRequestRefusal::Storage)?
+                .is_some()
+        {
+            return Err(ReviewRequestRefusal::AlreadyReviewed {
+                snapshot_id: snapshot.snapshot_id,
+            });
+        }
+        review
+            .results
+            .create(snapshot.clone())
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?;
+        let reviewer = self
+            .agents
+            .list()
+            .into_iter()
+            .filter(|agent| agent.name != lineage.agent)
+            .find(|agent| {
+                launcher
+                    .command_of(&agent.executor.config.harness)
+                    .and_then(|command| command.vendor)
+                    .is_some_and(|vendor| !vendor.trim().is_empty())
+                    && launcher.supports_sessions(&agent.executor.config.harness)
+            })
+            .ok_or(ReviewRequestRefusal::NoReviewer {
+                implementer: implementer_vendor.clone(),
+            })?;
+        let title = format!("review-{}", snapshot.snapshot_id);
+        let purpose = self
+            .authorized_purpose(
+                parent,
+                &reviewer.name,
+                tool_names::REQUEST_REVIEW,
+                Some(Purpose::Review),
+            )
+            .await
+            .map_err(|error| match error {
+                AuthorizedPurposeError::Storage(error) => ReviewRequestRefusal::Storage(error),
+                AuthorizedPurposeError::PurposeNotCovered { .. } => {
+                    ReviewRequestRefusal::Unavailable
+                }
+            })?;
+        let reviewer_child = self
+            .child_task_id(&parent.task_id, &title)
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?;
+        let outcome = self
+            .subtasks
+            .create_child(CreateChildRequest {
+                lineage: SubTaskLineage {
+                    task_id: reviewer_child.clone(),
+                    parent_task_id: parent.task_id.clone(),
+                    parent_attempt_id: parent.attempt_id.clone(),
+                    root_task_id: parent.root_task_id.clone(),
+                    title,
+                    agent: reviewer.name.clone(),
+                    purpose,
+                    snapshot_hash: parent.snapshot_hash.clone(),
+                    prompt: review_prompt(&snapshot),
+                },
+                quota_limit: self.quota_limit,
+                timestamp_millis: (self.clock)(),
+            })
+            .await
+            .map_err(|refusal| ReviewRequestRefusal::Create(refusal.to_string()))?;
+        if let CreateChildOutcome::Existing(_) = outcome {
+            return Err(ReviewRequestRefusal::AlreadyReviewed {
+                snapshot_id: snapshot.snapshot_id.clone(),
+            });
+        }
+        let spawned = self
+            .spawn_inner(
+                &reviewer_child,
+                SpawnSite::Snapshot(&snapshot.worktree_path),
+                Some(true),
+            )
+            .await?;
+        let reviewer_vendor = launcher
+            .command_of(&spawned.harness)
+            .and_then(|command| command.vendor)
+            .unwrap_or_default();
+        Ok(SpawnedReviewer {
+            spawned,
+            snapshot,
+            implementer_workdir,
+            reviewer_vendor,
+        })
+    }
+
+    /// Hands a launched reviewer to the run driver, which runs its governed turn.
+    pub fn park_reviewer(&self, reviewer: SpawnedReviewer) {
+        if let Ok(mut pending) = self.pending_reviewers.lock() {
+            pending.push(reviewer);
+        }
+    }
+
+    /// Takes every reviewer launched since the last call.
+    pub fn take_reviewers(&self) -> Vec<SpawnedReviewer> {
+        self.pending_reviewers
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default()
+    }
+
+    /// Binds the reviewer's verdict to its snapshot and applies it (octog/octog#165 D3/D4).
+    ///
+    /// Enforcement, in order: the verdict block must parse and name exactly the snapshot's
+    /// `(snapshot_id, commit_sha, diff_digest)`; the reviewer vendor is the **resolved**
+    /// harness vendor of the reviewer child's dispatch, never a field of the text; the
+    /// coordinator's bind enforces the vendor rule (same vendor needs the operator release,
+    /// unknown vendor is refused, a second result is `AlreadyReviewed`); and `apply` runs
+    /// **before** the caller is told the verdict, so an implementer that moved on is
+    /// reported as `ImplementerMovedOn`, never as accepted.
+    pub async fn bind_review_verdict(
+        &self,
+        reviewer_task_id: &TaskId,
+        snapshot: &ReviewSnapshot,
+        reviewer_output: &str,
+        implementer_workdir: &str,
+    ) -> Result<ReviewOutcome, StorageError> {
+        let refused = |refusal: ReviewRefusal, digest: Option<String>| ReviewOutcome {
+            snapshot_id: snapshot.snapshot_id.clone(),
+            commit_sha: snapshot.commit_sha.clone(),
+            diff_digest: snapshot.diff_digest.clone(),
+            reviewer_task_id: reviewer_task_id.as_str().to_string(),
+            verdict: "refused".to_string(),
+            refusal: Some(refusal.to_string()),
+            verdict_digest: digest,
+        };
+        let Some(review) = &self.review else {
+            return Ok(refused(
+                ReviewRefusal::UnknownSnapshot(snapshot.snapshot_id.clone()),
+                None,
+            ));
+        };
+        let Some(verdict) = parse_verdict(reviewer_output) else {
+            return Ok(refused(
+                ReviewRefusal::NoVerdict(snapshot.snapshot_id.clone()),
+                None,
+            ));
+        };
+        if verdict.snapshot_id != snapshot.snapshot_id
+            || verdict.commit_sha != snapshot.commit_sha
+            || verdict.diff_digest != snapshot.diff_digest
+        {
+            return Ok(refused(
+                ReviewRefusal::StaleResult {
+                    snapshot_id: snapshot.snapshot_id.clone(),
+                },
+                None,
+            ));
+        }
+        let dispatch = self
+            .subtasks
+            .latest_dispatch(reviewer_task_id)
+            .await
+            .map_err(|error| error.to_string())
+            .ok()
+            .flatten();
+        let Some(dispatch) = dispatch else {
+            return Ok(refused(
+                ReviewRefusal::UnknownSnapshot(snapshot.snapshot_id.clone()),
+                None,
+            ));
+        };
+        let reviewer_vendor = self
+            .launcher
+            .as_ref()
+            .and_then(|launcher| launcher.command_of(&dispatch.engine_id))
+            .and_then(|command| command.vendor)
+            .filter(|vendor| !vendor.trim().is_empty())
+            .map(|vendor| vendor.trim().to_string());
+        let refused_vendor = reviewer_vendor.clone().unwrap_or_default();
+        let result = ReviewResult {
+            snapshot_id: snapshot.snapshot_id.clone(),
+            commit_sha: snapshot.commit_sha.clone(),
+            diff_digest: snapshot.diff_digest.clone(),
+            reviewer_engine_id: dispatch.engine_id,
+            reviewer_vendor,
+            accepted: verdict.accepted,
+            vendor_release_by: None,
+        };
+        let coordinator = crate::runtime::review::ReviewCoordinator::new(
+            Arc::clone(&review.snapshots),
+            Arc::clone(&review.results),
+        );
+        let run_id = self
+            .subtasks
+            .lineage(reviewer_task_id)
+            .await?
+            .map(|lineage| lineage.root_task_id.as_str().to_string())
+            .unwrap_or_default();
+        // The digest names the verdict the reviewer gave, whatever octog then decides about
+        // it: a release issued for this digest releases exactly this result (D4).
+        let digest = crate::runtime::review::verdict_digest(
+            &run_id,
+            &snapshot.snapshot_id,
+            &snapshot.commit_sha,
+            &snapshot.diff_digest,
+            verdict.accepted,
+        );
+        let release = review
+            .release
+            .as_ref()
+            .filter(|release| release.run_id == run_id)
+            .map(|release| (release, review.operator.as_str()));
+        if let Err(error) = coordinator.bind(result, release).await {
+            return match error {
+                crate::runtime::review::ReviewError::Storage(error) => Err(error),
+                crate::runtime::review::ReviewError::Refused(refusal) => {
+                    Ok(refused(refusal, Some(digest)))
+                }
+                crate::runtime::review::ReviewError::ReleaseMismatch => Ok(refused(
+                    ReviewRefusal::VendorReleaseRequired {
+                        vendor: refused_vendor.clone(),
+                    },
+                    Some(digest),
+                )),
+            };
+        }
+        let accepted = match coordinator
+            .apply(&snapshot.snapshot_id, implementer_workdir)
+            .await
+        {
+            Ok(accepted) => accepted,
+            Err(crate::runtime::review::ReviewError::Storage(error)) => return Err(error),
+            Err(crate::runtime::review::ReviewError::Refused(refusal)) => {
+                return Ok(refused(refusal, Some(digest)));
+            }
+            Err(crate::runtime::review::ReviewError::ReleaseMismatch) => {
+                return Ok(refused(
+                    ReviewRefusal::VendorReleaseRequired {
+                        vendor: refused_vendor.clone(),
+                    },
+                    Some(digest),
+                ));
+            }
+        };
+        Ok(ReviewOutcome {
+            snapshot_id: snapshot.snapshot_id.clone(),
+            commit_sha: snapshot.commit_sha.clone(),
+            diff_digest: snapshot.diff_digest.clone(),
+            reviewer_task_id: reviewer_task_id.as_str().to_string(),
+            verdict: if accepted { "accepted" } else { "rejected" }.to_string(),
+            refusal: None,
+            verdict_digest: Some(digest),
         })
     }
 
@@ -2262,7 +2886,7 @@ impl ToolExecutor for SystemToolRouter {
         self.next.execute(request).await
     }
 }
-/// Registers the seven `sys_*` tools (RFC §1.5) in an internal tool registry.
+/// Registers the eight `sys_*` tools (RFC §1.5) in an internal tool registry.
 ///
 /// Every tool is Task-Track-only: the Interactive Track is read-only and no `sys_*` tool
 /// is a chat tool. The two read-only tools carry `SideEffect::None`; the rest may mutate
@@ -2291,6 +2915,11 @@ pub fn register_sys_tools(registry: &mut crate::kernel::tool_registry::InternalT
         (
             tool_names::SESSION_CREATE,
             "Start a child from an operator-admitted agent id.",
+            potential,
+        ),
+        (
+            tool_names::REQUEST_REVIEW,
+            "Send one finished implement child's committed work to a reviewer on a snapshot.",
             potential,
         ),
         (
@@ -2513,6 +3142,42 @@ where
             other => deny(other.to_string()),
         };
         match tool.as_str() {
+            tool_names::REQUEST_REVIEW => {
+                let parsed: ReviewRequest =
+                    parse_arguments(tool.as_str(), &request.arguments_json)?;
+                match self.request_review(&identity, parsed).await {
+                    Ok(spawned_reviewer) => {
+                        let SpawnedReviewer {
+                            spawned,
+                            snapshot,
+                            implementer_workdir: _,
+                            reviewer_vendor,
+                        } = &spawned_reviewer;
+                        let receipt = ReviewReceipt {
+                            snapshot_id: snapshot.snapshot_id.clone(),
+                            commit_sha: snapshot.commit_sha.clone(),
+                            diff_digest: snapshot.diff_digest.clone(),
+                            reviewer_task_id: spawned.lineage.task_id.as_str().to_string(),
+                            implementer_vendor: snapshot
+                                .implementer_vendor
+                                .clone()
+                                .unwrap_or_default(),
+                            reviewer_vendor: reviewer_vendor.clone(),
+                            snapshot_path: spawned.workdir.clone(),
+                        };
+                        self.park_reviewer(spawned_reviewer);
+                        Ok(ToolCallOutcome {
+                            ok: true,
+                            output_json: serde_json::to_string(&receipt).unwrap_or_default(),
+                        })
+                    }
+                    Err(ReviewRequestRefusal::Storage(error)) => Err(ToolError::Failed {
+                        tool,
+                        reason: error.to_string(),
+                    }),
+                    Err(refusal) => deny(refusal.to_string()),
+                }
+            }
             tool_names::SESSION_SEND => {
                 let parsed: SessionSendRequest =
                     parse_arguments(tool.as_str(), &request.arguments_json)?;
