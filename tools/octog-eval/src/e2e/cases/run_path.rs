@@ -39,7 +39,7 @@ pub fn register(cases: &mut Vec<Case>) {
             id: "run-turn-complete",
             matrix: "A-01",
             claim: "the binary admits the fake brain, completes one turn and exits 0",
-            run: |context| complete_turn(context, Scenarios::both(Scenarios::COMPLETE)),
+            run: complete_turn_with_provider_controls,
         },
         Case {
             id: "run-turn-hold-pipes",
@@ -113,6 +113,13 @@ struct Staged {
     extra: Vec<(String, String)>,
 }
 
+/// The result of one successful run, including the non-vacuity counts of its admission.
+struct CompletedTurn {
+    evidence: Vec<String>,
+    launcher_attempts: usize,
+    fake_acp_pids: Vec<u32>,
+}
+
 fn stage(context: &Context, scenarios: &Scenarios) -> Result<Staged, E2eError> {
     let root = CaseRoot::new("run")?;
     let agents = fixtures::agent_dir(&root)?;
@@ -126,6 +133,87 @@ fn stage(context: &Context, scenarios: &Scenarios) -> Result<Staged, E2eError> {
         admission,
         extra: Vec::new(),
     })
+}
+
+/// One invalid child-provider binding the default case refuses before starting a process.
+#[derive(Clone, Copy)]
+enum ProviderBindingControl {
+    KeyWithoutUrl,
+    HostVariableUnset,
+    SourceOutsideNamespace,
+    HardenedUrlViolation,
+}
+
+impl ProviderBindingControl {
+    /// Every negative control, in the order the default case runs them.
+    const ALL: [Self; 4] = [
+        Self::KeyWithoutUrl,
+        Self::HostVariableUnset,
+        Self::SourceOutsideNamespace,
+        Self::HardenedUrlViolation,
+    ];
+
+    /// The control's evidence label.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::KeyWithoutUrl => "key without URL",
+            Self::HostVariableUnset => "declared host variable unset",
+            Self::SourceOutsideNamespace => "source name outside OCTOG_PROVIDER_*",
+            Self::HardenedUrlViolation => "hardened URL violation",
+        }
+    }
+
+    /// The settings fields this control declares below `agent_defaults`.
+    const fn binding(self) -> (&'static str, &'static str) {
+        match self {
+            Self::KeyWithoutUrl => ("OCTOG_PROVIDER_CODEX_KEY", ""),
+            Self::HostVariableUnset | Self::HardenedUrlViolation => {
+                ("OCTOG_PROVIDER_CODEX_KEY", "OCTOG_PROVIDER_CODEX_URL")
+            }
+            Self::SourceOutsideNamespace => ("HOST_PROVIDER_CODEX_KEY", "OCTOG_PROVIDER_CODEX_URL"),
+        }
+    }
+
+    /// The environment this control adds; values never reach evidence or the launcher ledger.
+    fn extra_env(self) -> Vec<(String, String)> {
+        match self {
+            Self::HardenedUrlViolation => vec![
+                (
+                    "OCTOG_PROVIDER_CODEX_KEY".to_string(),
+                    "synthetic-provider-key".to_string(),
+                ),
+                (
+                    "OCTOG_PROVIDER_CODEX_URL".to_string(),
+                    "https://provider.invalid/v1 path".to_string(),
+                ),
+            ],
+            Self::KeyWithoutUrl | Self::HostVariableUnset | Self::SourceOutsideNamespace => {
+                Vec::new()
+            }
+        }
+    }
+
+    /// The field and static validation category the binary must report.
+    const fn expected(self) -> (&'static str, &'static str) {
+        match self {
+            Self::KeyWithoutUrl => (
+                "worker_provider_codex_api_key_env",
+                "must be declared together with its paired provider_env field",
+            ),
+            Self::HostVariableUnset => (
+                "worker_provider_codex_api_key_env",
+                "references a host variable that is unset, empty or carries a control character",
+            ),
+            Self::SourceOutsideNamespace => (
+                "worker_provider_codex_api_key_env",
+                "must name an OCTOG_PROVIDER_* host variable",
+            ),
+            Self::HardenedUrlViolation => (
+                "worker_provider_codex_base_url_env",
+                "must not carry control characters, quotes, backslashes or spaces",
+            ),
+        }
+    }
 }
 
 /// Starts `octog run <agents> <goal>` for the staged case.
@@ -175,6 +263,12 @@ fn refuse(
 
 /// A-01 / A-09: the run completes one turn and the binary exits 0.
 fn complete_turn(context: &Context, scenarios: Scenarios) -> Result<Vec<String>, E2eError> {
+    complete_turn_run(context, scenarios).map(|completed| completed.evidence)
+}
+
+/// Runs the successful turn and retains the launcher and fake-process counts for the default
+/// case's positive control.
+fn complete_turn_run(context: &Context, scenarios: Scenarios) -> Result<CompletedTurn, E2eError> {
     let staged = stage(context, &scenarios)?;
     let started = Instant::now();
     let mut process = start_run(context, &staged)?;
@@ -255,8 +349,119 @@ fn complete_turn(context: &Context, scenarios: Scenarios) -> Result<Vec<String>,
             staged.admission.pids().len()
         ));
     }
-    evidence.extend(assert_clean(&staged.root, &staged.admission.pids())?);
+    let launcher_attempts = staged.admission.launcher_attempt_count()?;
+    let fake_acp_pids = staged.admission.pids();
+    evidence.extend(assert_clean(&staged.root, &fake_acp_pids)?);
+    Ok(CompletedTurn {
+        evidence,
+        launcher_attempts,
+        fake_acp_pids,
+    })
+}
+
+/// A-01: four fresh-root provider-binding refusals followed by the existing successful run.
+///
+/// The negative controls belong only to `run-turn-complete`: `run-turn-hold-pipes` keeps using
+/// [`complete_turn`] and therefore keeps its existing scope.
+fn complete_turn_with_provider_controls(context: &Context) -> Result<Vec<String>, E2eError> {
+    let mut evidence = Vec::new();
+    for control in ProviderBindingControl::ALL {
+        evidence.extend(invalid_provider_binding(context, control)?);
+    }
+    let positive = complete_turn_run(context, Scenarios::both(Scenarios::COMPLETE))?;
+    check(
+        positive.launcher_attempts > 0,
+        "the successful run recorded no launcher attempt",
+        "the positive control never reached preflight",
+    )?;
+    check(
+        !positive.fake_acp_pids.is_empty(),
+        "the successful run recorded no fake ACP pid",
+        "the positive control never started the fake bridge",
+    )?;
+    evidence.push(format!(
+        "positive control: {} launcher attempt(s) and {} fake ACP pid(s) recorded",
+        positive.launcher_attempts,
+        positive.fake_acp_pids.len()
+    ));
+    evidence.extend(positive.evidence);
     Ok(evidence)
+}
+
+/// Runs one invalid child-provider binding in a fresh root and proves it starts no process.
+fn invalid_provider_binding(
+    context: &Context,
+    control: ProviderBindingControl,
+) -> Result<Vec<String>, E2eError> {
+    let mut staged = stage(context, &Scenarios::both(Scenarios::COMPLETE))?;
+    let (key, url) = control.binding();
+    let mut settings = format!(
+        "agent_defaults:\n  agent_dir: '{}'\n  worker_provider_codex_api_key_env: {key}\n",
+        staged.agents.display().to_string().replace('\'', "''")
+    );
+    if !url.is_empty() {
+        settings.push_str(&format!("  worker_provider_codex_base_url_env: {url}\n"));
+    }
+    fixtures::write(&staged.settings, &settings)?;
+    staged.extra = control.extra_env();
+
+    let captured = refuse(context, &staged, context.options.timeout)?;
+    assert_no_panic(&captured.stderr)?;
+    let launcher_attempts = staged.admission.launcher_attempt_count()?;
+    let fake_acp_pids = staged.admission.pids();
+    let fake_acp_pid_count = fake_acp_pids.len();
+    check(
+        launcher_attempts == 0 && fake_acp_pids.is_empty(),
+        "the invalid provider binding started a launcher or fake ACP process",
+        &format!(
+            "{launcher_attempts} launcher attempt(s), {fake_acp_pid_count} fake ACP pid(s) recorded"
+        ),
+    )?;
+    let (field, reason) = control.expected();
+    let expected = format!(
+        "Run refused: configuration error: invalid agent defaults configuration: {field}: {reason}"
+    );
+    check(
+        captured.status.code() == Some(2),
+        "the invalid provider binding did not exit with code 2",
+        &format!(
+            "{}; stderr: {}",
+            captured.outcome(),
+            truncate(&captured.stderr)
+        ),
+    )?;
+    check(
+        captured.stdout.is_empty(),
+        "the invalid provider binding wrote stdout",
+        &truncate(&captured.stdout),
+    )?;
+    check(
+        captured.stderr.trim() == expected,
+        "stderr did not carry only the expected sanitized field and category",
+        &truncate(&captured.stderr),
+    )?;
+    let wire = staged.admission.wire_log();
+    let relay = staged.admission.relay_log();
+    check(
+        wire.is_empty() && relay.is_empty(),
+        "the invalid provider binding reached the fake bridge or its relay",
+        &format!("wire: {}; relay: {}", truncate(&wire), truncate(&relay)),
+    )?;
+    let profiles = count_entries(&staged.root.tmp)?;
+    check(
+        profiles == 0,
+        "the invalid provider binding left an isolated agent profile",
+        &format!("{profiles} entries below the temporary directory"),
+    )?;
+    check(
+        !staged.root.data.join("octog.db").exists(),
+        "the invalid provider binding created the ledger database",
+        "octog.db exists below the data directory",
+    )?;
+    Ok(vec![format!(
+        "{}: exit 2; stdout empty; stderr: {expected}; launcher attempts {launcher_attempts}; fake ACP pids {fake_acp_pid_count}; wire and relay logs absent or empty; no isolated profile or ledger database",
+        control.label()
+    )])
 }
 
 /// A-04 / A-09: a run the binary refuses before any turn.

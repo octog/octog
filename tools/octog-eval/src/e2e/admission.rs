@@ -52,6 +52,19 @@ use crate::e2e::sandbox::CaseRoot;
 /// bridge answers; it names nothing of a real harness.
 pub const FAKE_BRIDGE_TOOL: &str = "fake-bridge-tool";
 
+/// The control-directory ledger of launcher shim attempts.
+const LAUNCHER_ATTEMPTS: &str = "launcher-attempts.log";
+
+/// One launcher shim attempt. The ledger deliberately holds no arguments, environment
+/// names, environment values or resolved configuration values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LauncherAttempt {
+    /// Process id of the shim, which `exec` preserves for the fake ACP executable.
+    pid: u32,
+    /// Basename of the launcher shim that was attempted.
+    launcher: String,
+}
+
 /// The fake bridge's scenarios, one per pinned harness.
 #[derive(Debug, Clone)]
 pub struct Scenarios {
@@ -154,6 +167,54 @@ impl Admission {
             .collect()
     }
 
+    /// Every launcher shim attempt recorded before its shim executed the fake ACP executable.
+    ///
+    /// A missing ledger is an empty attempt set. A malformed entry fails the read without
+    /// echoing the entry, so an unexpected value can never reach case evidence.
+    pub(crate) fn launcher_attempts(&self) -> Result<Vec<LauncherAttempt>, E2eError> {
+        let path = self.control.join(LAUNCHER_ATTEMPTS);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(E2eError::new(
+                    "admission",
+                    "launcher attempt ledger",
+                    &error.to_string(),
+                ));
+            }
+        };
+        text.lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let malformed = || {
+                    E2eError::new(
+                        "admission",
+                        "launcher attempt ledger",
+                        &format!("malformed entry at line {}", index + 1),
+                    )
+                };
+                let (pid, launcher) = line.split_once('\t').ok_or_else(malformed)?;
+                let pid = pid.parse::<u32>().map_err(|_| malformed())?;
+                let basename = Path::new(launcher)
+                    .file_name()
+                    .and_then(|name| name.to_str());
+                if launcher.is_empty() || basename != Some(launcher) {
+                    return Err(malformed());
+                }
+                Ok(LauncherAttempt {
+                    pid,
+                    launcher: launcher.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// Number of launcher shim attempts recorded for this admission.
+    pub(crate) fn launcher_attempt_count(&self) -> Result<usize, E2eError> {
+        self.launcher_attempts().map(|attempts| attempts.len())
+    }
+
     /// The request log of the fake bridge, for evidence.
     pub fn wire_log(&self) -> String {
         std::fs::read_to_string(self.control.join("wire.log")).unwrap_or_default()
@@ -199,10 +260,17 @@ impl Drop for Admission {
 
 /// Writes one shell shim that `exec`s the fake ACP executable with the control directory.
 fn write_shim(path: &Path, fake_acp: &Path, control: &Path) -> Result<(), E2eError> {
+    let launcher = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| E2eError::new("admission", "launcher shim", "missing basename"))?;
+    let ledger = control.join(LAUNCHER_ATTEMPTS);
     let text = format!(
-        "#!/bin/sh\nexec '{}' --control '{}' \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\t%s\\n' \"$$\" '{launcher}' >> '{}' || exit 97\nexec '{}' --control '{}' \"$@\"\n",
+        ledger.display(),
         fake_acp.display(),
-        control.display()
+        control.display(),
     );
     std::fs::write(path, text)
         .map_err(|error| E2eError::new("admission", "launcher shim", &error.to_string()))?;

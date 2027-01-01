@@ -7,11 +7,11 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use super::Config;
 use super::composition_root::{
     RunFailure, RunOutcome, RunReport, ValidationReport, build_persistent_for_run, run_preflight,
     run_root, validate_agent_directory,
 };
+use super::{Config, ConfigError};
 
 const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal>\n       octog mcp serve --bridge-dir <dir>";
 const EXIT_USAGE: u8 = 2;
@@ -46,6 +46,22 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Validate> {
 /// Handle a non-empty argument list (excluding the executable name).
 /// Bad syntax exits with 2, validation failures with 1, and valid declarations with 0.
 pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
+    run_with(args, Config::from_env, run_preflight, run_admitted)
+}
+
+/// Runs the command with the configuration loader and run preflight injected, so the ordering
+/// contract is testable without starting a bridge process.
+fn run_with<L, P, A>(
+    args: impl Iterator<Item = OsString>,
+    load_config: L,
+    preflight: P,
+    admit: A,
+) -> ExitCode
+where
+    L: FnOnce() -> Result<Config, ConfigError>,
+    P: FnOnce(&std::path::Path) -> Option<RunReport>,
+    A: FnOnce(&std::path::Path, &str, RunReport, Config) -> ExitCode,
+{
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "mcp") {
         args.next();
@@ -66,7 +82,16 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         }
         // Never pass a user goal into an unverified session.
         let root = PathBuf::from(root);
-        if let Some(report) = run_preflight(&root) {
+        // Configuration is loaded exactly once and before preflight: preflight starts the brain
+        // and worker bridge probes, so a configuration error must be refused before any process.
+        let config = match load_config() {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("Run refused: configuration error: {error}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        };
+        if let Some(report) = preflight(&root) {
             println!(
                 "{}",
                 serde_json::json!({
@@ -89,7 +114,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
                 Some(RunFailure::NoWorker) => eprintln!("Run refused: no selectable worker"),
                 None => {
                     let goal = goal.to_str().unwrap_or_default().trim().to_string();
-                    return run_admitted(&root, &goal, report);
+                    return admit(&root, &goal, report, config);
                 }
             }
         } else {
@@ -152,17 +177,12 @@ fn serve_relay(mut args: std::iter::Peekable<impl Iterator<Item = OsString>>) ->
 /// Enforcement point: this path runs only after `run_preflight` returned no failure, so the
 /// brain and at least one worker were probed; the admission snapshot is handed to the
 /// composed `SubTaskOrchestrator` so a dispatch is refused if a bridge is no longer ready.
-fn run_admitted(root: &std::path::Path, goal: &str, report: RunReport) -> ExitCode {
+/// Configuration was loaded and validated before preflight; the run-root equality check stays
+/// here so its existing post-preflight precedence is unchanged.
+fn run_admitted(root: &std::path::Path, goal: &str, report: RunReport, config: Config) -> ExitCode {
     let (Some(harnesses), Some(brain)) = (report.harnesses, report.brain) else {
         eprintln!("Run refused: governed brain turn unavailable");
         return ExitCode::FAILURE;
-    };
-    let config = match Config::from_env() {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!("Run refused: configuration error: {error}");
-            return ExitCode::from(EXIT_USAGE);
-        }
     };
     if config
         .agent_dir()
@@ -262,4 +282,126 @@ fn print_report(report: ValidationReport) -> ExitCode {
         unit(skills)
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::contracts::ports::SessionOptions;
+    use crate::runtime::orchestration::{Harnesses, SessionInfo};
+
+    fn run_args() -> impl Iterator<Item = OsString> {
+        ["run", "agents", "goal"].map(OsString::from).into_iter()
+    }
+
+    #[test]
+    fn configuration_errors_are_refused_before_preflight() {
+        let errors = [
+            ConfigError::InvalidAgentDefaults {
+                field: "worker_provider_codex_api_key_env",
+                reason: "must be declared together with its paired provider_env field",
+            },
+            ConfigError::InvalidAgentDefaults {
+                field: "worker_provider_codex_api_key_env",
+                reason: "must name an OCTOG_PROVIDER_* host variable",
+            },
+            ConfigError::InvalidAgentDefaults {
+                field: "worker_provider_codex_base_url_env",
+                reason: "must not carry userinfo",
+            },
+        ];
+
+        for error in errors {
+            let preflight_calls = Cell::new(0);
+            let code = run_with(
+                run_args(),
+                || Err(error),
+                |_| {
+                    preflight_calls.set(preflight_calls.get() + 1);
+                    None
+                },
+                |_, _, _, _| ExitCode::FAILURE,
+            );
+
+            assert_eq!(code, ExitCode::from(EXIT_USAGE));
+            assert_eq!(preflight_calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn configuration_is_loaded_once_before_preflight() {
+        let order = RefCell::new(Vec::new());
+        let loads = Cell::new(0);
+        let preflight_calls = Cell::new(0);
+
+        let code = run_with(
+            run_args(),
+            || {
+                loads.set(loads.get() + 1);
+                order.borrow_mut().push("load");
+                Ok(Config::new("unused"))
+            },
+            |_| {
+                preflight_calls.set(preflight_calls.get() + 1);
+                order.borrow_mut().push("preflight");
+                None
+            },
+            |_, _, _, _| ExitCode::FAILURE,
+        );
+
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(loads.get(), 1);
+        assert_eq!(preflight_calls.get(), 1);
+        assert_eq!(*order.borrow(), ["load", "preflight"]);
+    }
+
+    #[test]
+    fn agent_directory_mismatch_stays_after_admitted_preflight() {
+        let order = RefCell::new(Vec::new());
+        let loads = Cell::new(0);
+        let preflight_calls = Cell::new(0);
+        let admit_calls = Cell::new(0);
+
+        let code = run_with(
+            run_args(),
+            || {
+                loads.set(loads.get() + 1);
+                order.borrow_mut().push("load");
+                Config::new("unused")
+                    .with_signal_sources_yaml("agent_defaults:\n  agent_dir: another-directory\n")
+            },
+            |_| {
+                preflight_calls.set(preflight_calls.get() + 1);
+                order.borrow_mut().push("preflight");
+                Some(RunReport {
+                    info: SessionInfo {
+                        brain_readiness: true,
+                        spawnable_agents: Vec::new(),
+                        configured_harnesses: BTreeMap::new(),
+                        declared_package_harnesses: BTreeMap::new(),
+                        agent_harnesses: Vec::new(),
+                        root_may_spawn: false,
+                    },
+                    failure: None,
+                    unavailable: Vec::new(),
+                    harnesses: Some(Harnesses::Run(BTreeMap::new())),
+                    brain: Some(SessionOptions::default()),
+                })
+            },
+            |root, goal, report, config| {
+                admit_calls.set(admit_calls.get() + 1);
+                order.borrow_mut().push("admit");
+                run_admitted(root, goal, report, config)
+            },
+        );
+
+        assert_eq!(code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(loads.get(), 1);
+        assert_eq!(preflight_calls.get(), 1);
+        assert_eq!(admit_calls.get(), 1);
+        assert_eq!(*order.borrow(), ["load", "preflight", "admit"]);
+    }
 }
