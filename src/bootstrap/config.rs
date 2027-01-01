@@ -502,9 +502,20 @@ fn check_provider_url(
             agent_defaults_error(field, "must be an absolute http(s) URL with a host")
         })?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host);
+    // An IPv6 literal is bracketed and may be followed by `:port` only; a bare
+    // `rsplit_once(':')` would cut the literal apart, and anything after the closing
+    // bracket other than a port makes it not a bracketed literal at all.
+    let host = match authority.split_once(']') {
+        Some((bracketed, tail))
+            if bracketed.contains('[')
+                && (tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| !p.is_empty())) =>
+        {
+            &authority[..bracketed.len() + 1]
+        }
+        _ => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
     if host.is_empty() {
         return Err(agent_defaults_error(
             field,
@@ -2234,6 +2245,7 @@ mod yaml_config_tests {
             "http://127.0.0.1:3425/v1",
             "http://localhost:3425/v1",
             "http://[::1]:3425/v1",
+            "http://[::1]/v1",
             "https://example.com/v1",
         ] {
             let yaml = provider_yaml(key, "OCTOG_PROVIDER_URL");
@@ -2275,6 +2287,14 @@ mod yaml_config_tests {
             ),
             (
                 "http://localhost.example.com/v1",
+                "must be https unless the host is a literal loopback",
+            ),
+            (
+                "http://[::1].example.com/v1",
+                "must be https unless the host is a literal loopback",
+            ),
+            (
+                "http://[2001:db8::1]/v1",
                 "must be https unless the host is a literal loopback",
             ),
         ] {

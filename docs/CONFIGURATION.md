@@ -120,8 +120,8 @@ full fields, defaults, failure semantics, and audit boundaries.
 ### `agent_defaults`
 
 `agent_defaults` configures declarative agents and the child sessions they spawn. The existing keys are
-`agent_dir`, `workspace_plugin_paths`, `standing_authorization_purpose`, `standing_authorization_engine_ids` and
-`standing_authorization_quota`; the four `worker_provider_*` keys below bind a model provider to a child-session
+`agent_dir`, `workspace_plugin_paths`, `standing_authorization_purpose`, `standing_authorization_tools` and
+`standing_authorization_ttl_secs`; the four `worker_provider_*` keys below bind a model provider to a child-session
 bridge ([octog/octog#156](https://github.com/octog/octog/issues/156), RFC 0006 §2.6 item 4 amendment).
 
 | Field | Semantics |

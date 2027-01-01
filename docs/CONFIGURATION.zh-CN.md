@@ -103,7 +103,7 @@
 ### `agent_defaults`
 
 `agent_defaults` 配置声明式 agent 及其派生的子会话。已有键为 `agent_dir`、`workspace_plugin_paths`、
-`standing_authorization_purpose`、`standing_authorization_engine_ids` 和 `standing_authorization_quota`；
+`standing_authorization_purpose`、`standing_authorization_tools` 和 `standing_authorization_ttl_secs`；
 下列四个 `worker_provider_*` 键把模型提供方绑定到子会话 bridge
 （[octog/octog#156](https://github.com/octog/octog/issues/156)，RFC 0006 §2.6 第 4 条修订）。
 
