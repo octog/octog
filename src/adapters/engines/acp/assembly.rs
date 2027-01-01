@@ -37,7 +37,12 @@ pub fn new_session_request(
     options: &SessionOptions,
     capabilities: &SessionCapabilities,
 ) -> NewSessionRequest {
-    session_request(options, capabilities, true)
+    session_request(
+        options,
+        capabilities,
+        true,
+        super::preset::CLAUDE_CODE.engine_id,
+    )
 }
 
 /// The `_meta.octog` key carrying the launch digest to the bridge.
@@ -67,12 +72,13 @@ pub(super) fn answered_manifest(
 /// so a bridge cannot influence the value octog compares against. The
 /// `session_id` is filled in by the driver once `session/new` answers.
 pub(super) fn launch_request(
+    engine_id: &str,
     options: &SessionOptions,
     capabilities: &SessionCapabilities,
     isolated: bool,
     mode: Option<&'static str>,
 ) -> Result<(NewSessionRequest, SetSessionModeRequest, String), AgentError> {
-    let request = session_request(options, capabilities, isolated);
+    let request = session_request(options, capabilities, isolated, engine_id);
     let digest = launch_digest(&request, mode)?;
     let mut request = request;
     let mut meta = request.meta.take().unwrap_or_default();
@@ -152,6 +158,7 @@ pub(super) fn session_request(
     options: &SessionOptions,
     capabilities: &SessionCapabilities,
     isolated: bool,
+    engine_id: &str,
 ) -> NewSessionRequest {
     // Direct mounts and the brain tool mount are two distinct sources that are both serialized
     // into `mcp_servers`; neither can widen the other (octog/octog#107 v1.2 §3). The brain
@@ -161,7 +168,7 @@ pub(super) fn session_request(
         servers.push(brain_tool_server(mount));
     }
     let mut request = NewSessionRequest::new(PathBuf::from(&options.workdir)).mcp_servers(servers);
-    if isolated && let Some(meta) = super::config::session_metadata(options.permission_mode) {
+    if isolated && let Some(meta) = super::config::session_metadata(engine_id) {
         request = request.meta(meta);
     }
     if let Some(spec) = &options.system_prompt
@@ -259,7 +266,12 @@ mod tests {
         );
         // The settings tier octog asks for rides in `_meta.claudeCode`, so
         // the bridge that receives a different tier answers a different echo.
-        let mut isolated = session_request(&options(), &capabilities(None), true);
+        let mut isolated = session_request(
+            &options(),
+            &capabilities(None),
+            true,
+            crate::adapters::engines::acp::preset::CLAUDE_CODE.engine_id,
+        );
         isolated = isolated.meta(
             serde_json::json!({"claudeCode": {"options": {
             "settingSources": []}}})
@@ -285,8 +297,14 @@ mod tests {
 
     #[test]
     fn launch_request_carries_one_digest_on_both_requests() {
-        let (new, set_mode, digest) =
-            launch_request(&options(), &capabilities(None), true, Some("default")).unwrap();
+        let (new, set_mode, digest) = launch_request(
+            crate::adapters::engines::acp::preset::CLAUDE_CODE.engine_id,
+            &options(),
+            &capabilities(None),
+            true,
+            Some("default"),
+        )
+        .unwrap();
         let echo = |request: &serde_json::Value| {
             request["_meta"]["octog"]["launchDigest"]
                 .as_str()
@@ -303,17 +321,36 @@ mod tests {
         assert_eq!(
             launch_digest(&sent, Some("default")).unwrap(),
             launch_digest(
-                &session_request(&options(), &capabilities(None), true),
+                &session_request(
+                    &options(),
+                    &capabilities(None),
+                    true,
+                    crate::adapters::engines::acp::preset::CLAUDE_CODE.engine_id,
+                ),
                 Some("default")
             )
             .unwrap()
         );
-        assert!(launch_request(&options(), &capabilities(None), true, None).is_err());
+        assert!(
+            launch_request(
+                crate::adapters::engines::acp::preset::CLAUDE_CODE.engine_id,
+                &options(),
+                &capabilities(None),
+                true,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn generic_transports_do_not_receive_preset_metadata() {
-        let request = session_request(&options(), &capabilities(None), false);
+        let request = session_request(
+            &options(),
+            &capabilities(None),
+            false,
+            crate::adapters::engines::acp::preset::CLAUDE_CODE.engine_id,
+        );
         assert!(
             serde_json::to_value(request)
                 .unwrap()
@@ -336,30 +373,41 @@ mod tests {
             options.validate().unwrap();
             let first = mode_id(CLAUDE_CODE.engine_id, &options);
             let second = mode_id(CODEX.engine_id, &options);
-            assert_eq!(first.is_some(), mode == PermissionMode::Default);
+            // RFC 0057 amendment: the claude bridge has no read-only or
+            // workspace-write id, so every admitted worker mode runs in `default`
+            // and the octog PEP, not the bridge mode, scopes the session.
+            assert_eq!(first, Some("default"));
             assert_eq!(second.is_some(), mode != PermissionMode::Default);
             assert!(mode_id("acp:other", &options).is_none());
-            assert_eq!(first.or(second), Some(expected));
+            assert_eq!(second.or(first), Some(expected));
             // The same id rides on the `session/set_mode` request the driver
             // sends, which is the shape the bridge acknowledges.
+            let claude_mode = first.unwrap();
             assert_eq!(
-                serde_json::to_value(SetSessionModeRequest::new("sid", expected)).unwrap(),
-                serde_json::json!({"sessionId":"sid","modeId":expected})
+                serde_json::to_value(SetSessionModeRequest::new("sid", claude_mode)).unwrap(),
+                serde_json::json!({"sessionId":"sid","modeId":claude_mode})
             );
             let new =
                 serde_json::to_value(new_session_request(&options, &capabilities(None))).unwrap();
-            if mode == PermissionMode::Default {
-                assert_eq!(
-                    new["_meta"]["claudeCode"]["options"],
-                    serde_json::json!({
-                        "settingSources": [], "settings":{"disableAllHooks":true},
-                        "strictMcpConfig":true,
-                        "allowDangerouslySkipPermissions":false
-                    })
-                );
-            } else {
-                assert!(new.get("_meta").is_none());
-            }
+            // The claude isolation block rides on `session/new` for every admitted
+            // mode, so a ReadOnly or WorkspaceWrite claude worker keeps it too.
+            assert_eq!(
+                new["_meta"]["claudeCode"]["options"],
+                serde_json::json!({
+                    "settingSources": [], "settings":{"disableAllHooks":true},
+                    "strictMcpConfig":true,
+                    "allowDangerouslySkipPermissions":false
+                })
+            );
+            // The codex bridge receives no claude block.
+            let codex_new = serde_json::to_value(session_request(
+                &options,
+                &capabilities(None),
+                true,
+                CODEX.engine_id,
+            ))
+            .unwrap();
+            assert!(codex_new.get("_meta").is_none());
         }
         options.role = SessionRole::Brain;
         options.permission_mode = PermissionMode::WorkspaceWrite;

@@ -6,6 +6,7 @@
 //! never compiled, linted or run.
 
 mod p23_approval_timeout;
+mod p23_d_claude_mode_mapping;
 mod p23_run_readiness;
 mod p23_surface_isolation;
 #[path = "p23_t3_dispatch.rs"]

@@ -118,11 +118,12 @@ ready = binary_ok && auth_ok && version_ok && set_mode_ok && isolation_ok
 brain_ready = ready && role == Brain && probe_ok
 ```
 
-Mode ids are strings in ACP. The mapping `PermissionMode::Default -> "default"` for claude and
-`PermissionMode::ReadOnly -> "read-only"`, `WorkspaceWrite -> "workspace-write"` for codex lives
-in the preset and is asserted by a serialized-request unit test; the RFC does not claim the ids
-are stable across bridge versions, which is why a rejection is a readiness category and not a
-panic.
+Mode ids are strings in ACP. The mapping lives in the preset and is asserted by a
+serialized-request unit test; for claude it is superseded by the 2027-01-01 amendment below
+(`ReadOnly` and `WorkspaceWrite` both map to `"default"`), while codex keeps
+`ReadOnly -> "read-only"` and `WorkspaceWrite -> "workspace-write"`. The RFC does not claim the
+ids are stable across bridge versions, which is why a rejection is a readiness category and not
+a panic.
 
 ## Permission enforcement point and bypass paths
 
@@ -139,6 +140,80 @@ panic.
 - **Not a boundary**: a `_meta` tool allowlist at `session/new`. It may be added later for a
   bridge with a documented allowlist that rejects unsupported fields, and even then it is a
   second gate, never a substitute for the PEP or the probe.
+
+### Amendment 2027-01-01: Claude worker mode mapping and mode-aware permission enforcement (octog/octog#162)
+
+This dated amendment fixes the claude worker mapping and the mode-aware Permission Enforcement
+Point (PEP) semantics for `acp:claude-code` (`@agentclientprotocol/claude-agent-acp@0.117.1`).
+It changes nothing for codex, brain sessions, or any other contract.
+
+**Mode mapping.** The claude bridge has no `read-only` or `workspace-write` mode id. Every
+admitted claude worker mode therefore runs in bridge mode `"default"`, where the bridge asks
+before changes, and octog's PEP decides each request from the session's admitted domain mode:
+
+| `PermissionMode` | claude (`acp:claude-code`) | codex (`acp:codex`) |
+| --- | --- | --- |
+| `Default` | `"default"` | unmapped (`None`, unchanged) |
+| `ReadOnly` | `"default"` | `"read-only"` (unchanged) |
+| `WorkspaceWrite` | `"default"` | `"workspace-write"` (unchanged) |
+
+The forbidden/unmapped list for claude is `acceptEdits`, `dontAsk`, `bypassPermissions`, `plan`
+and `auto`: no code path produces these ids for claude. `acceptEdits` is rejected because the
+bridge answers edit requests itself, so the octog PEP never sees them — a structural violation
+of the invariant that the PEP is the only release authority. Brain + `WorkspaceWrite` stays
+rejected by `SessionOptions::validate`, and brain sessions stay on `DenyAllTools`.
+
+**PEP semantics.**
+- *Mode provenance*: the decision reads the admitted domain mode from octog's own session
+  record (the `SessionOptions.permission_mode` the session was admitted with), never from the
+  bridge's echoed `currentModeId` or any bridge-reported state. The mode is per session;
+  there is no mutable mode state on the shared permission handler, so sessions sharing the
+  handler never see each other's mode.
+- *`ReadOnly` claude worker*: denies every `session/request_permission` for that session
+  before the configured handler is consulted, and records the refusal through the existing
+  audit path (`DeniedByPep`). This is **zero PEP grants**, not zero side effects: a
+  bridge-internal bypass remains the known bypass path above and is not closed here.
+- *`WorkspaceWrite` claude worker*: allows only an edit-class request (`Edit`, `Write`,
+  `NotebookEdit`, `MultiEdit`) whose single target path canonicalises to a regular file that
+  is a strict descendant of the session workdir, resolved against the real filesystem at
+  request time. It denies any `..` component, any symlink / junction / reparse-point
+  component on the path, any target equal to or outside the workdir, a non-existent target,
+  a directory or non-regular file, an empty or conflicting/multi-path `raw_input` shape the
+  rule cannot fully verify, and any canonicalisation failure. Indecision fails closed (deny).
+  Non-edit-class requests (Bash, MCP, WebFetch, unknown tools) are denied.
+- *`Default` claude worker*: keeps the configured Permission Handler's own decision; the mode
+  gate does not scope it. *Codex workers* keep their named-policy behaviour and mapping
+  (byte-identical to `main@dc1871f`); the mode gate applies only to `acp:claude-code` workers.
+- *Known limitation (TOCTOU)*: the path rule is checked in octog when the permission request
+  arrives; the child opens the target later. The race between check and use is recorded as a
+  known limitation and is never claimed to be eliminated by this amendment.
+
+**Metadata coverage and preconditions.** The claude isolation block
+(`settingSources: []`, `settings.disableAllHooks: true`, `strictMcpConfig: true`,
+`allowDangerouslySkipPermissions: false`) is attached to `session/new` for every admitted
+claude worker mode (Default, ReadOnly, WorkspaceWrite); it is keyed by engine, not by mode.
+Codex receives `None`, as before (its isolation rides on the isolated `CODEX_HOME`).
+`verify_isolation_preconditions` is not relaxed: the three claude preconditions still require
+the block and still fail closed with `attestation-failed` for an engine that cannot produce it.
+
+**Probe rows.** M-12 (ReadOnly) and M-13 (WorkspaceWrite) of octog/octog#162 require, on
+native Windows with the real pinned bridge: `session/new` + `session/set_mode("default")`
+succeeds, the isolation metadata is present, and one edit-class `session/request_permission`
+driven through the bridge reaches the octog PEP. ReadOnly: denied, zero grants, no file
+digest change under or outside the worktree. WorkspaceWrite: the in-worktree edit is allowed
+and the file changes; the out-of-worktree edit is denied and the target is unchanged.
+Driving such a request needs a model turn; when the environment cannot drive one, the row is
+recorded as BLOCKED or NOT_RUN, never PASS, and no real model turn or child turn is claimed.
+If the bridge under `default` does not route an edit through `session/request_permission`,
+the premise of this amendment is falsified and a new decision is required; do not switch to
+`acceptEdits`.
+
+**Resolved open question.** Whether `PermissionMode::ReadOnly` is valid for a `Worker` role
+is resolved: it is a valid worker mode (the review worker is the natural case), admitted in
+bridge mode `"default"` and scoped solely by octog's PEP. Under this amendment's deny-ALL
+rule a ReadOnly worker receives zero PEP grants; whether a review worker remains usable
+under deny-ALL is not claimed. A read-class exception is deferred to a future amendment with
+its own classifier semantics and probe evidence.
 
 ## Brain confinement probe
 
@@ -491,8 +566,9 @@ sufficient by construction" was withdrawn in favour of "sufficient after the rou
   the amendment and §1.4 is edited here either way.
 - The exact claude `_meta` path for disabling hooks (the RFC only requires "hooks disabled").
   The D-T2b implementation must pin the bridge version and document the field it uses.
-- Whether `PermissionMode::ReadOnly` is ever valid for a `Worker` role in polly's roster; the
-  review worker is the natural case, but polly's current `config.yaml` does not request it.
+- Resolved by the 2027-01-01 amendment: `PermissionMode::ReadOnly` is valid for a `Worker` role
+  (the review worker is the natural case); it is admitted in claude bridge mode `"default"` and
+  scoped by octog's PEP, with zero PEP grants under deny-ALL.
 
 # Future possibilities
 

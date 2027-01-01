@@ -44,9 +44,17 @@ impl AcpPreset {
     }
 
     /// A mode is meaningful only for its pinned bridge. Never fall back on rejection.
+    ///
+    /// RFC 0057 amendment (2027-01-01): the claude bridge has no read-only or
+    /// workspace-write mode id. Both worker modes therefore run in `default`, where
+    /// the bridge asks before every change, and octog's Permission Enforcement Point
+    /// decides every request from the session's admitted domain mode. `acceptEdits`,
+    /// `dontAsk`, `bypassPermissions`, `plan` and `auto` are deliberately unmapped.
     pub(super) fn mode_id(&self, mode: PermissionMode) -> Option<&'static str> {
         match mode {
-            PermissionMode::Default if self.engine_id == preset::CLAUDE_CODE.engine_id => {
+            PermissionMode::Default | PermissionMode::ReadOnly | PermissionMode::WorkspaceWrite
+                if self.engine_id == preset::CLAUDE_CODE.engine_id =>
+            {
                 Some("default")
             }
             PermissionMode::ReadOnly if self.engine_id == preset::CODEX.engine_id => {
@@ -61,9 +69,14 @@ impl AcpPreset {
 }
 
 pub(super) fn session_metadata(
-    mode: PermissionMode,
+    engine_id: &str,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    (mode == PermissionMode::Default).then(|| {
+    // The claude isolation block is attached for every admitted mode, so a
+    // ReadOnly or WorkspaceWrite claude worker keeps `settingSources: []`, disabled
+    // hooks and `strictMcpConfig` exactly like a Default one (RFC 0057 amendment).
+    // Other bridges receive nothing here; the codex isolation is carried by its
+    // isolated `CODEX_HOME`, not by `session/new` metadata.
+    (engine_id == preset::CLAUDE_CODE.engine_id).then(|| {
         serde_json::Map::from_iter([(
             "claudeCode".to_owned(),
             serde_json::json!({"options": {
@@ -470,7 +483,7 @@ const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpEngineConfig {
     // The isolation test observes session/new before set_mode can overwrite a user setting.
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(super) initial_mode: std::sync::Arc<std::sync::OnceLock<String>>,
     command: String,
     args: Vec<String>,
@@ -504,7 +517,7 @@ impl AcpEngineConfig {
     /// Builds a configuration for `command`, with profiles under `data_dir`.
     pub fn new(command: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
-            #[cfg(all(test, windows))]
+            #[cfg(test)]
             initial_mode: Default::default(),
             command: command.into(),
             args: Vec::new(),
@@ -778,20 +791,20 @@ impl AcpEngineConfig {
             let holds = match precondition {
                 IsolationPrecondition::ClaudeSettingSourcesEmpty => {
                     engine_id == preset::CLAUDE_CODE.engine_id
-                        && session_metadata(options.permission_mode).is_some_and(|meta| {
+                        && session_metadata(engine_id).is_some_and(|meta| {
                             meta["claudeCode"]["options"]["settingSources"] == serde_json::json!([])
                         })
                 }
                 IsolationPrecondition::ClaudeHooksDisabled => {
                     engine_id == preset::CLAUDE_CODE.engine_id
-                        && session_metadata(options.permission_mode).is_some_and(|meta| {
+                        && session_metadata(engine_id).is_some_and(|meta| {
                             meta["claudeCode"]["options"]["settings"]["disableAllHooks"]
                                 == serde_json::json!(true)
                         })
                 }
                 IsolationPrecondition::ClaudeStrictMcpConfig => {
                     engine_id == preset::CLAUDE_CODE.engine_id
-                        && session_metadata(options.permission_mode).is_some_and(|meta| {
+                        && session_metadata(engine_id).is_some_and(|meta| {
                             meta["claudeCode"]["options"]["strictMcpConfig"]
                                 == serde_json::json!(true)
                         })
@@ -1189,6 +1202,151 @@ mod tests {
 
     /// A command that exists on every supported host, so resolution is not what is under test.
     const SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
+
+    /// M-02: every admitted claude worker mode runs in `default`; the codex mapping
+    /// is byte-identical to `main` (RFC 0057 amendment, 2027-01-01).
+    #[test]
+    fn claude_worker_modes_map_to_default_and_codex_is_unchanged() {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+        ] {
+            assert_eq!(preset::CLAUDE_CODE.mode_id(mode), Some("default"));
+        }
+        assert_eq!(preset::CODEX.mode_id(PermissionMode::Default), None);
+        assert_eq!(
+            preset::CODEX.mode_id(PermissionMode::ReadOnly),
+            Some("read-only")
+        );
+        assert_eq!(
+            preset::CODEX.mode_id(PermissionMode::WorkspaceWrite),
+            Some("workspace-write")
+        );
+    }
+
+    /// M-02 (admission path): `prepare_session` refuses nothing with
+    /// `mode-unsupported` for the modes each pinned bridge admits.
+    #[test]
+    fn claude_and_codex_worker_modes_are_admitted_without_mode_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().canonicalize().unwrap();
+        for (engine, modes) in [
+            (
+                preset::CLAUDE_CODE,
+                vec![
+                    PermissionMode::Default,
+                    PermissionMode::ReadOnly,
+                    PermissionMode::WorkspaceWrite,
+                ],
+            ),
+            (
+                preset::CODEX,
+                vec![PermissionMode::ReadOnly, PermissionMode::WorkspaceWrite],
+            ),
+        ] {
+            for mode in modes {
+                let mut config = AcpEngineConfig::new(SHELL, dir.path());
+                let mut options = SessionOptions {
+                    role: SessionRole::Worker,
+                    permission_mode: mode,
+                    workdir: workdir.display().to_string(),
+                    ..SessionOptions::default()
+                };
+                config
+                    .prepare_session(engine.engine_id, &mut options)
+                    .unwrap_or_else(|error| {
+                        panic!("{} {mode:?} must be admitted: {error:?}", engine.engine_id);
+                    });
+            }
+        }
+    }
+
+    /// M-03: the wider bridge modes have no representation in the claude mapping.
+    #[test]
+    fn claude_mapping_contains_no_forbidden_mode_literal() {
+        let source = include_str!("config.rs");
+        for forbidden in [
+            "\"acceptEdits\"",
+            "\"dontAsk\"",
+            "\"bypassPermissions\"",
+            "\"plan\"",
+            "\"auto\"",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "the claude mapping must never produce {forbidden}"
+            );
+        }
+    }
+
+    /// M-04: the claude isolation metadata is mode-independent, so it covers Default,
+    /// ReadOnly and WorkspaceWrite; the codex bridge receives none.
+    #[test]
+    fn claude_session_metadata_covers_every_worker_mode_and_codex_gets_none() {
+        let meta = session_metadata(preset::CLAUDE_CODE.engine_id).expect("claude block");
+        let options = &meta["claudeCode"]["options"];
+        assert_eq!(options["settingSources"], serde_json::json!([]));
+        assert_eq!(
+            options["settings"]["disableAllHooks"],
+            serde_json::json!(true)
+        );
+        assert_eq!(options["strictMcpConfig"], serde_json::json!(true));
+        assert_eq!(
+            options["allowDangerouslySkipPermissions"],
+            serde_json::json!(false)
+        );
+        assert!(session_metadata(preset::CODEX.engine_id).is_none());
+        assert!(session_metadata("acp:other").is_none());
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+        ] {
+            // Every admitted mode is mapped and keeps the claude metadata: the two
+            // facts are not conditioned on each other.
+            assert_eq!(preset::CLAUDE_CODE.mode_id(mode), Some("default"));
+            assert!(session_metadata(preset::CLAUDE_CODE.engine_id).is_some());
+        }
+    }
+
+    /// M-05: the claude preconditions hold for every worker mode and stay strict: a
+    /// non-claude engine cannot produce the claude metadata and is refused.
+    #[test]
+    fn claude_isolation_preconditions_pass_for_every_worker_mode_and_stay_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().canonicalize().unwrap();
+        let config = AcpEngineConfig::new(SHELL, dir.path());
+        let options_in = |mode: PermissionMode| SessionOptions {
+            role: SessionRole::Worker,
+            permission_mode: mode,
+            workdir: workdir.display().to_string(),
+            ..SessionOptions::default()
+        };
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+        ] {
+            assert_eq!(
+                config.verify_isolation_preconditions(
+                    preset::CLAUDE_CODE.engine_id,
+                    &options_in(mode),
+                    &CLAUDE_ISOLATION,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                config.verify_isolation_preconditions(
+                    preset::CODEX.engine_id,
+                    &options_in(mode),
+                    &CLAUDE_ISOLATION,
+                ),
+                Err(ReadinessReason::AttestationFailed),
+                "a non-claude engine must never satisfy the claude preconditions"
+            );
+        }
+    }
 
     #[test]
     fn runs_never_inherit_settings_or_share_bridge_homes() {

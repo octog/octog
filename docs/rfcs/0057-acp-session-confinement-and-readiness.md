@@ -94,9 +94,10 @@ ready = binary_ok && auth_ok && version_ok && set_mode_ok && isolation_ok
 brain_ready = ready && role == Brain && probe_ok
 ```
 
-ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude）、`PermissionMode::ReadOnly -> "read-only"`、
-`WorkspaceWrite -> "workspace-write"`（codex）的映射放在预设里，由序列化请求的单元测试断言；本 RFC 不宣称
-这些 id 跨桥版本稳定，这正是拒绝被归为就绪类别而非 panic 的原因。
+ACP 中模式 id 是字符串。映射放在预设里，由序列化请求的单元测试断言；对 claude 而言，它被下文 2027-01-01
+修正案取代（`ReadOnly` 与 `WorkspaceWrite` 都映射为 `"default"`），codex 保持
+`ReadOnly -> "read-only"`、`WorkspaceWrite -> "workspace-write"`。本 RFC 不宣称这些 id 跨桥版本稳定，
+这正是拒绝被归为就绪类别而非 panic 的原因。
 
 ## 权限执行点与绕过路径
 
@@ -107,6 +108,61 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
   这就是下文探针的目的。探针失败的桥不是 brain-ready；octog 不会假装相反。
 - **不是边界**：`session/new` 时的 `_meta` 工具 allowlist。将来可为有文档化、会拒绝不支持字段的 allowlist 的
   桥加上，但即便如此它是第二道门，永不替代 PEP 或探针。
+
+### 修正案（2027-01-01）：Claude worker 模式映射与模式感知权限执行（octog/octog#162）
+
+本有日期修正案确定 `acp:claude-code`（`@agentclientprotocol/claude-agent-acp@0.117.1`）的 claude worker
+映射与模式感知权限执行点（PEP）语义。它不改变 codex、brain 会话或任何其他合同。
+
+**模式映射。** claude 桥没有 `read-only` 或 `workspace-write` 模式 id。因此每个被接纳的 claude worker 模式
+都在桥模式 `"default"` 下运行（桥在改动前询问），由 octog 的 PEP 根据会话被接纳的领域模式决定每个请求：
+
+| `PermissionMode` | claude（`acp:claude-code`） | codex（`acp:codex`） |
+| --- | --- | --- |
+| `Default` | `"default"` | 不映射（`None`，不变） |
+| `ReadOnly` | `"default"` | `"read-only"`（不变） |
+| `WorkspaceWrite` | `"default"` | `"workspace-write"`（不变） |
+
+claude 的禁止/不映射列表为 `acceptEdits`、`dontAsk`、`bypassPermissions`、`plan`、`auto`：没有任何代码路径会为
+claude 生成这些 id。`acceptEdits` 被拒绝，因为桥会自行应答编辑请求，octog PEP 永远看不到它们——这从结构上
+违反"PEP 是唯一放行权威"的不变量。`Brain` + `WorkspaceWrite` 仍被 `SessionOptions::validate` 拒绝，brain 会话
+仍使用 `DenyAllTools`。
+
+**PEP 语义。**
+- *模式来源*：决定读取 octog 自己会话记录中被接纳的领域模式（会话被接纳时的 `SessionOptions.permission_mode`），
+  绝不读取桥回显的 `currentModeId` 或任何桥报告的状态。模式按会话独立；共享的权限处理器上没有可变模式状态，
+  共享该处理器的会话永远看不到彼此的模式。
+- *`ReadOnly` claude worker*：在咨询配置的处理器之前，拒绝该会话的每个 `session/request_permission`，并通过既有
+  审计路径记录拒绝（`DeniedByPep`）。这是**零 PEP 授权**，不是零副作用：桥内部绕过仍是上文的已知绕过路径，
+  本次修正不关闭它。
+- *`WorkspaceWrite` claude worker*：只允许编辑类请求（`Edit`、`Write`、`NotebookEdit`、`MultiEdit`），且其
+  单一目标路径在请求时刻针对真实文件系统规范化后是会话 workdir 的严格后代常规文件。它拒绝任何 `..` 分量、
+  路径上任何符号链接/联接点/重解析点分量、等于或位于 workdir 之外的目标、不存在的目标、目录或非常规文件、
+  规则无法完整验证的空或冲突/多路径 `raw_input` 形状，以及任何规范化失败。无法确定即失败关闭（拒绝）。非编辑类
+  请求（Bash、MCP、WebFetch、未知工具）一律拒绝。
+- *`Default` claude worker*：保留配置的 Permission Handler 自己的决定；模式门不限定它。*Codex worker* 保持其
+  命名策略行为与映射（与 `main@dc1871f` 逐字节一致）；模式门只作用于 `acp:claude-code` worker。
+- *已知限制（TOCTOU）*：路径规则在权限请求到达时由 octog 检查，子进程稍后才打开目标。检查与使用之间的竞态
+  被记录为已知限制，本修正案从不宣称其已被消除。
+
+**元数据覆盖与前置条件。** claude 隔离块（`settingSources: []`、`settings.disableAllHooks: true`、
+`strictMcpConfig: true`、`allowDangerouslySkipPermissions: false`）对每个被接纳的 claude worker 模式
+（Default、ReadOnly、WorkspaceWrite）都随 `session/new` 发送；它按 engine 而不是按模式决定。codex 照旧收到
+`None`（其隔离依赖隔离的 `CODEX_HOME`）。`verify_isolation_preconditions` 未被放宽：三个 claude 前置条件仍要求
+该块，且对无法生成它的 engine 仍以 `attestation-failed` 失败关闭。
+
+**探针行。** octog/octog#162 的 M-12（ReadOnly）与 M-13（WorkspaceWrite）要求在原生 Windows 上使用真实 pinned 桥：
+`session/new` + `session/set_mode("default")` 成功、隔离元数据存在，并且一个经桥驱动的编辑类
+`session/request_permission` 到达 octog PEP。ReadOnly：被拒绝、零授权、worktree 内外文件摘要均不变。
+WorkspaceWrite：worktree 内编辑被允许且文件改变；worktree 外编辑被拒绝且目标不变。驱动这样的请求需要一次模型
+turn；当环境无法驱动时，该行记录为 BLOCKED 或 NOT_RUN，绝不记为 PASS，也不宣称任何真实模型 turn 或子 turn。
+如果桥在 `default` 下不把编辑经 `session/request_permission` 路由，本修正案的前提即被证伪，需要新的决定；
+不得改用 `acceptEdits`。
+
+**已解决的未决问题。** `PermissionMode::ReadOnly` 对 `Worker` 角色是否合法的问题已解决：它是合法的 worker 模式
+（review worker 是自然场景），在桥模式 `"default"` 下被接纳，并仅由 octog 的 PEP 限定。在本修正案的 deny-ALL
+规则下，ReadOnly worker 获得零 PEP 授权；不宣称 review worker 在 deny-ALL 下仍可用。读类例外推迟到未来的修正案，
+届时应带有自己的分类器语义与探针证据。
 
 ## brain 约束探针
 
@@ -363,8 +419,8 @@ cross-debate 记录（三个独立立场：安全优先、最小范围、ACP 现
 - RFC 0006 §1.4 的三个类别是否本意为穷尽。本 RFC 把它们视为示例并扩展列表；若评审认为列表封闭，本 RFC
   即为修订，且 §1.4 在此一并编辑。
 - claude 禁用 hooks 的确切 `_meta` 路径（RFC 只要求"禁用 hooks"）。D-T2b 实现必须 pin 桥版本并记录所用字段。
-- `PermissionMode::ReadOnly` 对 polly 名册中的 `Worker` 角色是否会有合法用途；review worker 是自然场景，
-  但 polly 当前 `config.yaml` 未请求它。
+- 已由 2027-01-01 修正案解决：`PermissionMode::ReadOnly` 对 `Worker` 角色是合法的（review worker 是自然场景）；
+  它在 claude 桥的 `"default"` 模式下被接纳，并由 octog 的 PEP 限定，在 deny-ALL 规则下为零 PEP 授权。
 
 # 未来可能性
 

@@ -55,11 +55,11 @@ use crate::contracts::events::AgentEvent;
 use crate::contracts::harness::ReadinessReason;
 use crate::contracts::models::{EffortTier, SessionId, TaskId, Track};
 use crate::contracts::permissions::{PermissionDecision, PermissionRequest};
-use crate::contracts::ports::SessionRole;
 use crate::contracts::ports::{
     AgentSession, DenialExit, DenialSource, ExecutionEnginePort, PermissionDenial,
     PermissionHandler, SessionOptions, ToolOperationLedger,
 };
+use crate::contracts::ports::{PermissionMode, SessionRole};
 use crate::contracts::readiness::CapabilityManifest;
 use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::permission::DenyAllTools;
@@ -1071,6 +1071,7 @@ async fn run_session(
                 .clone()
                 .unwrap_or_else(|| state.options.clone());
             match assembly::launch_request(
+                engine_id,
                 &launch_options,
                 &response.agent_capabilities.session_capabilities,
                 state.config.is_isolated(),
@@ -1114,7 +1115,7 @@ async fn run_session(
             return Ok(());
         }
         Ok(Ok(response)) => {
-            #[cfg(all(test, windows))]
+            #[cfg(test)]
             if let Some(modes) = &response.modes {
                 let _ = state
                     .config
@@ -1453,6 +1454,36 @@ async fn handle_permission_request(
 
     // Native ACP calls never inherit the worker's grant or an interactive approval.
     // Governed orchestration tools are handled separately by the tool executor.
+    //
+    // RFC 0057 amendment (2027-01-01): the claude bridge has no read-only or
+    // workspace-write mode id, so a claude worker runs in `default` and the
+    // admitted domain mode below, not the bridge's echo, scopes the decision:
+    // ReadOnly grants nothing; WorkspaceWrite grants only an edit-class call
+    // whose target is a strict descendant of the session workdir. The bridge's
+    // `currentModeId` is never consulted.
+    if !brain
+        && state.engine_id == self::preset::CLAUDE_CODE.engine_id
+        && !claude_worker_mode_allows(
+            state.options.permission_mode,
+            &decision_request.normalized_tool_name,
+            &decision_request.raw_input,
+            &state.workdir,
+        )
+    {
+        state
+            .audit_refusal(
+                &request,
+                session_hash,
+                Some(&decision_request.normalized_tool_name),
+                DenialExit::DeniedByPep,
+            )
+            .await;
+        debug!(
+            engine = state.engine_id,
+            "permission denied by the admitted worker mode"
+        );
+        return reject_response(&request);
+    }
     let handler: &dyn PermissionHandler = if brain {
         &DenyAllTools
     } else {
@@ -1507,6 +1538,133 @@ async fn handle_permission_request(
             reject_response(&request)
         }
     }
+}
+
+/// Whether a claude worker's admitted domain mode lets this permission request reach the
+/// configured handler at all (RFC 0057 amendment, 2027-01-01).
+///
+/// `ReadOnly` grants nothing: every request is denied before the handler is consulted.
+/// `WorkspaceWrite` lets only an edit-class call through, and only when its single
+/// target path canonicalises to a strict descendant of `workdir` with no `..`
+/// component and no symlink / junction on the way; anything that cannot be proven is
+/// denied. `Default` is not scoped here (brain sessions never reach this function and
+/// a Default worker keeps the handler's own decision).
+///
+/// The decision is made from the session's admitted mode, never from the bridge's
+/// echoed `currentModeId`.
+fn claude_worker_mode_allows(
+    mode: PermissionMode,
+    normalized_tool_name: &str,
+    raw_input: &str,
+    workdir: &std::path::Path,
+) -> bool {
+    match mode {
+        PermissionMode::ReadOnly => return false,
+        PermissionMode::Default => return true,
+        PermissionMode::WorkspaceWrite => {}
+    }
+    if !is_edit_class_tool(normalized_tool_name) {
+        return false;
+    }
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(raw_input) else {
+        return false;
+    };
+    let Some(target) = edit_target_path(&input) else {
+        return false;
+    };
+    edit_target_inside_workdir(workdir, &target)
+}
+
+/// The claude tools that modify files. Everything else (Bash, MCP, WebFetch, ...)
+/// is not an edit and is denied under `WorkspaceWrite`.
+fn is_edit_class_tool(name: &str) -> bool {
+    matches!(name, "Edit" | "Write" | "NotebookEdit" | "MultiEdit")
+}
+
+/// The single target path of an edit-class input. An input that carries none of the
+/// known path keys, or more than one distinct value, has no provable single target
+/// and yields `None`.
+fn edit_target_path(input: &serde_json::Value) -> Option<String> {
+    const KEYS: [&str; 4] = ["file_path", "filePath", "path", "notebook_path"];
+    let mut found: Option<String> = None;
+    for key in KEYS {
+        let Some(value) = input.get(key) else {
+            continue;
+        };
+        let text = value.as_str()?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        if let Some(previous) = &found
+            && previous != text
+        {
+            return None;
+        }
+        found = Some(text.to_owned());
+    }
+    found
+}
+
+/// Whether `target` resolves to a regular file strictly inside `workdir`, checked
+/// against the real filesystem at decision time. Fails closed: a `..` component,
+/// a symlink / junction on the path, a target equal to or outside `workdir`, a
+/// canonicalisation failure, or a non-regular file all deny.
+fn edit_target_inside_workdir(workdir: &std::path::Path, target: &str) -> bool {
+    let candidate = std::path::Path::new(target);
+    if candidate
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workdir.join(candidate)
+    };
+    // Reject any symlink on the way before canonicalising, so a link inside the
+    // worktree cannot point the edit outside it.
+    let mut cursor = std::path::PathBuf::new();
+    for component in joined.components() {
+        // A Windows verbatim prefix (`\\?\C:`) is not a filesystem object on its
+        // own and cannot be a link; probing it fails with "incorrect function".
+        if matches!(component, std::path::Component::Prefix(_)) {
+            cursor.push(component);
+            continue;
+        }
+        cursor.push(component);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(meta) if is_reparse_point(&meta) => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    let Ok(canonical_workdir) = workdir.canonicalize() else {
+        return false;
+    };
+    let Ok(canonical_target) = joined.canonicalize() else {
+        return false;
+    };
+    if !canonical_target.starts_with(&canonical_workdir) || canonical_target == canonical_workdir {
+        return false;
+    }
+    std::fs::metadata(&canonical_target)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+/// Windows reparse points (junctions, mount points) are not symlinks for
+/// `file_type().is_symlink()`; `FILE_ATTRIBUTE_REPARSE_POINT` is the 0x400 bit.
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Resolves the tool the request asks to authorize, or explains why it cannot be trusted.
@@ -2003,8 +2161,379 @@ mod tests {
         RequestPermissionRequest::new("session-1", ToolCallUpdate::new("call-1", fields), options)
     }
 
+    /// A permission request carrying a JSON `raw_input`, the shape an edit-class
+    /// tool call arrives in.
+    fn request_with_input(name: &str, raw_input: serde_json::Value) -> RequestPermissionRequest {
+        let fields = ToolCallUpdateFields::new()
+            .name(name.to_owned())
+            .raw_input(raw_input);
+        RequestPermissionRequest::new(
+            "session-1",
+            ToolCallUpdate::new("call-1", fields),
+            vec![
+                option("yes", PermissionOptionKind::AllowOnce),
+                option("no", PermissionOptionKind::RejectOnce),
+            ],
+        )
+    }
+
     fn option(id: &'static str, kind: PermissionOptionKind) -> PermissionOption {
         PermissionOption::new(id, id.to_string(), kind)
+    }
+
+    /// A permissive worker handler that counts its calls, so a test can prove the
+    /// mode gate decided before the handler was consulted.
+    struct AllowAll(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl PermissionHandler for AllowAll {
+        async fn decide(
+            &self,
+            _: &PermissionRequest,
+        ) -> Result<PermissionDecision, crate::contracts::errors::PermissionError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(PermissionDecision::AllowOnce)
+        }
+    }
+
+    fn worker_state(
+        engine_id: &'static str,
+        mode: PermissionMode,
+        workdir: PathBuf,
+        handler: Arc<dyn PermissionHandler>,
+    ) -> DriverState {
+        DriverState {
+            engine_id,
+            config: AcpEngineConfig::new("unused", "."),
+            workdir,
+            track: Track::Chat,
+            options: SessionOptions {
+                role: SessionRole::Worker,
+                permission_mode: mode,
+                ..SessionOptions::default()
+            },
+            session_id: Arc::new(Mutex::new(Some("session-1".to_owned()))),
+            events: Arc::new(Mutex::new(None)),
+            lost_tool_event: AtomicBool::new(false),
+            text: Arc::new(Mutex::new(String::new())),
+            names: Arc::new(Mutex::new(HashMap::new())),
+            permission: handler,
+            brain_mount: None,
+            mounted_brain: Arc::new(Mutex::new(None)),
+            launch_options: Mutex::new(None),
+            turn_scope: None,
+            audit: DenialAudit {
+                ledger: None,
+                observer: None,
+            },
+        }
+    }
+
+    /// RFC 0057 amendment (M-02/M-03): every admitted claude worker mode maps to
+    /// `default`; the claude mapping never yields a wider bridge mode.
+    #[test]
+    fn claude_maps_every_worker_mode_to_default_and_never_to_a_wider_mode() {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+        ] {
+            assert_eq!(preset::CLAUDE_CODE.mode_id(mode), Some("default"));
+        }
+        // The forbidden family has no representation in the mapping function.
+        let source = include_str!("config.rs");
+        for forbidden in [
+            "\"acceptEdits\"",
+            "\"dontAsk\"",
+            "\"bypassPermissions\"",
+            "\"plan\"",
+            "\"auto\"",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "the claude mapping must never produce {forbidden}"
+            );
+        }
+        // The codex mapping is unchanged.
+        assert_eq!(
+            preset::CODEX.mode_id(PermissionMode::ReadOnly),
+            Some("read-only")
+        );
+        assert_eq!(
+            preset::CODEX.mode_id(PermissionMode::WorkspaceWrite),
+            Some("workspace-write")
+        );
+        assert_eq!(preset::CODEX.mode_id(PermissionMode::Default), None);
+    }
+
+    /// M-06 / M-08: a ReadOnly claude worker is denied every permission request,
+    /// whatever the tool class, the configured handler is never consulted, and the
+    /// denial is audited through the existing refusal path.
+    #[tokio::test]
+    async fn a_read_only_claude_worker_is_denied_everything_before_the_handler() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refusals = Arc::new(Refusals::default());
+        let mut state = worker_state(
+            preset::CLAUDE_CODE.engine_id,
+            PermissionMode::ReadOnly,
+            ".".into(),
+            Arc::new(AllowAll(calls.clone())),
+        );
+        state.audit.ledger = Some(refusals.clone());
+        let answer = serde_json::to_value(reject_response(&request(
+            Some("Write"),
+            vec![option("no", PermissionOptionKind::RejectOnce)],
+        )))
+        .unwrap();
+        let edit = request_with_input("Edit", serde_json::json!({"file_path": "src/lib.rs"}));
+        let bash = request_with_input("Bash", serde_json::json!({"command": "ls"}));
+        let unknown = request_with_input("unknown_tool", serde_json::json!({"x": 1}));
+        for req in [edit, bash, unknown] {
+            let response = handle_permission_request(&state, req).await;
+            assert_eq!(serde_json::to_value(response).unwrap(), answer);
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the handler must not be consulted"
+        );
+        let rows = refusals.0.lock().unwrap();
+        assert_eq!(rows.len(), 3, "every denial must be recorded");
+        for row in rows.iter() {
+            assert_eq!(row.source, DenialSource::Acp);
+            assert_eq!(row.exit, DenialExit::DeniedByPep);
+        }
+    }
+
+    /// M-07 / M-09: WorkspaceWrite allows only an edit whose target is a regular file
+    /// strictly inside the workdir, and a ReadOnly sibling sharing the same handler,
+    /// interleaved with every request, never inherits it.
+    #[tokio::test]
+    async fn a_workspace_write_claude_worker_allows_only_in_worktree_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().canonicalize().unwrap();
+        std::fs::write(workdir.join("in.rs"), "x").unwrap();
+        let sub = workdir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("deep.rs"), "x").unwrap();
+        let outside = dir.path().parent().unwrap().join("outside-162.txt");
+        std::fs::write(&outside, "x").unwrap();
+
+        let cases: Vec<(&str, serde_json::Value, bool)> = vec![
+            ("Edit", serde_json::json!({"file_path": "in.rs"}), true),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "sub/deep.rs"}),
+                true,
+            ),
+            // A case variant on Windows resolves to the same in-work file through the
+            // real filesystem, so it is the same permitted target, not an escape.
+            #[cfg(windows)]
+            ("Edit", serde_json::json!({"file_path": "IN.RS"}), true),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "missing.rs"}),
+                false,
+            ),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "../outside-162.txt"}),
+                false,
+            ),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "sub/../../outside-162.txt"}),
+                false,
+            ),
+            (
+                "Edit",
+                serde_json::json!({"file_path": outside.to_str().unwrap()}),
+                false,
+            ),
+            ("Edit", serde_json::json!({"file_path": "sub"}), false),
+            ("Edit", serde_json::json!({"file_path": ""}), false),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "in.rs", "path": "sub/deep.rs"}),
+                false,
+            ),
+            ("Edit", serde_json::json!({"command": "ls"}), false),
+            ("Bash", serde_json::json!({"file_path": "in.rs"}), false),
+            ("Write", serde_json::json!({"file_path": "in.rs"}), true),
+        ];
+        // A link inside the worktree that points outside it must be denied on every
+        // platform: a directory symlink on Unix, a junction on Windows (a file symlink
+        // needs a privilege the test host may not have). Where neither can be created
+        // the case is skipped and the row is reported as NOT_RUN by the test name.
+        // The target is a sibling of the workdir (outside it), exactly like an escape.
+        let linked_dir = dir.path().parent().unwrap().join("linked-dir-162");
+        std::fs::create_dir(&linked_dir).unwrap();
+        std::fs::write(linked_dir.join("via-link.rs"), "x").unwrap();
+        let link = workdir.join("link");
+        #[cfg(windows)]
+        let symlink_case = junction(&link, &linked_dir).then(|| {
+            (
+                "Edit",
+                serde_json::json!({"file_path": "link/via-link.rs"}),
+                false,
+            )
+        });
+        #[cfg(windows)]
+        assert!(
+            symlink_case.is_some(),
+            "the Windows junction control must be created; a skipped case is not a pass (M-07)"
+        );
+        #[cfg(not(windows))]
+        let symlink_case = {
+            dir_symlink(&linked_dir, &link);
+            Some((
+                "Edit",
+                serde_json::json!({"file_path": "link/via-link.rs"}),
+                false,
+            ))
+        };
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler: Arc<dyn PermissionHandler> = Arc::new(AllowAll(calls.clone()));
+        let state = worker_state(
+            preset::CLAUDE_CODE.engine_id,
+            PermissionMode::WorkspaceWrite,
+            workdir.clone(),
+            handler.clone(),
+        );
+        let sibling = worker_state(
+            preset::CLAUDE_CODE.engine_id,
+            PermissionMode::ReadOnly,
+            workdir.clone(),
+            handler,
+        );
+        let allow = serde_json::to_value(allow_response("yes".to_owned())).unwrap();
+        let reject = serde_json::to_value(reject_response(&request(
+            Some("Edit"),
+            vec![option("no", PermissionOptionKind::RejectOnce)],
+        )))
+        .unwrap();
+        let mut expected_handler_calls = 0usize;
+        for (name, input, allowed) in cases.into_iter().chain(symlink_case) {
+            let rendered = input.to_string();
+            // Interleave the ReadOnly sibling first: it is denied without reaching
+            // the shared handler, so the WorkspaceWrite mode never leaks into it.
+            let sibling_response =
+                handle_permission_request(&sibling, request_with_input(name, input.clone())).await;
+            assert_eq!(
+                serde_json::to_value(sibling_response).unwrap(),
+                reject,
+                "ReadOnly sibling {name} {rendered} must be denied"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                expected_handler_calls,
+                "ReadOnly sibling {name} {rendered} must not reach the handler"
+            );
+            let response = handle_permission_request(&state, request_with_input(name, input)).await;
+            let value = serde_json::to_value(response).unwrap();
+            if allowed {
+                expected_handler_calls += 1;
+                assert_eq!(value, allow, "{name} {rendered} must reach the handler");
+            } else {
+                assert_eq!(
+                    value, reject,
+                    "{name} {rendered} must be denied by the mode gate"
+                );
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), expected_handler_calls);
+        let _ = std::fs::remove_dir_all(&linked_dir);
+    }
+
+    /// M-08: a ReadOnly session whose bridge later echoes `acceptEdits` still decides
+    /// with the admitted domain mode; the bridge echo is never consulted.
+    #[tokio::test]
+    async fn a_forged_bridge_mode_echo_cannot_widen_the_admitted_read_only_mode() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = worker_state(
+            preset::CLAUDE_CODE.engine_id,
+            PermissionMode::ReadOnly,
+            ".".into(),
+            Arc::new(AllowAll(calls.clone())),
+        );
+        // The one place the bridge's `currentModeId` lands is this test-only echo cell,
+        // filled from the `session/new` response. Feeding it a wider mode changes nothing.
+        state
+            .config
+            .initial_mode
+            .set("acceptEdits".to_owned())
+            .unwrap();
+        let reject = serde_json::to_value(reject_response(&request(
+            Some("Edit"),
+            vec![option("no", PermissionOptionKind::RejectOnce)],
+        )))
+        .unwrap();
+        let response = handle_permission_request(
+            &state,
+            request_with_input("Edit", serde_json::json!({"file_path": "in.rs"})),
+        )
+        .await;
+        assert_eq!(serde_json::to_value(response).unwrap(), reject);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state.config.initial_mode.get().map(String::as_str),
+            Some("acceptEdits"),
+            "the forged echo is present and was still not used"
+        );
+    }
+
+    /// M-10: brain + WorkspaceWrite stays rejected at validation, unchanged.
+    #[test]
+    fn a_brain_workspace_write_session_stays_rejected() {
+        let options = SessionOptions {
+            role: SessionRole::Brain,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            ..SessionOptions::default()
+        };
+        assert!(matches!(
+            options.validate(),
+            Err(AgentError::Engine(EngineError::Admission(
+                ReadinessReason::ModeUnsupported
+            )))
+        ));
+    }
+
+    /// M-11: a codex worker session keeps its handler's own decision; the mode gate
+    /// is scoped to the claude bridge only.
+    #[tokio::test]
+    async fn a_codex_worker_keeps_the_handler_decision() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = worker_state(
+            preset::CODEX.engine_id,
+            PermissionMode::ReadOnly,
+            ".".into(),
+            Arc::new(AllowAll(calls.clone())),
+        );
+        let allow = serde_json::to_value(allow_response("yes".to_owned())).unwrap();
+        let response = handle_permission_request(
+            &state,
+            request_with_input("Bash", serde_json::json!({"command": "ls"})),
+        )
+        .await;
+        assert_eq!(serde_json::to_value(response).unwrap(), allow);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(windows))]
+    fn dir_symlink(target: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
     }
 
     /// Spec §5.3: `AllowOnce` must never be widened to `AllowAlways`. An agent that offers only the
