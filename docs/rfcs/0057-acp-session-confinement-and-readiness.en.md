@@ -119,7 +119,7 @@ brain_ready = ready && role == Brain && probe_ok
 ```
 
 Mode ids are strings in ACP. The mapping lives in the preset and is asserted by a
-serialized-request unit test; for claude it is superseded by the 2027-01-01 amendment below
+serialized-request unit test; for claude the 2027-01-01 amendment below revises it
 (`ReadOnly` and `WorkspaceWrite` both map to `"default"`), while codex keeps
 `ReadOnly -> "read-only"` and `WorkspaceWrite -> "workspace-write"`. The RFC does not claim the
 ids are stable across bridge versions, which is why a rejection is a readiness category and not

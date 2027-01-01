@@ -94,8 +94,8 @@ ready = binary_ok && auth_ok && version_ok && set_mode_ok && isolation_ok
 brain_ready = ready && role == Brain && probe_ok
 ```
 
-ACP 中模式 id 是字符串。映射放在预设里，由序列化请求的单元测试断言；对 claude 而言，它被下文 2027-01-01
-修正案取代（`ReadOnly` 与 `WorkspaceWrite` 都映射为 `"default"`），codex 保持
+ACP 中模式 id 是字符串。映射放在预设里，由序列化请求的单元测试断言；对 claude 而言，下文 2027-01-01
+修正案修订了它（`ReadOnly` 与 `WorkspaceWrite` 都映射为 `"default"`），codex 保持
 `ReadOnly -> "read-only"`、`WorkspaceWrite -> "workspace-write"`。本 RFC 不宣称这些 id 跨桥版本稳定，
 这正是拒绝被归为就绪类别而非 panic 的原因。
 

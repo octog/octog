@@ -15,12 +15,20 @@
 //! turn is performed, so they prove admission and the isolation metadata, not a
 //! governed turn. Driving an actual edit-class `session/request_permission`
 //! requires a model turn, which this contract does not authorise.
+//!
+//! The ignored real-bridge rows are native-Windows only, as required by #162
+//! M-12/M-13.
 
 use std::path::Path;
 
-use octog::adapters::engines::acp::config::{AcpEngineConfig, CLAUDE_ISOLATION, CODEX_ISOLATION};
+use octog::adapters::engines::acp::config::{
+    AcpEngineConfig, CLAUDE_ISOLATION, CODEX_ISOLATION, IsolationPrecondition,
+};
 use octog::adapters::engines::acp::preset;
-use octog::contracts::ports::{PermissionMode, SessionOptions, SessionRole};
+use octog::contracts::harness::ReadinessReason;
+use octog::contracts::ports::{
+    DirectMcpAccess, DirectMcpServer, PermissionMode, SessionOptions, SessionRole,
+};
 
 /// M-05: the claude isolation preconditions hold for every admitted worker mode,
 /// because `session_metadata` no longer depends on the mode, and the check stays
@@ -36,6 +44,14 @@ fn claude_isolation_preconditions_hold_for_every_worker_mode_and_stay_strict() {
         workdir: workdir.to_str().unwrap().to_owned(),
         ..SessionOptions::default()
     };
+    for required in [
+        IsolationPrecondition::ClaudeSettingSourcesEmpty,
+        IsolationPrecondition::ClaudeHooksDisabled,
+        IsolationPrecondition::ClaudeStrictMcpConfig,
+    ] {
+        assert!(CLAUDE_ISOLATION.requires(required));
+        assert!(required.checked());
+    }
     for mode in [
         PermissionMode::Default,
         PermissionMode::ReadOnly,
@@ -56,9 +72,28 @@ fn claude_isolation_preconditions_hold_for_every_worker_mode_and_stay_strict() {
         &options_in(PermissionMode::ReadOnly),
         &CLAUDE_ISOLATION,
     );
-    assert!(
-        failed.is_err(),
+    assert_eq!(
+        failed,
+        Err(ReadinessReason::AttestationFailed),
         "the claude preconditions must refuse an engine that carries no claude metadata"
+    );
+    // Same claude engine and profile, but an option that violates a checked
+    // precondition: the checker must refuse rather than shortcut claude.
+    let mut with_mount = options_in(PermissionMode::ReadOnly);
+    with_mount.mcp_servers.push(DirectMcpServer {
+        name: "fs".to_owned(),
+        command: "fs-mcp".to_owned(),
+        args: Vec::new(),
+        access: DirectMcpAccess::ReadOnlyLocal,
+    });
+    assert_eq!(
+        launch.verify_isolation_preconditions(
+            preset::CLAUDE_CODE.engine_id,
+            &with_mount,
+            &CLAUDE_ISOLATION,
+        ),
+        Err(ReadinessReason::AttestationFailed),
+        "a claude engine must still fail when a checked precondition is violated"
     );
     // The codex profile's own preconditions are untouched by the claude change.
     launch

@@ -1583,7 +1583,8 @@ fn is_edit_class_tool(name: &str) -> bool {
 
 /// The single target path of an edit-class input. An input that carries none of the
 /// known path keys, or more than one distinct value, has no provable single target
-/// and yields `None`.
+/// and yields `None`; a present known key that is not a non-empty string also
+/// yields `None`, so every indecisive shape fails closed.
 fn edit_target_path(input: &serde_json::Value) -> Option<String> {
     const KEYS: [&str; 4] = ["file_path", "filePath", "path", "notebook_path"];
     let mut found: Option<String> = None;
@@ -2310,13 +2311,15 @@ mod tests {
     /// interleaved with every request, never inherits it.
     #[tokio::test]
     async fn a_workspace_write_claude_worker_allows_only_in_worktree_edits() {
-        let dir = tempfile::tempdir().unwrap();
-        let workdir = dir.path().canonicalize().unwrap();
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().canonicalize().unwrap();
+        let workdir = root.join("work");
+        std::fs::create_dir(&workdir).unwrap();
         std::fs::write(workdir.join("in.rs"), "x").unwrap();
         let sub = workdir.join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("deep.rs"), "x").unwrap();
-        let outside = dir.path().parent().unwrap().join("outside-162.txt");
+        let outside = root.join("outside-162.txt");
         std::fs::write(&outside, "x").unwrap();
 
         let cases: Vec<(&str, serde_json::Value, bool)> = vec![
@@ -2363,26 +2366,24 @@ mod tests {
         ];
         // A link inside the worktree that points outside it must be denied on every
         // platform: a directory symlink on Unix, a junction on Windows (a file symlink
-        // needs a privilege the test host may not have). Where neither can be created
-        // the case is skipped and the row is reported as NOT_RUN by the test name.
-        // The target is a sibling of the workdir (outside it), exactly like an escape.
-        let linked_dir = dir.path().parent().unwrap().join("linked-dir-162");
+        // needs a privilege the test host may not have). Creation failure is a test
+        // failure (M-07): a skipped case is not a pass. The target sits under the
+        // same outer tempdir but outside the workdir, exactly like an escape.
+        let linked_dir = root.join("linked-dir-162");
         std::fs::create_dir(&linked_dir).unwrap();
         std::fs::write(linked_dir.join("via-link.rs"), "x").unwrap();
         let link = workdir.join("link");
         #[cfg(windows)]
-        let symlink_case = junction(&link, &linked_dir).then(|| {
-            (
+        let symlink_case = {
+            junction(&link, &linked_dir).unwrap_or_else(|error| {
+                panic!("the Windows junction control must be created (M-07): {error}")
+            });
+            Some((
                 "Edit",
                 serde_json::json!({"file_path": "link/via-link.rs"}),
                 false,
-            )
-        });
-        #[cfg(windows)]
-        assert!(
-            symlink_case.is_some(),
-            "the Windows junction control must be created; a skipped case is not a pass (M-07)"
-        );
+            ))
+        };
         #[cfg(not(windows))]
         let symlink_case = {
             dir_symlink(&linked_dir, &link);
@@ -2443,7 +2444,10 @@ mod tests {
             }
         }
         assert_eq!(calls.load(Ordering::SeqCst), expected_handler_calls);
-        let _ = std::fs::remove_dir_all(&linked_dir);
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).expect("remove the junction before tempdir cleanup");
+        #[cfg(not(windows))]
+        std::fs::remove_file(&link).expect("remove the symlink before tempdir cleanup");
     }
 
     /// M-08: a ReadOnly session whose bridge later echoes `acceptEdits` still decides
@@ -2521,14 +2525,21 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn junction(link: &std::path::Path, target: &std::path::Path) -> bool {
-        std::process::Command::new("cmd")
+    fn junction(link: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+        let output = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)
             .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+            .map_err(|error| format!("failed to launch mklink: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "mklink /J failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
     }
 
     #[cfg(not(windows))]

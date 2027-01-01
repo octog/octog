@@ -1266,6 +1266,11 @@ mod tests {
     #[test]
     fn claude_mapping_contains_no_forbidden_mode_literal() {
         let source = include_str!("config.rs");
+        let normalized = source.replace("\r\n", "\n");
+        let production = normalized
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .map(|(production, _)| production)
+            .expect("config.rs keeps its tests in the trailing module");
         for forbidden in [
             "\"acceptEdits\"",
             "\"dontAsk\"",
@@ -1274,7 +1279,7 @@ mod tests {
             "\"auto\"",
         ] {
             assert!(
-                !source.contains(forbidden),
+                !production.contains(forbidden),
                 "the claude mapping must never produce {forbidden}"
             );
         }
@@ -1323,6 +1328,14 @@ mod tests {
             workdir: workdir.display().to_string(),
             ..SessionOptions::default()
         };
+        for required in [
+            IsolationPrecondition::ClaudeSettingSourcesEmpty,
+            IsolationPrecondition::ClaudeHooksDisabled,
+            IsolationPrecondition::ClaudeStrictMcpConfig,
+        ] {
+            assert!(CLAUDE_ISOLATION.requires(required));
+            assert!(required.checked());
+        }
         for mode in [
             PermissionMode::Default,
             PermissionMode::ReadOnly,
@@ -1346,6 +1359,26 @@ mod tests {
                 "a non-claude engine must never satisfy the claude preconditions"
             );
         }
+        // Same claude engine and profile, but an option that violates a checked
+        // precondition: the checker must refuse instead of shortcutting claude.
+        let mut with_mount = options_in(PermissionMode::ReadOnly);
+        with_mount
+            .mcp_servers
+            .push(crate::contracts::ports::DirectMcpServer {
+                name: "fs".to_owned(),
+                command: "fs-mcp".to_owned(),
+                args: Vec::new(),
+                access: crate::contracts::ports::DirectMcpAccess::ReadOnlyLocal,
+            });
+        assert_eq!(
+            config.verify_isolation_preconditions(
+                preset::CLAUDE_CODE.engine_id,
+                &with_mount,
+                &CLAUDE_ISOLATION,
+            ),
+            Err(ReadinessReason::AttestationFailed),
+            "a claude engine must still fail when a checked precondition is violated"
+        );
     }
 
     #[test]
