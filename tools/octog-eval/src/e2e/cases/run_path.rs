@@ -406,7 +406,11 @@ fn invalid_provider_binding(
     staged.extra = control.extra_env();
 
     let captured = refuse(context, &staged, context.options.timeout)?;
-    assert_no_panic(&captured.stderr)?;
+    check(
+        !captured.stderr.contains("panicked at"),
+        "the binary panicked",
+        "the invalid provider binding produced a panic marker",
+    )?;
     let launcher_attempts = staged.admission.launcher_attempt_count()?;
     let fake_acp_pids = staged.admission.pids();
     let fake_acp_pid_count = fake_acp_pids.len();
@@ -425,27 +429,31 @@ fn invalid_provider_binding(
         captured.status.code() == Some(2),
         "the invalid provider binding did not exit with code 2",
         &format!(
-            "{}; stderr: {}",
+            "{}; stderr: {} byte(s)",
             captured.outcome(),
-            truncate(&captured.stderr)
+            captured.stderr.len()
         ),
     )?;
     check(
         captured.stdout.is_empty(),
         "the invalid provider binding wrote stdout",
-        &truncate(&captured.stdout),
+        &format!("{} byte(s)", captured.stdout.len()),
     )?;
     check(
         captured.stderr.trim() == expected,
         "stderr did not carry only the expected sanitized field and category",
-        &truncate(&captured.stderr),
+        &format!("stderr: {} byte(s)", captured.stderr.len()),
     )?;
     let wire = staged.admission.wire_log();
     let relay = staged.admission.relay_log();
     check(
         wire.is_empty() && relay.is_empty(),
         "the invalid provider binding reached the fake bridge or its relay",
-        &format!("wire: {}; relay: {}", truncate(&wire), truncate(&relay)),
+        &format!(
+            "wire: {} byte(s); relay: {} byte(s)",
+            wire.len(),
+            relay.len()
+        ),
     )?;
     let profiles = count_entries(&staged.root.tmp)?;
     check(
