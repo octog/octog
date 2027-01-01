@@ -12,6 +12,8 @@ mod p23_surface_isolation;
 mod p23_t3_dispatch;
 #[path = "p23_t4_concurrency.rs"]
 mod p23_t4_concurrency;
+#[path = "p23_t5_crash_recovery.rs"]
+mod p23_t5_crash_recovery;
 
 #[path = "../sensitive_output_boundary/support/mod.rs"]
 pub mod boundary_support;
