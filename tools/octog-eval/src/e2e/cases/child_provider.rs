@@ -408,7 +408,14 @@ fn arm(context: &Context, inputs: &Inputs, nonce: &str, arm: Arm) -> Result<Vec<
                     && config.contains("model_provider = \"octog\"")
                     && config.contains("[model_providers.octog]"),
                 "ARM A: the isolated config.toml does not carry the shim base_url",
-                &truncate(&config),
+                // Static diagnosis only: the config carries the resolved URL, which
+                // must not reach an error (RFC 0006 amendment, redaction).
+                &format!(
+                    "model_provider={} providers_table={} base_url_line={}",
+                    config.contains("model_provider = \"octog\""),
+                    config.contains("[model_providers.octog]"),
+                    config.lines().any(|line| line.starts_with("base_url = ")),
+                ),
             )?;
             evidence.push(
                 "ARM A: the isolated CODEX_HOME/config.toml (copy kept by the router at launch) carries model_provider = \"octog\" and base_url = <shim url> (E-01, E-06); no PASS (real)"
@@ -523,7 +530,7 @@ fn arm(context: &Context, inputs: &Inputs, nonce: &str, arm: Arm) -> Result<Vec<
             check(
                 !config.contains("base_url"),
                 "ARM B: the isolated config.toml carries a base_url",
-                &truncate(&config),
+                &format!("base_url_line_present={}", config.contains("base_url")),
             )?;
             let failed = ledger
                 .child_events

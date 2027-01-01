@@ -206,14 +206,16 @@ struct AgentDefaultsFile {
     agent_dir: Option<String>,
     #[serde(default)]
     workspace_plugin_paths: Option<Vec<String>>,
-    #[serde(default)]
-    worker_provider_codex_api_key_env: Option<String>,
-    #[serde(default)]
-    worker_provider_codex_base_url_env: Option<String>,
-    #[serde(default)]
-    worker_provider_claude_code_api_key_env: Option<String>,
-    #[serde(default)]
-    worker_provider_claude_code_base_url_env: Option<String>,
+    // Presence-tracked like the standing-authorization grant: an explicitly null
+    // binding field is a declared-but-empty binding, never "undeclared" (#156 v2).
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    worker_provider_codex_api_key_env: Option<Option<String>>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    worker_provider_codex_base_url_env: Option<Option<String>>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    worker_provider_claude_code_api_key_env: Option<Option<String>>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    worker_provider_claude_code_base_url_env: Option<Option<String>>,
     #[serde(default, deserialize_with = "declared_grant_field")]
     standing_authorization_purpose: Option<Option<String>>,
     #[serde(default, deserialize_with = "declared_grant_field")]
@@ -395,18 +397,30 @@ fn child_provider_bindings_from_settings(
             CHILD_PROVIDER_PRESETS[0],
             (
                 "worker_provider_codex_api_key_env",
-                defaults.worker_provider_codex_api_key_env,
+                grant_field(
+                    "worker_provider_codex_api_key_env",
+                    defaults.worker_provider_codex_api_key_env,
+                )?,
                 "worker_provider_codex_base_url_env",
-                defaults.worker_provider_codex_base_url_env,
+                grant_field(
+                    "worker_provider_codex_base_url_env",
+                    defaults.worker_provider_codex_base_url_env,
+                )?,
             ),
         ),
         (
             CHILD_PROVIDER_PRESETS[1],
             (
                 "worker_provider_claude_code_api_key_env",
-                defaults.worker_provider_claude_code_api_key_env,
+                grant_field(
+                    "worker_provider_claude_code_api_key_env",
+                    defaults.worker_provider_claude_code_api_key_env,
+                )?,
                 "worker_provider_claude_code_base_url_env",
-                defaults.worker_provider_claude_code_base_url_env,
+                grant_field(
+                    "worker_provider_claude_code_base_url_env",
+                    defaults.worker_provider_claude_code_base_url_env,
+                )?,
             ),
         ),
     ];
@@ -536,6 +550,19 @@ fn check_provider_url(
             field,
             "must not carry a query or fragment",
         ));
+    }
+    // A port, when present, must be a decimal in range; otherwise the endpoint is not
+    // usable and the misconfiguration must surface here, not at the bridge (#156 v2).
+    let port = match authority.split_once(']') {
+        Some((_, tail)) => tail.strip_prefix(':'),
+        None => authority.rsplit_once(':').map(|(_, port)| port),
+    };
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return Err(agent_defaults_error(field, "must carry a valid port"));
     }
     let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
     if scheme == "http" && !loopback {
@@ -2117,6 +2144,19 @@ mod yaml_config_tests {
                 .unwrap()
                 .is_empty()
         );
+        // An explicitly null field is a declared-but-empty binding, never "undeclared"
+        // (presence-tracked like the standing-authorization grant; #156 v2 fail-closed).
+        for null in ["null", "~", ""] {
+            let yaml = format!(
+                "agent_defaults:\n  worker_provider_codex_api_key_env: {null}\n  worker_provider_codex_base_url_env: OCTOG_PROVIDER_CODEX_URL\n"
+            );
+            assert_invalid(
+                child_provider_bindings_from_yaml(&yaml, lookup),
+                "worker_provider_codex_api_key_env",
+                "must have a value",
+                &[],
+            );
+        }
         let yaml = provider_yaml("OCTOG_PROVIDER_CODEX_KEY", "OCTOG_PROVIDER_CODEX_URL");
         let bindings = child_provider_bindings_from_yaml(&yaml, lookup).unwrap();
         assert_eq!(
@@ -2269,10 +2309,7 @@ mod yaml_config_tests {
                 "must be an absolute http(s) URL with a host",
             ),
             ("https://", "must be an absolute http(s) URL with a host"),
-            (
-                "https://user:pw@127.0.0.1/v1",
-                "must not carry userinfo",
-            ),
+            ("https://user:pw@127.0.0.1/v1", "must not carry userinfo"),
             (
                 "https://SECRET-HOST.example/v1?api_key=SECRET-QUERY",
                 "must not carry a query or fragment",
@@ -2297,6 +2334,12 @@ mod yaml_config_tests {
                 "http://[2001:db8::1]/v1",
                 "must be https unless the host is a literal loopback",
             ),
+            ("http://localhost:99999/v1", "must carry a valid port"),
+            (
+                "https://example.com:not-a-port/v1",
+                "must carry a valid port",
+            ),
+            ("https://[::1]:/v1", "must carry a valid port"),
         ] {
             let yaml = provider_yaml(key, "OCTOG_PROVIDER_URL");
             let lookup = |name: &str| match name {
