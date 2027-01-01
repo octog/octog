@@ -1646,6 +1646,28 @@ mod tests {
                 ReadinessReason::IsolationUnsupported
             )))
         ));
+        // The positive Claude half: its own binding passes `isolate()` and makes the
+        // key visible to the same `has_provider_key` gate the brain probe uses.
+        let claude = preset::CLAUDE_CODE
+            .engine(dir.path(), Arc::new(Allow))
+            .unwrap()
+            .with_provider_binding(
+                "ANTHROPIC_API_KEY",
+                "OCTOG_PROVIDER_CLAUDE_KEY",
+                "ANTHROPIC_BASE_URL",
+                "OCTOG_PROVIDER_CLAUDE_URL",
+            );
+        let mut claude_bound = claude.config().clone();
+        assert!(!claude_bound.has_provider_key(preset::CLAUDE_CODE.engine_id));
+        let _guard = claude_bound.isolate(preset::CLAUDE_CODE.engine_id).unwrap();
+        assert!(claude_bound.has_provider_key(preset::CLAUDE_CODE.engine_id));
+        assert_eq!(
+            claude_bound
+                .environment()
+                .get("ANTHROPIC_BASE_URL")
+                .map(String::as_str),
+            Some("OCTOG_PROVIDER_CLAUDE_URL")
+        );
         // Without a binding the engine carries no provider key, exactly as before.
         let plain = preset::CODEX.engine(dir.path(), Arc::new(Allow)).unwrap();
         let mut plain = plain.config().clone();

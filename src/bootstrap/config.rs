@@ -483,10 +483,12 @@ fn check_host_value(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<(), ConfigError> {
     match lookup(name) {
-        Some(value) if !value.trim().is_empty() => Ok(()),
+        // The value is copied verbatim into the child environment; a control character
+        // could not be a credential and would only confuse the bridge's env parsing.
+        Some(value) if !value.trim().is_empty() && !value.chars().any(char::is_control) => Ok(()),
         _ => Err(agent_defaults_error(
             field,
-            "references a host variable that is unset or empty",
+            "references a host variable that is unset, empty or carries a control character",
         )),
     }
 }
@@ -508,6 +510,18 @@ fn check_provider_url(
             "references a host variable that is unset or empty",
         ));
     }
+    // The value is written into a TOML basic string and handed to a bridge; anything
+    // that could change the string's boundaries or the endpoint's meaning is refused
+    // here, at configuration load, not at the bridge (#156 v2).
+    if url
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b'"' || byte == b'\\' || byte == b' ')
+    {
+        return Err(agent_defaults_error(
+            field,
+            "must not carry control characters, quotes, backslashes or spaces",
+        ));
+    }
     let (scheme, rest) = url
         .strip_prefix("https://")
         .map(|rest| ("https", rest))
@@ -516,26 +530,6 @@ fn check_provider_url(
             agent_defaults_error(field, "must be an absolute http(s) URL with a host")
         })?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // An IPv6 literal is bracketed and may be followed by `:port` only; a bare
-    // `rsplit_once(':')` would cut the literal apart, and anything after the closing
-    // bracket other than a port makes it not a bracketed literal at all.
-    let host = match authority.split_once(']') {
-        Some((bracketed, tail))
-            if bracketed.contains('[')
-                && (tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| !p.is_empty())) =>
-        {
-            &authority[..bracketed.len() + 1]
-        }
-        _ => authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _)| host),
-    };
-    if host.is_empty() {
-        return Err(agent_defaults_error(
-            field,
-            "must be an absolute http(s) URL with a host",
-        ));
-    }
     if authority.contains('@') {
         return Err(agent_defaults_error(field, "must not carry userinfo"));
     }
@@ -551,20 +545,55 @@ fn check_provider_url(
             "must not carry a query or fragment",
         ));
     }
-    // A port, when present, must be a decimal in range; otherwise the endpoint is not
-    // usable and the misconfiguration must surface here, not at the bridge (#156 v2).
-    let port = match authority.split_once(']') {
-        Some((_, tail)) => tail.strip_prefix(':'),
-        None => authority.rsplit_once(':').map(|(_, port)| port),
+    // One authority, one shape: either `[<ipv6>]` optionally followed by `:port`, or a
+    // bare host optionally followed by `:port`. Everything else is not a usable
+    // endpoint and is refused here rather than at the bridge (#156 v2).
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((literal, tail)) = bracketed.split_once(']') else {
+            return Err(agent_defaults_error(field, "must carry a valid host"));
+        };
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(agent_defaults_error(field, "must carry a valid host"));
+        }
+        let port = match tail {
+            "" => None,
+            tail if tail.starts_with(':') => Some(&tail[1..]),
+            _ => return Err(agent_defaults_error(field, "must carry a valid host")),
+        };
+        (format!("[{literal}]"), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(agent_defaults_error(field, "must carry a valid host"));
+        }
+        match authority.split_once(':') {
+            None => (authority.to_string(), None),
+            Some((host, port)) => {
+                if port.contains(':') {
+                    return Err(agent_defaults_error(field, "must carry a valid port"));
+                }
+                (host.to_string(), Some(port))
+            }
+        }
     };
+    if host.is_empty() {
+        return Err(agent_defaults_error(
+            field,
+            "must be an absolute http(s) URL with a host",
+        ));
+    }
     if let Some(port) = port
-        && (port.is_empty()
-            || !port.bytes().all(|byte| byte.is_ascii_digit())
-            || port.parse::<u16>().is_err())
+        && (port.is_empty() || port.parse::<u16>().is_err())
     {
         return Err(agent_defaults_error(field, "must carry a valid port"));
     }
-    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    // Loopback is a property of the parsed address, not of a spelling: every
+    // 127.x.x.x and ::1 is loopback; `localhost` is admitted by name only.
+    let loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
     if scheme == "http" && !loopback {
         return Err(agent_defaults_error(
             field,
@@ -2127,6 +2156,7 @@ mod yaml_config_tests {
             "OCTOG_PROVIDER_CODEX_KEY" => Some("sk-SECRET-KEY-VALUE".to_string()),
             "OCTOG_PROVIDER_CODEX_URL" => Some("https://SECRET-HOST.example/v1".to_string()),
             "OCTOG_PROVIDER_EMPTY" => Some("   ".to_string()),
+            "OCTOG_PROVIDER_CONTROL" => Some("sk-SECRET-KEY-VALUE\n".to_string()),
             _ => None,
         }
     }
@@ -2227,6 +2257,11 @@ mod yaml_config_tests {
                 "worker_provider_codex_api_key_env",
             ),
             (
+                "OCTOG_PROVIDER_CONTROL",
+                valid_url,
+                "worker_provider_codex_api_key_env",
+            ),
+            (
                 "OCTOG_PROVIDER_CODEX_KEY",
                 "OCTOG_PROVIDER_UNSET",
                 "worker_provider_codex_base_url_env",
@@ -2238,10 +2273,17 @@ mod yaml_config_tests {
             ),
         ] {
             let yaml = provider_yaml(key, url);
+            // The key gate and the URL gate have different categories for an unset
+            // variable: only the key gate also covers control characters.
+            let expected = if field.ends_with("_api_key_env") {
+                "references a host variable that is unset, empty or carries a control character"
+            } else {
+                "references a host variable that is unset or empty"
+            };
             assert_invalid(
                 child_provider_bindings_from_yaml(&yaml, lookup),
                 field,
-                "references a host variable that is unset or empty",
+                expected,
                 &[],
             );
         }
@@ -2326,15 +2368,47 @@ mod yaml_config_tests {
                 "http://localhost.example.com/v1",
                 "must be https unless the host is a literal loopback",
             ),
-            (
-                "http://[::1].example.com/v1",
-                "must be https unless the host is a literal loopback",
-            ),
+            ("http://[::1].example.com/v1", "must carry a valid host"),
             (
                 "http://[2001:db8::1]/v1",
                 "must be https unless the host is a literal loopback",
             ),
             ("http://localhost:99999/v1", "must carry a valid port"),
+            // Every loopback spelling is loopback, not only three literals.
+            ("http://127.0.0.2:3425/v1", "ACCEPT"),
+            (
+                "http://127.1:3425/v1",
+                "must be https unless the host is a literal loopback",
+            ),
+            ("http://[0:0:0:0:0:0:0:1]:3425/v1", "ACCEPT"),
+            // Unspecified and non-loopback-local are not loopback.
+            (
+                "http://0.0.0.0:8080/v1",
+                "must be https unless the host is a literal loopback",
+            ),
+            (
+                "http://[::]:8080/v1",
+                "must be https unless the host is a literal loopback",
+            ),
+            // Malformed authorities from the web-ai review of PR #157.
+            ("https://[not-ipv6]/v1", "must carry a valid host"),
+            (
+                "https://exa mple.com/v1",
+                "must not carry control characters, quotes, backslashes or spaces",
+            ),
+            ("http://127.0.0.1:99999]x/v1", "must carry a valid host"),
+            ("https://a]b.example/v1", "must carry a valid host"),
+            ("https://[::1]evil/v1", "must carry a valid host"),
+            ("https://example.com:80:80/v1", "must carry a valid port"),
+            // TOML-string boundaries must never be reachable from a URL.
+            (
+                "https://example.com/v1\"broken",
+                "must not carry control characters, quotes, backslashes or spaces",
+            ),
+            (
+                "https://example.com/\\v1",
+                "must not carry control characters, quotes, backslashes or spaces",
+            ),
             (
                 "https://example.com:not-a-port/v1",
                 "must carry a valid port",
@@ -2346,6 +2420,13 @@ mod yaml_config_tests {
                 "OCTOG_PROVIDER_URL" => Some(url.to_string()),
                 other => provider_lookup(other),
             };
+            if reason == "ACCEPT" {
+                assert!(
+                    child_provider_bindings_from_yaml(&yaml, lookup).is_ok(),
+                    "{url} must be accepted"
+                );
+                continue;
+            }
             assert_invalid(
                 child_provider_bindings_from_yaml(&yaml, lookup),
                 "worker_provider_codex_base_url_env",
@@ -2385,7 +2466,7 @@ mod yaml_config_tests {
             config,
             ConfigError::InvalidAgentDefaults {
                 field: "worker_provider_codex_api_key_env",
-                reason: "references a host variable that is unset or empty"
+                reason: "references a host variable that is unset, empty or carries a control character"
             }
         ));
     }
