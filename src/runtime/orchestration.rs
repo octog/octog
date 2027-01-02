@@ -484,6 +484,18 @@ impl Harnesses {
         }
     }
 
+    /// Pairs a bare preflight `Run` snapshot with the brain's truthful readiness so the
+    /// admitted run carries the status preflight observed (a bare `Run` reads as attested).
+    /// Declaration snapshots are returned unchanged: they never admit a launch.
+    pub fn with_brain_readiness(self, brain_readiness: BrainReadiness) -> Self {
+        match self {
+            Self::Run(rows) | Self::RunWithBrain { rows, .. } => {
+                Self::for_run(rows, brain_readiness)
+            }
+            Self::Declarations(rows) => Self::Declarations(rows),
+        }
+    }
+
     /// The per-harness readiness rows of this snapshot.
     pub fn statuses(&self) -> &BTreeMap<String, ReadinessStatus> {
         match self {
@@ -608,6 +620,37 @@ fn brain_readiness_serializes_truthfully_and_never_coerces_unattested_dev() {
     assert_eq!(BrainReadiness::NotReady.admission_tag(), None);
     assert!(!BrainReadiness::NotReady.is_ready());
     assert!(!BrainReadiness::NotReady.is_admitted());
+}
+
+#[test]
+fn a_bare_run_snapshot_is_paired_with_the_preflight_brain_readiness() {
+    let rows = BTreeMap::from([("worker".into(), ReadinessStatus::Ready)]);
+    let bare = Harnesses::Run(rows.clone());
+    assert_eq!(bare.brain_readiness(), BrainReadiness::Ready);
+    let paired = bare
+        .clone()
+        .with_brain_readiness(BrainReadiness::UnattestedDev);
+    assert_eq!(paired.brain_readiness(), BrainReadiness::UnattestedDev);
+    assert_eq!(paired.statuses(), &rows, "the worker rows are kept");
+    assert!(
+        paired.check("worker", true).is_ok(),
+        "the pairing keeps the launch admission"
+    );
+    assert_eq!(
+        paired
+            .with_brain_readiness(BrainReadiness::Ready)
+            .brain_readiness(),
+        BrainReadiness::Ready,
+        "an attested pairing is restored"
+    );
+    let declarations = Harnesses::Declarations(rows.clone());
+    assert_eq!(
+        declarations
+            .with_brain_readiness(BrainReadiness::UnattestedDev)
+            .brain_readiness(),
+        BrainReadiness::NotReady,
+        "a declaration snapshot never reports a brain readiness"
+    );
 }
 
 /// Brain readiness reported by preflight and `sys_session_get_info` (RFC 0006 section 1.4,
@@ -2316,10 +2359,16 @@ where
     /// with its event and outbox row in the same transaction, and the Attempt opens in its
     /// own `BEGIN IMMEDIATE` transaction before any turn is driven. The returned identity
     /// is the durable context of every `sys_*` call the brain makes in this Attempt.
+    ///
+    /// `admission` is the `BrainReadiness::admission_tag` of the run: `Some` only for a
+    /// development run admitted without a manifest answer (RFC 0057 amendment 2027-01-02),
+    /// in which case both root events carry `"admission": "<tag>"` so a ledger reader can
+    /// tell the run apart from an attested one without trusting any report.
     pub async fn bind_root(
         &self,
         goal: &str,
         snapshot_hash: &str,
+        admission: Option<&str>,
     ) -> Result<ToolExecutionIdentity, crate::contracts::errors::StorageError> {
         let now = (self.clock)();
         let digest = crate::kernel::json_digest::canonical_sha256(&serde_json::json!([
@@ -2335,12 +2384,16 @@ where
             })
             .await?;
         let transition = |from: TaskStatus, to: TaskStatus, kind: &str, outbox_id: String| {
+            let mut event_payload = serde_json::json!({ "goal_chars": goal.len() });
+            if let Some(tag) = admission {
+                event_payload["admission"] = serde_json::Value::String(tag.to_string());
+            }
             crate::contracts::ports::TaskTransition {
                 task_id: task_id.clone(),
                 from,
                 to,
                 event_kind: kind.to_string(),
-                event_payload: serde_json::json!({ "goal_chars": goal.len() }).to_string(),
+                event_payload: event_payload.to_string(),
                 outbox_event_id: outbox_id,
                 outbox_topic: "task.orchestration".to_string(),
                 timestamp_millis: (self.clock)(),

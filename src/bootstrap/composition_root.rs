@@ -610,7 +610,15 @@ async fn check_run(
         },
     )
     .await;
-    Ok((harnesses, unavailable, admitted_brain, brain_readiness))
+    // The admitted snapshot carries the brain's truthful readiness: `probe_workers` builds a
+    // bare `Run` (which reads as an attested brain), so a development admission must be
+    // paired here or `run_root` would see `Ready` and never tag the ledger.
+    Ok((
+        harnesses.with_brain_readiness(brain_readiness),
+        unavailable,
+        admitted_brain,
+        brain_readiness,
+    ))
 }
 
 pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
@@ -1492,16 +1500,25 @@ pub async fn run_root(
             reason: "no orchestration was wired".to_string(),
         })?
         .clone();
+    // RFC 0057 amendment 2027-01-02: a development run admitted without a manifest
+    // answer is tagged in the admission snapshot hash input and in both root Task
+    // events, so the ledger distinguishes it from an attested run. An attested run
+    // adds no key and hashes exactly as before.
+    let admission = orchestration.session_get_info().brain_readiness.admission_tag();
     let orchestrator = composition
         .orchestrator()
         .ok_or_else(|| StorageError::Unavailable {
             reason: "no governed orchestrator was wired".to_string(),
         })?
         .clone();
-    let snapshot_hash = crate::kernel::json_digest::canonical_sha256(&serde_json::json!({
+    let mut snapshot_input = serde_json::json!({
         "harnesses": orchestration.session_get_info().configured_harnesses,
-    }));
-    let root = orchestration.bind_root(goal, &snapshot_hash).await?;
+    });
+    if let Some(tag) = admission {
+        snapshot_input["admission"] = serde_json::Value::String(tag.to_string());
+    }
+    let snapshot_hash = crate::kernel::json_digest::canonical_sha256(&snapshot_input);
+    let root = orchestration.bind_root(goal, &snapshot_hash, admission).await?;
     let mut options = brain;
     options.workdir = options.workdir.trim().to_string();
     // BrainTool mount (octog/octog#107 v1.2): the brain session carries the mount, so every
