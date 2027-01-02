@@ -365,11 +365,57 @@ two-worker roster. The key changes below are also required.
 This whitelist (the acceptance diff whitelist) is independent of the alias compatibility whitelist in D1, which is a proper subset of it and only constrains the adapter's key mapping. The whitelist contains a few non-authorization keys (`sandbox` / `os_env.type`) because octog cannot honour them. Any
 difference outside the whitelist fails T1.
 
+### 2.7.1 Amendment 2027-01-02: tool-surface adaptation of the vendored example
+
+- **Decision record**: D-T10 (three-party cross-debate, 2027-01-02, unanimous: adapt the vendored example text; never mount `sys_os_shell` on the brain; never add polly-specific code to the core).
+- **No spec revision**: this amendment clarifies the `examples/polly` acceptance diff whitelist and T1 check only; `docs/PROJECT_SPEC.md` defines no acceptance diff whitelist and is unchanged.
+- **Status**: contract only (not shipped behaviour; implemented by a separate follow-up Task Issue after this RFC PR merges).
+
+#### Gap
+
+The vendored `examples/polly/config.yaml` and `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md` (pinned at `omnigent-ai/omnigent@176d324ae36dfc3528a06120aefcf5c8c536b19e`) assume an omnigent runtime model in which the brain has direct access to `sys_os_shell` (and `sys_os_*`) to run `git worktree add`, save diff snapshots, write `.polly/registry.json`, and run shell probes or `gh` commands, as well as `sys_terminal_launch` and `sys_timer_set`. By contrast, octog's brain tool mount (`src/kernel/tool_registry.rs:34`) exposes only the six non-shell `sys_*` tools (`sys_cancel_task`, `sys_read_inbox`, `sys_session_create`, `sys_session_get_history`, `sys_session_get_info`, `sys_session_send`) and deliberately never mounts `sys_os_shell` on the brain (T3 forbids exposing a raw shell to the brain). In addition, octog already provides the two orchestration mechanisms natively: `sys_session_send` with `purpose: "implement"` allocates the child worktree automatically (`ChildWorktrees` in `src/runtime/orchestration.rs`), and `sys_request_review` snapshots a finished `implement` child automatically (T6, octog/octog#165; implemented in `SubTaskOrchestrator` and `ReviewCoordinator` under brain policy — exposing it in the brain MCP tool manifest alongside the six tools in `brain_tools()` is separate runtime work, outside this text-only amendment). This mismatch is an octog-vs-omnigent runtime-model difference, not a two-worker roster difference.
+
+#### Extended T1 whitelist (one new allowed difference class)
+
+In addition to the §2.7 key table and the two-worker roster adaptation, T1 allows exactly one new class of differences in the vendored `examples/polly` text (`examples/polly/config.yaml` prompt/comments and `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md`):
+
+- **Allowed class**: removal or rewording of references to tools octog does not mount on the brain — specifically `sys_os_shell` (and `sys_os_*`), `sys_terminal_launch`, and `sys_timer_set` — together with brain-facing instructions that assume direct brain shell execution (shell fallback for `configured_harnesses`, manual `git worktree add` / `git worktree remove`, manual shell diff-snapshot redirects / brain-side gate runs, direct `.polly/registry.json` file writes, `gh` via `sys_os_shell`, and direct authoring of skill/doc files on disk), where the reworded workflow uses octog-provided mechanisms (`sys_session_send` automatic worktree allocation for `purpose: "implement"`, `sys_request_review` automatic snapshot for cross-vendor review, and `sys_session_get_info` / `sys_read_inbox` / `sys_session_get_history` / `sys_cancel_task`).
+- **Optional model tools**: references to `sys_list_models` and `sys_advise_models` stay as optional ("if available"), unchanged in posture.
+- **Hard boundary**:
+  - no new capability and no new YAML key;
+  - no change to `guardrails` (`ask_timeout`, `blast_radius`, `spawn_bounds`, `purpose_guard`), worker roster (`claude_code`, `codex`), or any other section outside this class and §2.7;
+  - worker declarations `examples/polly/agents/{claude_code,codex}/config.yaml` remain strictly governed by §2.7 and the two-worker roster adaptation, with no additional prompt or key changes and no `sys_os_shell` references;
+  - zero `sys_os_shell` / `sys_os_*`, `sys_terminal_launch`, or `sys_timer_set` references may remain anywhere in `examples/polly` (brain-facing text or worker prompts);
+  - never mount `sys_os_shell` on the brain, and never add polly-specific code to octog core (`src/`).
+
+#### Top-level keys `timers`, `async`, `cancellable`
+
+At `main@13dc113`, `examples/polly/config.yaml` carries top-level `async: true`, `cancellable: true`, and `timers: true`. The validator (`src/kernel/agent_spec_validation.rs`) lists all three keys in `ALLOWED_KEYS` and `src/contracts/agent_spec.rs` parses them into `AgentSpec`, so `octog agents validate examples/polly` passes, yet no runtime module reads any of the three fields — they are silently ignored at runtime.
+
+**Decision**: **(a) Remove `async`, `cancellable`, and `timers` from `examples/polly/config.yaml` in the same tool-surface adaptation**, and add them to the §2.7 whitelist as `"removed; ignored by octog"`.
+
+- **Trade-off**: Removing these three keys makes `examples/polly/config.yaml` honest about what octog actually honours — directly addressing the silent-ignore hazard flagged in the D-T10 debate — and avoids advertising `timers: true` once `sys_timer_set` is removed from the prompt. The cost is three additional removed top-level YAML lines relative to the upstream pin; keeping them and merely documenting them as ignored (option (b)) would leave misleading dead declarations in the flagship vendored example. The validator (`ALLOWED_KEYS` / `AgentSpec`) is not modified in this amendment, so other external agent bundles that still carry those keys do not break.
+
+#### Extended §2.7 whitelist rows (added by §2.7.1)
+
+| Key / surface (exact path) | octog handling |
+| --- | --- |
+| Top-level `async`, `cancellable`, `timers` | Removed; ignored by octog (`ALLOWED_KEYS` / `AgentSpec` accepts them without error, no runtime reader) |
+| Brain-facing text (`examples/polly/config.yaml` prompt/comments and `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md`) | References to `sys_os_shell` / `sys_os_*`, `sys_terminal_launch`, `sys_timer_set`, and direct brain shell actions removed or reworded to octog-provided mechanisms (`sys_session_send` auto worktree, `sys_request_review` auto snapshot); `sys_list_models` / `sys_advise_models` stay "if available"; no other section changed |
+
+#### Additional T1 sub-row (T1b)
+
+- **T1b Tool-surface diff boundary**: the tool-surface diff against the upstream pin (`omnigent-ai/omnigent@176d324ae36dfc3528a06120aefcf5c8c536b19e`) touches only the §2.7 keys, the two-worker roster adaptation, and the single new §2.7.1 tool-surface class above (plus `examples/polly/README.md` recording the adaptation); `octog agents validate examples/polly` still passes (3 YAML files + 3 `SKILL.md` files); and zero `sys_os_shell` (or `sys_os_*`), `sys_terminal_launch`, or `sys_timer_set` references remain in the brain-facing text (and none in worker prompts).
+
 ## 2.8 Acceptance tests (T1–T8)
 
 - **T1 Acceptance diff whitelist**: `git diff --no-index <upstream>/examples/polly <octog>/examples/polly` touches only the keys in
-  §2.7 and the documented two-worker roster adaptation; `octog agents validate examples/polly` passes (3 YAML files +
-  3 `SKILL.md`).
+  §2.7 (including §2.7.1) and the documented two-worker roster adaptation; `octog agents validate examples/polly` passes
+  (3 YAML files + 3 `SKILL.md` files).
+  - **T1b Tool-surface diff boundary (§2.7.1)**: the tool-surface diff touches only the references named in §2.7.1 (and the
+    removal of `async`, `cancellable`, `timers`, plus the `examples/polly/README.md` row); `octog agents validate examples/polly`
+    still passes; and zero `sys_os_shell` (or `sys_os_*`), `sys_terminal_launch`, or `sys_timer_set` references remain in the
+    brain-facing text (and none in worker prompts).
 - **T2 Start-up and readiness**: `sys_session_get_info.configured_harnesses` returns the 2 agreed worker keys
   (`claude-native`, `codex-native`); installed
   claude-code/codex are `true` only after `set_mode` and configuration isolation succeed (RFC 0057 D-T2a/b) and, for brain
@@ -561,3 +607,14 @@ The following are intentionally out of scope and need a separate RFC before impl
 - **Decision record** (cross-debate 2027-01-01, three parties, three rounds): D3 settled as an amendment to this
   RFC (neither a new RFC nor config-only); Q1 child-only, with brain-scoped keys recorded as a named follow-up;
   Q3 mitigations are the namespace requirement, URL hardening and redaction above.
+
+## 2027-01-02: tool-surface adaptation of `examples/polly` (§2.7.1, D-T10)
+
+- Added §2.7.1 extending the §2.7 T1 whitelist by one class for removing or rewording references to tools octog does not
+  mount on the brain (`sys_os_shell` / `sys_os_*`, `sys_terminal_launch`, `sys_timer_set`, and direct brain shell actions)
+  to use octog-provided mechanisms (`sys_session_send` auto worktree, `sys_request_review` auto snapshot), while keeping
+  `sys_list_models` / `sys_advise_models` as "if available" and keeping `sys_os_shell` off the brain and polly-specific
+  logic out of core.
+- Decided to remove the silently-ignored top-level keys `async`, `cancellable`, and `timers` from `examples/polly/config.yaml`
+  and record them in the whitelist as removed / ignored by octog (no validator breakage).
+- Added acceptance sub-row **T1b** under §2.8 T1. Contract only; implemented by a follow-up Task Issue.
