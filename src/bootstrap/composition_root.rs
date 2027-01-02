@@ -1504,7 +1504,10 @@ pub async fn run_root(
     // answer is tagged in the admission snapshot hash input and in both root Task
     // events, so the ledger distinguishes it from an attested run. An attested run
     // adds no key and hashes exactly as before.
-    let admission = orchestration.session_get_info().brain_readiness.admission_tag();
+    let admission = orchestration
+        .session_get_info()
+        .brain_readiness
+        .admission_tag();
     let orchestrator = composition
         .orchestrator()
         .ok_or_else(|| StorageError::Unavailable {
@@ -1518,7 +1521,9 @@ pub async fn run_root(
         snapshot_input["admission"] = serde_json::Value::String(tag.to_string());
     }
     let snapshot_hash = crate::kernel::json_digest::canonical_sha256(&snapshot_input);
-    let root = orchestration.bind_root(goal, &snapshot_hash, admission).await?;
+    let root = orchestration
+        .bind_root(goal, &snapshot_hash, admission)
+        .await?;
     let mut options = brain;
     options.workdir = options.workdir.trim().to_string();
     // BrainTool mount (octog/octog#107 v1.2): the brain session carries the mount, so every

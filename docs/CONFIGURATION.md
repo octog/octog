@@ -32,6 +32,16 @@ to the public internet.
 | `OCTOG_BOOT_ID` | Randomly generated | 32-character hexadecimal boot identity. The Supervisor may inject it; ordinary deployments need not set it |
 | `OCTOG_COMMIT` | Injected at build time; defaults to `unknown` | Build commit reported by `/healthz`. The Supervisor's expected-identity check requires it to be 40 lowercase hexadecimal characters |
 
+**Development only (debug builds): `OCTOG_DEV_UNATTESTED_BRAIN=1`** lets one `octog run`
+proceed past a brain `attestation-failed` refusal when the pinned bridge does not answer the
+`_meta.octog` manifest contract (RFC 0057 amendment 2027-01-02). It exists only in
+`cfg(debug_assertions)` builds; a release binary neither reads the variable nor contains the
+string. Only the manifest answer is skipped: the pinned version, artifact identity,
+isolation-claim verification and `DenyAllTools` + PEP confinement still apply, the run report
+prints `"brain_readiness": "unattested-dev"` (never `true`), every root Task event and the
+admission snapshot hash carry `admission = "unattested-dev"`, and such a run is never Phase 23
+acceptance evidence. There is no configuration-file key for this path.
+
 For both defaults, `~` uses the first absolute home path available. Windows checks `USERPROFILE`
 then `HOME`. POSIX checks `HOME` then `USERPROFILE`. Without an absolute home, validation skips
 default user plugin discovery.
