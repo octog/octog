@@ -330,17 +330,17 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 #### 顶层键 `timers`、`async`、`cancellable`
 
-在 `main@13dc113` 上，`examples/polly/config.yaml` 包含顶层键 `async: true`、`cancellable: true` 与 `timers: true`。校验器（`src/kernel/agent_spec_validation.rs`）将三者列在 `ALLOWED_KEYS` 中，`src/contracts/agent_spec.rs` 将其解析进 `AgentSpec`，因此 `octog agents validate examples/polly` 可以通过，但运行时没有任何模块读取这三个字段——它们在运行时被静默忽略。
+在 `main@13dc113` 上，`examples/polly/config.yaml` 包含顶层键 `async: true`、`cancellable: true` 与 `timers: true`。校验器（`src/kernel/agent_spec_validation.rs`）将三者列在 `ALLOWED_KEYS` 中，`src/contracts/agent_spec.rs` 将其解析进 `AgentSpec`，因此 `octog agents validate examples/polly` 可以通过，但运行时没有任何模块读取这三个字段——它们在运行时被静默忽略。**实施 D-T10 时核实的事实修正**：校验器的 `root_flag`（`src/kernel/agent_spec_validation.rs`）对每个非 Peer 的根文档无条件经 `scalar_bool` 解析这三个键，缺键即报 `missing required field`——三者是**必填**而非「可选」；§2.7 的字段全集本身是闭集。
 
-**决策**：**(a) 在同一次工具面适配中从 `examples/polly/config.yaml` 删除 `async`、`cancellable`、`timers`**，并将其加入 §2.7 白名单，标注为「已删除；octog 忽略」。
+**决策（2027-01-02 D-T10 实施评审修正为方案 (b)）**：**在 `examples/polly/config.yaml` 中保留 `async`、`cancellable`、`timers` 及其上游取值，并以 YAML 注释与 README 行标注「校验器必填；octog 运行时忽略」**，白名单记为「保留；校验必填；运行时忽略」。原决策 (a)「删除三键」基于「可选」的错误前提，会使 `octog agents validate examples/polly` 失败（T10-01），在 D-T10 的纯文本范围内不可实施。
 
-- **取舍**：删除这三个键可让 `examples/polly/config.yaml` 如实反映 octog 实际兑现的语义——直接消除 D-T10 讨论指出的静默忽略隐患——并避免在 prompt 移除 `sys_timer_set` 后仍保留 `timers: true` 的误导声明。代价是相对上游固定版本多删三行顶层 YAML；若保留并仅以文档说明忽略（方案 (b)），会在主示例里继续遗留无效死声明。本修正案不修改校验器（`ALLOWED_KEYS` / `AgentSpec`），因此外部仍携带这些键的 agent 包不会因此校验失败。
+- **取舍**：保留三键满足校验器闭集要求且不扩大 D-T10 范围；注释与 README 行如实说明运行时行为，消除「`timers: true` 即有 timer 工具」的误导。代价是主示例继续携带三个无读取方的必填声明——这是公共 agent 包格式的既有缺陷，另立 Task Issue 将其改为可选（默认 `false`），不在本修正案内。本修正案不修改校验器（`ALLOWED_KEYS` / `AgentSpec`）。
 
 #### §2.7.1 新增的 §2.7 白名单行
 
 | 键 / 面（精确路径） | octog 处理 |
 | --- | --- |
-| 顶层 `async`、`cancellable`、`timers` | 删除；octog 忽略（`ALLOWED_KEYS` / `AgentSpec` 接受不报错，运行时无读取方） |
+| 顶层 `async`、`cancellable`、`timers` | 保留（校验器必填；`ALLOWED_KEYS` / `AgentSpec` 解析，运行时无读取方）；仅允许新增 YAML 注释说明「必填但被忽略」 |
 | 面向 brain 的文本（`examples/polly/config.yaml` prompt/注释与 `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md`） | 移除或改写对 `sys_os_shell` / `sys_os_*`、`sys_terminal_launch`、`sys_timer_set` 及 brain 直接 shell 操作的引用，改用 octog 已提供机制（`sys_session_send` 自动 worktree、`sys_request_review` 自动快照）；`sys_list_models` / `sys_advise_models` 保留「如可用」；不改动其他章节 |
 
 #### 新增 T1 子项（T1b）
@@ -351,8 +351,8 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 - **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7（含 §2.7.1）的键与
   已记录的双 worker 名册调整内；`octog agents validate examples/polly` 通过（3 个 YAML + 3 个 `SKILL.md`）。
-  - **T1b 工具面 diff 边界（§2.7.1）**：工具面 diff 仅触及 §2.7.1 列明的引用（以及删除 `async`、`cancellable`、`timers`
-    与更新 `examples/polly/README.md` 表行）；`octog agents validate examples/polly` 仍通过；且面向 brain 的文本（以及
+  - **T1b 工具面 diff 边界（§2.7.1）**：工具面 diff 仅触及 §2.7.1 列明的引用（以及在保留的 `async`、`cancellable`、`timers`
+    三行上方新增注释与更新 `examples/polly/README.md` 表行）；`octog agents validate examples/polly` 仍通过；且面向 brain 的文本（以及
     worker prompt）中不再残留任何 `sys_os_shell`（或 `sys_os_*`）、`sys_terminal_launch` 或 `sys_timer_set` 引用。
 - **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 2 个约定 worker 键
   （`claude-native`、`codex-native`），已装 claude-code/codex 只有在
@@ -516,6 +516,7 @@ Gate 0 在仓库外以真实两桥执行（`claude-agent-acp@0.117.1`、`codex-a
   （`sys_os_shell` / `sys_os_*`、`sys_terminal_launch`、`sys_timer_set` 及 brain 直接 shell 操作），改为使用
   octog 已提供的机制（`sys_session_send` 自动 worktree、`sys_request_review` 自动快照）；`sys_list_models` /
   `sys_advise_models` 保留「如可用」；绝不在 brain 上挂载 `sys_os_shell`，绝不向核心加入 polly 专用代码。
-- 决定在同一次适配中从 `examples/polly/config.yaml` 删除被静默忽略的顶层键 `async`、`cancellable`、`timers`，
-  并将其记入白名单为「已删除；octog 忽略」（不破坏校验器兼容性）。
+- 原决定删除被静默忽略的顶层键 `async`、`cancellable`、`timers`；**2027-01-02 D-T10 实施评审修正**：三者实为校验器
+  必填（`root_flag` → `scalar_bool` → `missing required field`），删除会使 `octog agents validate` 失败，故改为保留并以注释 /
+  README 标注「必填但运行时忽略」（方案 (b)）；改为可选另立 Task Issue。
 - 在 §2.8 T1 下新增验收子项 **T1b**。仅为契约，由后续任务 Issue 实施。
