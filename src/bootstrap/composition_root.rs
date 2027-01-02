@@ -229,12 +229,13 @@ impl From<AgentError> for ProbeFailure {
 async fn probe_session(session: &RunSession) -> Result<(bool, BrainReadiness), ProbeFailure> {
     let preset = &session.preset;
     let bundles = installed_bridge(preset).map_err(ProbeFailure::Rejected)?;
+    let mut attested = false;
     let artifact = if session.options.role == SessionRole::Brain {
-        Some(
-            session
-                .attested_artifact(&bundles)
-                .map_err(ProbeFailure::Rejected)?,
-        )
+        let (bridge_artifact, record) = session
+            .attested_artifact(&bundles)
+            .map_err(ProbeFailure::Rejected)?;
+        attested = !dev_unattested_brain_enabled();
+        Some((bridge_artifact, record, attested))
     } else {
         None
     };
@@ -247,7 +248,7 @@ async fn probe_session(session: &RunSession) -> Result<(bool, BrainReadiness), P
     let mut options = session.options.clone();
     options.workdir = workdir.path().to_str().ok_or(isolation)?.to_owned();
     let mut config = match &artifact {
-        Some((artifact, _)) => artifact
+        Some((artifact, _, _)) => artifact
             .config(workdir.path())
             .map_err(ProbeFailure::Rejected)?,
         None => AcpEngineConfig::new(preset.command, workdir.path())
@@ -257,7 +258,7 @@ async fn probe_session(session: &RunSession) -> Result<(bool, BrainReadiness), P
     if let Some((target, source)) = key {
         config = config.env_as(target, source);
     }
-    if let Some((_, record)) = &artifact {
+    if let Some((_, record, _)) = &artifact {
         // The record's `Empty` isolation claims hold only for the launch
         // that is about to happen: same cwd, same mounts, same metadata,
         // same profile. Verified before any process is started.
@@ -268,32 +269,54 @@ async fn probe_session(session: &RunSession) -> Result<(bool, BrainReadiness), P
     let engine =
         AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools)).map_err(|_| isolation)?;
     let live = engine.create_session(options).await?;
-    if let (Some((artifact, record)), Some(manifest), Some(launch)) = (
-        artifact.as_ref(),
-        live.capability_manifest(),
-        live.launch_digest(),
-    ) {
-        // The bridge must answer the manifest contract for this exact session,
-        // and it must agree with the surface the acceptance run recorded. A
-        // bridge that answers nothing, an `incomplete` source, or a manifest
-        // bound to another launch is refused before any prompt is sent.
-        attested_surface(
-            artifact,
-            record,
-            &manifest,
-            &launch,
-            !session.options.mcp_servers.is_empty(),
-        )
-        .map_err(ProbeFailure::Rejected)?;
-    } else if artifact.is_some() {
-        // A brain session without a manifest or launch digest is refused: the
-        // bridge did not answer the contract, so nothing proves the surface.
-        live.close().await.ok();
-        return Err(ProbeFailure::Rejected(ReadinessReason::AttestationFailed));
+    if attested {
+        if let (Some((artifact, record, _)), Some(manifest), Some(launch)) = (
+            artifact.as_ref(),
+            live.capability_manifest(),
+            live.launch_digest(),
+        ) {
+            // The bridge must answer the manifest contract for this exact session,
+            // and it must agree with the surface the acceptance run recorded. A
+            // bridge that answers nothing, an `incomplete` source, or a manifest
+            // bound to another launch is refused before any prompt is sent.
+            attested_surface(
+                artifact,
+                record,
+                &manifest,
+                &launch,
+                !session.options.mcp_servers.is_empty(),
+            )
+            .map_err(ProbeFailure::Rejected)?;
+        } else {
+            // A brain session without a manifest or launch digest is refused: the
+            // bridge did not answer the contract, so nothing proves the surface.
+            live.close().await.ok();
+            return Err(ProbeFailure::Rejected(ReadinessReason::AttestationFailed));
+        }
     }
     live.close().await?;
+    let brain_readiness =
+        resolve_brain_readiness(session.options.role, attested, session.brain_readiness);
     // With a key configured the driver checks auth/status before handing back a session.
-    Ok((key.is_some(), session.brain_readiness))
+    Ok((key.is_some(), brain_readiness))
+}
+
+/// The readiness a probe reports for one session (RFC 0057 amendment 2027-01-02).
+///
+/// Only the brain carries a readiness: a brain that consumed the manifest answer is
+/// `Ready` (the session's compile-time default is `NotReady` and must not leak into the
+/// report), a brain admitted under the development gate is `UnattestedDev`, and a worker
+/// keeps its `NotReady` default because workers are never attested.
+fn resolve_brain_readiness(
+    role: SessionRole,
+    attested: bool,
+    session_default: BrainReadiness,
+) -> BrainReadiness {
+    match (role, attested) {
+        (SessionRole::Brain, true) => BrainReadiness::Ready,
+        (SessionRole::Brain, false) => BrainReadiness::UnattestedDev,
+        (SessionRole::Worker, _) => session_default,
+    }
 }
 
 impl RunSession {
@@ -580,7 +603,11 @@ async fn check_run(
         plugins,
         data_dir,
         WorkerProbes::All,
-        async |worker| probe_session(worker).await.map(|(ok, _)| ok),
+        async |worker| {
+            let (ok, readiness) = probe_session(worker).await?;
+            assert_eq!(readiness, BrainReadiness::NotReady);
+            Ok(ok)
+        },
     )
     .await;
     Ok((harnesses, unavailable, admitted_brain, brain_readiness))
@@ -609,7 +636,7 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
                     &plugins,
                     config.data_dir(),
                     WorkerProbes::PluginsOnly,
-                    async |_| Err(ProbeFailure::Transport),
+                    async |worker| probe_session(worker).await.map(|(ok, _)| ok),
                 ));
                 (
                     rows,
@@ -621,7 +648,7 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
             }
         };
     let info = harnesses.session_info(&directory);
-    let info = SessionInfo {
+    let mut info = SessionInfo {
         brain_readiness,
         declared_package_harnesses: if failure.is_some() {
             harnesses.statuses().clone()
@@ -635,6 +662,9 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
             .is_empty()
             .then_some(RunFailure::NoWorker)
     });
+    if failure.is_some() {
+        info.brain_readiness = BrainReadiness::NotReady;
+    }
     let admitted = failure.is_none();
     Some(RunReport {
         info,
@@ -4389,8 +4419,13 @@ mod preflight_tests {
     #[test]
     fn dev_unattested_brain_env_reader_accepts_only_exact_one() {
         const CHILD_MARKER: &str = "OCTOG_TEST_DEV_UNATTESTED_BRAIN_CHILD";
+        const CHILD_EXPECT: &str = "OCTOG_TEST_DEV_UNATTESTED_BRAIN_EXPECT";
         if std::env::var_os(CHILD_MARKER).is_some() {
-            assert_eq!(dev_unattested_brain_enabled(), cfg!(debug_assertions));
+            // The child's exit status carries the verdict: the reader must equal the
+            // gate the parent expects for this case (conjunction of build profile and
+            // value), so a `--release` test run checks the same truth table.
+            let expected = std::env::var_os(CHILD_EXPECT).as_deref() == Some("1".as_ref());
+            assert_eq!(dev_unattested_brain_enabled(), expected);
             return;
         }
         let exe = std::env::current_exe().expect("test executable");
@@ -4422,21 +4457,39 @@ mod preflight_tests {
             if let Some(val) = value {
                 cmd.env(config::ENV_DEV_UNATTESTED_BRAIN, val);
             }
+            let expected_gate = cfg!(debug_assertions) && value == Some("1");
+            cmd.env(CHILD_EXPECT, if expected_gate { "1" } else { "0" });
             let output = cmd.output().expect("spawn child test");
-            let expected_ok = cfg!(debug_assertions) && value == Some("1");
-            if expected_ok {
-                assert!(
-                    output.status.success(),
-                    "{label}: expected success, stderr: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            } else {
-                assert!(
-                    !output.status.success(),
-                    "{label}: expected failure (gate off), stdout: {}",
-                    String::from_utf8_lossy(&output.stdout)
-                );
-            }
+            assert!(
+                output.status.success(),
+                "{label} (gate expected {expected_gate}): the reader disagreed, stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
+    }
+
+    /// A brain that passed the manifest consumption reports `Ready` (never the session's
+    /// compile-time `NotReady`); only the gated brain reports `UnattestedDev`; a worker
+    /// never reports a readiness (RFC 0057 amendment 2027-01-02, #175 T9-01 / T9-08).
+    #[test]
+    fn probe_readiness_distinguishes_attested_dev_and_worker() {
+        assert_eq!(
+            resolve_brain_readiness(SessionRole::Brain, true, BrainReadiness::NotReady),
+            BrainReadiness::Ready,
+            "an attested brain must not be reported as NotReady"
+        );
+        assert_eq!(
+            resolve_brain_readiness(SessionRole::Brain, false, BrainReadiness::NotReady),
+            BrainReadiness::UnattestedDev
+        );
+        assert_eq!(
+            resolve_brain_readiness(SessionRole::Worker, false, BrainReadiness::NotReady),
+            BrainReadiness::NotReady,
+            "workers never carry a brain readiness"
+        );
+        assert_eq!(
+            resolve_brain_readiness(SessionRole::Worker, true, BrainReadiness::NotReady),
+            BrainReadiness::NotReady
+        );
     }
 }
