@@ -534,7 +534,7 @@ async fn c05_get_info_reports_declared_agents_and_harnesses() {
     assert_eq!(value["spawnable_agents"], serde_json::json!(["worker"]));
     assert_eq!(value["agent_harnesses"][0]["agent"], "worker");
     assert_eq!(value["agent_harnesses"][0]["harness"], "codex-native");
-    assert_eq!(value["brain_readiness"], false);
+    assert_eq!(value["brain_readiness"], serde_json::json!(false));
     let configured = value["configured_harnesses"].as_object().unwrap();
     assert_eq!(configured.len(), 2);
     for key in ["claude-native", "codex-native"] {

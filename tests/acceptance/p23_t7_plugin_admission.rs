@@ -205,7 +205,7 @@ fn t7_01_02_peer_declared_plugin_is_ready_after_initialize_only() {
         ("alias-worker", ALIAS_WORKER_YAML),
     ]);
     let info = fx.preflight(&agents);
-    assert_eq!(info["brain_readiness"], false);
+    assert_eq!(info["brain_readiness"], serde_json::json!(false));
     let rows = info["configured_harnesses"].as_object().expect("rows");
     assert_eq!(
         rows.len(),

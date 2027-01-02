@@ -97,8 +97,8 @@ use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::{OperationReviewHostError, OperationReviewHostService};
 use crate::runtime::orchestration::tool_names;
 use crate::runtime::orchestration::{
-    DEFAULT_ASK_TIMEOUT_MILLIS, Harnesses, OperatorGrant, OrchestrationPorts, SessionInfo,
-    SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
+    BrainReadiness, DEFAULT_ASK_TIMEOUT_MILLIS, Harnesses, OperatorGrant, OrchestrationPorts,
+    SessionInfo, SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
 };
 use crate::runtime::orchestrator::{
     Application, EngineSessionFactory, Orchestrator, SessionFactory, TurnRequest,
@@ -124,6 +124,7 @@ use super::{Config, LlmSettings, SignalSourceSettings, config};
 struct RunSession {
     preset: preset::AcpPreset,
     options: SessionOptions,
+    brain_readiness: BrainReadiness,
 }
 
 impl RunSession {
@@ -142,7 +143,11 @@ impl RunSession {
             ..SessionOptions::default()
         };
         options.validate().ok()?;
-        Some(Self { preset, options })
+        Some(Self {
+            preset,
+            options,
+            brain_readiness: BrainReadiness::NotReady,
+        })
     }
 }
 
@@ -200,7 +205,7 @@ impl From<AgentError> for ProbeFailure {
 
 /// Use an empty working directory without the user's goal, prompt or tool mounts.
 /// Verify the brain before launching any process or exposing any credentials.
-async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
+async fn probe_session(session: &RunSession) -> Result<(bool, BrainReadiness), ProbeFailure> {
     let preset = &session.preset;
     let bundles = installed_bridge(preset).map_err(ProbeFailure::Rejected)?;
     let artifact = if session.options.role == SessionRole::Brain {
@@ -267,7 +272,7 @@ async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     }
     live.close().await?;
     // With a key configured the driver checks auth/status before handing back a session.
-    Ok(key.is_some())
+    Ok((key.is_some(), session.brain_readiness))
 }
 
 impl RunSession {
@@ -534,27 +539,30 @@ async fn check_run(
     directory: &AgentDirectory,
     plugins: &[crate::contracts::harness::HarnessDescriptor],
     data_dir: &Path,
-) -> Result<(Harnesses, Vec<&'static str>, RunSession), RunFailure> {
+) -> Result<(Harnesses, Vec<&'static str>, RunSession, BrainReadiness), RunFailure> {
     let brain = RunSession::compile(&directory.spec, SessionRole::Brain).ok_or(
         RunFailure::Brain("unresolved", ReadinessReason::BinaryMissing),
     )?;
     let id = brain.preset.engine_id;
-    let authenticated = probe_session(&brain).await.map_err(|reason| match reason {
-        ProbeFailure::Rejected(reason) => RunFailure::Brain(id, reason),
-        ProbeFailure::Transport => RunFailure::Transport(id),
-    })?;
+    let (authenticated, brain_readiness) =
+        probe_session(&brain).await.map_err(|reason| match reason {
+            ProbeFailure::Rejected(reason) => RunFailure::Brain(id, reason),
+            ProbeFailure::Transport => RunFailure::Transport(id),
+        })?;
     if !authenticated {
         return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
     }
+    let mut admitted_brain = brain;
+    admitted_brain.brain_readiness = brain_readiness;
     let (harnesses, unavailable) = probe_workers(
         directory,
         plugins,
         data_dir,
         WorkerProbes::All,
-        probe_session,
+        async |worker| probe_session(worker).await.map(|(ok, _)| ok),
     )
     .await;
-    Ok((harnesses, unavailable, brain))
+    Ok((harnesses, unavailable, admitted_brain, brain_readiness))
 }
 
 pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
@@ -566,9 +574,11 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
         .enable_all()
         .build()
         .ok()?;
-    let (harnesses, unavailable, failure, brain) =
+    let (harnesses, unavailable, failure, brain, brain_readiness) =
         match runtime.block_on(check_run(&directory, &plugins, config.data_dir())) {
-            Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
+            Ok((harnesses, unavailable, brain, brain_readiness)) => {
+                (harnesses, unavailable, None, Some(brain), brain_readiness)
+            }
             Err(reason) => {
                 // A brain refusal still reports the worker rows truthfully (#168 T7-01):
                 // the plugin probes are read-only handshakes with no prompt, so an operator
@@ -578,14 +588,20 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
                     &plugins,
                     config.data_dir(),
                     WorkerProbes::PluginsOnly,
-                    probe_session,
+                    async |_| Err(ProbeFailure::Transport),
                 ));
-                (rows, unavailable, Some(reason), None)
+                (
+                    rows,
+                    unavailable,
+                    Some(reason),
+                    None,
+                    BrainReadiness::NotReady,
+                )
             }
         };
     let info = harnesses.session_info(&directory);
     let info = SessionInfo {
-        brain_readiness: failure.is_none(),
+        brain_readiness,
         declared_package_harnesses: if failure.is_some() {
             harnesses.statuses().clone()
         } else {
@@ -4074,7 +4090,7 @@ mod preflight_tests {
             &[],
             &std::env::temp_dir(),
             WorkerProbes::All,
-            probe_session,
+            async |worker| probe_session(worker).await.map(|(ok, _)| ok),
         )
         .await;
         assert!(unavailable.is_empty());

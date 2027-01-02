@@ -462,13 +462,43 @@ pub enum Harnesses {
     Declarations(BTreeMap<String, ReadinessStatus>),
     /// Results of the preflight probes; only a `Ready` row admits a launch.
     Run(BTreeMap<String, ReadinessStatus>),
+    /// Preflight probe rows paired with the brain's truthful readiness status (RFC 0057
+    /// amendment 2027-01-02, RFC 0006 section 1.4).
+    RunWithBrain {
+        /// Worker readiness rows from preflight.
+        rows: BTreeMap<String, ReadinessStatus>,
+        /// Truthful brain readiness from preflight (`true` or `"unattested-dev"`).
+        brain_readiness: BrainReadiness,
+    },
 }
 
 impl Harnesses {
+    /// Builds an admitted run snapshot carrying the brain's truthful readiness status.
+    pub fn for_run(
+        rows: BTreeMap<String, ReadinessStatus>,
+        brain_readiness: BrainReadiness,
+    ) -> Self {
+        Self::RunWithBrain {
+            rows,
+            brain_readiness,
+        }
+    }
+
     /// The per-harness readiness rows of this snapshot.
     pub fn statuses(&self) -> &BTreeMap<String, ReadinessStatus> {
         match self {
-            Self::Declarations(rows) | Self::Run(rows) => rows,
+            Self::Declarations(rows) | Self::Run(rows) | Self::RunWithBrain { rows, .. } => rows,
+        }
+    }
+
+    /// Truthful brain readiness carried by this snapshot (never coerced to `Ready`).
+    pub fn brain_readiness(&self) -> BrainReadiness {
+        match self {
+            Self::Declarations(_) => BrainReadiness::NotReady,
+            Self::Run(_) => BrainReadiness::Ready,
+            Self::RunWithBrain {
+                brain_readiness, ..
+            } => *brain_readiness,
         }
     }
 
@@ -477,7 +507,11 @@ impl Harnesses {
             return Ok(());
         }
         match self.statuses().get(key) {
-            Some(ReadinessStatus::Ready) if matches!(self, Self::Run(_)) => Ok(()),
+            Some(ReadinessStatus::Ready)
+                if matches!(self, Self::Run(_) | Self::RunWithBrain { .. }) =>
+            {
+                Ok(())
+            }
             status => {
                 let reason = match status {
                     Some(ReadinessStatus::NotReady(reason)) => reason.as_str(),
@@ -495,9 +529,14 @@ impl Harnesses {
         let agents = resolver.list();
         let declaration_only = matches!(self, Self::Declarations(_));
         SessionInfo {
-            // Only a `Run` snapshot exists after the brain probe passed; worker status
-            // alone (a declaration snapshot) never establishes confinement of the brain.
-            brain_readiness: !declaration_only,
+            // Only an admitted run snapshot may report brain readiness; worker status
+            // alone (a declaration snapshot) never establishes confinement of the brain,
+            // and an unattested dev admission stays `UnattestedDev` (never `Ready`).
+            brain_readiness: if declaration_only {
+                BrainReadiness::NotReady
+            } else {
+                self.brain_readiness()
+            },
             spawnable_agents: agents
                 .iter()
                 .filter(|agent| self.check(&agent.executor.config.harness, false).is_ok())
@@ -543,11 +582,60 @@ fn run_dispatch_uses_worker_readiness_independently_of_the_brain() {
     assert!(Harnesses::Declarations(rows).check("worker", true).is_err());
 }
 
+/// Brain readiness reported by preflight and `sys_session_get_info` (RFC 0006 section 1.4,
+/// RFC 0057 amendment 2027-01-02).
+///
+/// Serializes as JSON `true`, `false`, or `"unattested-dev"`. `UnattestedDev` admits a
+/// development run under `cfg(debug_assertions)` and `OCTOG_DEV_UNATTESTED_BRAIN=1`, is never
+/// coerced to `true`, and is never acceptance evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrainReadiness {
+    /// Brain completed full attestation against the live capability manifest.
+    Ready,
+    /// Brain did not pass preflight admission.
+    NotReady,
+    /// Brain admitted in a debug build without a bridge manifest answer.
+    UnattestedDev,
+}
+
+impl BrainReadiness {
+    /// True only when the brain passed full attestation.
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// True when the run was admitted (attested or unattested-dev).
+    pub fn is_admitted(self) -> bool {
+        matches!(self, Self::Ready | Self::UnattestedDev)
+    }
+
+    /// Ledger / snapshot admission tag when the brain was admitted without attestation.
+    pub fn admission_tag(self) -> Option<&'static str> {
+        match self {
+            Self::UnattestedDev => Some("unattested-dev"),
+            Self::Ready | Self::NotReady => None,
+        }
+    }
+}
+
+impl serde::Serialize for BrainReadiness {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Ready => serializer.serialize_bool(true),
+            Self::NotReady => serializer.serialize_bool(false),
+            Self::UnattestedDev => serializer.serialize_str("unattested-dev"),
+        }
+    }
+}
+
 /// Result of `sys_session_get_info`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionInfo {
-    /// Only a verified brain session may set this independently of worker readiness.
-    pub brain_readiness: bool,
+    /// Truthful brain readiness (`true`, `false`, or `"unattested-dev"`).
+    pub brain_readiness: BrainReadiness,
     /// Declared agents that may be spawned, ordered by name.
     pub spawnable_agents: Vec<String>,
     /// Compatibility key to true or an admission failure category.
