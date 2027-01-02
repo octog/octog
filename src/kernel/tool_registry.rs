@@ -29,7 +29,7 @@ pub struct BrainToolSpec {
     pub input_schema: serde_json::Value,
 }
 
-/// The six `sys_*` tools the brain-tool mount may expose, in `tool_names::ALL` order.
+/// The seven `sys_*` tools the brain-tool mount may expose, in `tool_names::ALL` order.
 ///
 /// `sys_os_shell` is deliberately absent: it is never mounted on a brain (T3 forbids exposing
 /// a raw shell to the brain). Visibility is not authorization; every call is re-authorized
@@ -106,6 +106,16 @@ pub fn brain_tools() -> Vec<BrainToolSpec> {
                     "purpose": text("Purpose the dispatched child runs under: explore, search, review or implement."),
                 },
                 "required": ["agent", "title", "message"],
+                "additionalProperties": false,
+            }),
+        },
+        BrainToolSpec {
+            name: "sys_request_review",
+            description: "Send one finished implement child's committed work to a reviewer on a snapshot.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "child_task_id": { "type": "string" } },
+                "required": ["child_task_id"],
                 "additionalProperties": false,
             }),
         },
