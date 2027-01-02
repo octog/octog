@@ -390,17 +390,17 @@ In addition to the §2.7 key table and the two-worker roster adaptation, T1 allo
 
 #### Top-level keys `timers`, `async`, `cancellable`
 
-At `main@13dc113`, `examples/polly/config.yaml` carries top-level `async: true`, `cancellable: true`, and `timers: true`. The validator (`src/kernel/agent_spec_validation.rs`) lists all three keys in `ALLOWED_KEYS` and `src/contracts/agent_spec.rs` parses them into `AgentSpec`, so `octog agents validate examples/polly` passes, yet no runtime module reads any of the three fields — they are silently ignored at runtime.
+At `main@13dc113`, `examples/polly/config.yaml` carries top-level `async: true`, `cancellable: true`, and `timers: true`. The validator (`src/kernel/agent_spec_validation.rs`) lists all three keys in `ALLOWED_KEYS` and `src/contracts/agent_spec.rs` parses them into `AgentSpec`, so `octog agents validate examples/polly` passes, yet no runtime module reads any of the three fields — they are silently ignored at runtime. **Factual correction verified while implementing D-T10**: the validator's `root_flag` (`src/kernel/agent_spec_validation.rs`) resolves all three keys through `scalar_bool` unconditionally for every non-Peer root document, and a missing key is `missing required field` — they are **required**, not optional, and §2.7's field list is a closed set.
 
-**Decision**: **(a) Remove `async`, `cancellable`, and `timers` from `examples/polly/config.yaml` in the same tool-surface adaptation**, and add them to the §2.7 whitelist as `"removed; ignored by octog"`.
+**Decision (amended to option (b) on 2027-01-02 during D-T10 implementation review)**: **keep `async`, `cancellable`, and `timers` in `examples/polly/config.yaml` with their upstream values, annotated by a YAML comment and the README row as "required by the validator; ignored by octog at runtime"**, and record them in the whitelist as "kept; required by validation; no runtime reader". The original decision (a) to remove them rested on the false premise that they were optional; it would make `octog agents validate examples/polly` fail (T10-01) and is not implementable inside D-T10's text-only scope.
 
-- **Trade-off**: Removing these three keys makes `examples/polly/config.yaml` honest about what octog actually honours — directly addressing the silent-ignore hazard flagged in the D-T10 debate — and avoids advertising `timers: true` once `sys_timer_set` is removed from the prompt. The cost is three additional removed top-level YAML lines relative to the upstream pin; keeping them and merely documenting them as ignored (option (b)) would leave misleading dead declarations in the flagship vendored example. The validator (`ALLOWED_KEYS` / `AgentSpec`) is not modified in this amendment, so other external agent bundles that still carry those keys do not break.
+- **Trade-off**: keeping the three keys satisfies the closed-set validator without widening D-T10; the comment and README row state the runtime behaviour truthfully, removing the "`timers: true` means a timer tool exists" misreading. The cost is that the flagship example still carries three required declarations with no reader — a pre-existing defect of the public agent-bundle format, tracked by a separate Task Issue that makes them optional (default `false`) and not part of this amendment. The validator (`ALLOWED_KEYS` / `AgentSpec`) is not modified.
 
 #### Extended §2.7 whitelist rows (added by §2.7.1)
 
 | Key / surface (exact path) | octog handling |
 | --- | --- |
-| Top-level `async`, `cancellable`, `timers` | Removed; ignored by octog (`ALLOWED_KEYS` / `AgentSpec` accepts them without error, no runtime reader) |
+| Top-level `async`, `cancellable`, `timers` | Kept (required by validation; parsed into `AgentSpec`, no runtime reader); the only allowed change is a YAML comment stating "required but ignored" |
 | Brain-facing text (`examples/polly/config.yaml` prompt/comments and `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md`) | References to `sys_os_shell` / `sys_os_*`, `sys_terminal_launch`, `sys_timer_set`, and direct brain shell actions removed or reworded to octog-provided mechanisms (`sys_session_send` auto worktree, `sys_request_review` auto snapshot); `sys_list_models` / `sys_advise_models` stay "if available"; no other section changed |
 
 #### Additional T1 sub-row (T1b)
@@ -615,6 +615,8 @@ The following are intentionally out of scope and need a separate RFC before impl
   to use octog-provided mechanisms (`sys_session_send` auto worktree, `sys_request_review` auto snapshot), while keeping
   `sys_list_models` / `sys_advise_models` as "if available" and keeping `sys_os_shell` off the brain and polly-specific
   logic out of core.
-- Decided to remove the silently-ignored top-level keys `async`, `cancellable`, and `timers` from `examples/polly/config.yaml`
-  and record them in the whitelist as removed / ignored by octog (no validator breakage).
+- Originally decided to remove the silently-ignored top-level keys `async`, `cancellable`, and `timers`; **amended on
+  2027-01-02 during D-T10 implementation review**: they are required by the validator (`root_flag` -> `scalar_bool` -> `missing
+  required field`), so removing them fails `octog agents validate`. They are kept with a comment / README note "required but ignored
+  at runtime" (option (b)); making them optional is a separate Task Issue.
 - Added acceptance sub-row **T1b** under §2.8 T1. Contract only; implemented by a follow-up Task Issue.
