@@ -60,7 +60,8 @@ anyone needs to read through.
    issues, the PR passes review — mark it ready (with its PR URL) and leave it
    for the human to merge. polly does NOT merge it.
 6. If the contract can't be satisfied after a few loops, stop and escalate to
-   the user with specifics.
+   the user with specifics. Every send-back in step 4 counts as one loop,
+   gate-only rounds included.
 
 ## Notes
 - Cross-review requires a reviewer from a DIFFERENT vendor than the implementer,

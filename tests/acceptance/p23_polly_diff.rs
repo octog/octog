@@ -827,7 +827,7 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
         "skills/cross-review/SKILL.md" => &[
             (
                 13,
-                59,
+                60,
                 r#"1. Confirm the deterministic gates first. The gates (tests / lint / typecheck)
    are the implementer's responsibility, run inside the implementer's worktree
    by the implementer — the implement `input` must state them as part of the
@@ -877,7 +877,9 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
 5. When the implementer reports gates green for the reviewed commit AND there are zero blocking
    issues, the PR passes review — mark it ready (with its PR URL) and leave it
    for the human to merge. polly does NOT merge it.
-6. If the contract can't be satisfied after a few loops, stop and escalate to"#,
+6. If the contract can't be satisfied after a few loops, stop and escalate to
+   the user with specifics. Every send-back in step 4 counts as one loop,
+   gate-only rounds included."#,
             ),
             (
                 64,
