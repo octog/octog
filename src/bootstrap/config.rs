@@ -184,6 +184,15 @@ fn mcp_servers_from_settings(mcp: Option<McpFile>) -> Result<Vec<McpServerSettin
         if server.name.trim().is_empty() {
             return Err(mcp_server_error("mcp.servers.name", "must not be empty"));
         }
+        // The name becomes the `mcp__<server>__<tool>` prefix; the same identifier rule the
+        // kernel applies to a wrapper segment applies here, at parse time, so an unusable name
+        // is refused before the declared command is ever spawned.
+        if !crate::kernel::tool_name::valid_segment(&server.name) {
+            return Err(mcp_server_error(
+                "mcp.servers.name",
+                "not a valid MCP identifier",
+            ));
+        }
         if server.command.trim().is_empty() {
             return Err(mcp_server_error("mcp.servers.command", "must not be empty"));
         }
@@ -2212,6 +2221,14 @@ mod yaml_config_tests {
                 "mcp:\n  servers:\n    - name: sys\n      command: node\n",
                 "mcp.servers.name",
             ),
+            (
+                "mcp:\n  servers:\n    - name: bad__name\n      command: node\n",
+                "mcp.servers.name",
+            ),
+            (
+                "mcp:\n  servers:\n    - name: \u{5DE5}\u{5177}\n      command: node\n",
+                "mcp.servers.name",
+            ),
         ] {
             match mcp_servers_from_yaml(yaml) {
                 Err(ConfigError::InvalidMcpServer { field: actual, .. }) => {
@@ -2220,6 +2237,17 @@ mod yaml_config_tests {
                 other => panic!("expected InvalidMcpServer for {yaml:?}, got {other:?}"),
             }
         }
+        let too_long = format!(
+            "mcp:\n  servers:\n    - name: {}\n      command: node\n",
+            "a".repeat(65)
+        );
+        assert!(matches!(
+            mcp_servers_from_yaml(&too_long),
+            Err(ConfigError::InvalidMcpServer {
+                field: "mcp.servers.name",
+                ..
+            })
+        ));
         let duplicate = "mcp:\n  servers:\n    - name: docs\n      command: a\n    - name: docs\n      command: b\n";
         assert!(matches!(
             mcp_servers_from_yaml(duplicate),
