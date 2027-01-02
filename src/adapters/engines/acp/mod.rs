@@ -237,7 +237,8 @@ impl AcpEngine {
         let id = Self::intern_plugin_id(&descriptor.id);
         let mut config = AcpEngineConfig::new(descriptor.command.clone(), data_dir)
             .args(descriptor.args.iter().cloned())
-            .vendor(descriptor.vendor.clone());
+            .vendor(descriptor.vendor.clone())
+            .plugin();
         for name in &descriptor.env_allowlist {
             config = config.env(name.clone());
         }

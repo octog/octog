@@ -531,6 +531,10 @@ pub struct AcpEngineConfig {
     profile_dir: Option<PathBuf>,
     isolated: bool,
     service: bool,
+    /// Set by `AcpEngine::from_plugin_descriptor`: the launch is a harness plugin's and
+    /// isolates like a built-in (octog/octog#168 D3). A non-preset id without it is the
+    /// bare launch of the engine tests and stays bare.
+    plugin: bool,
     service_cache: Option<PathBuf>,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
@@ -565,6 +569,7 @@ impl AcpEngineConfig {
             profile_dir: None,
             isolated: false,
             service: false,
+            plugin: false,
             service_cache: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
@@ -576,6 +581,12 @@ impl AcpEngineConfig {
     /// Declares the model vendor this harness serves (RFC 0006 D7).
     pub fn vendor(mut self, vendor: Option<String>) -> Self {
         self.vendor = vendor;
+        self
+    }
+
+    /// Marks the configuration as a harness plugin launch (octog/octog#168 D3).
+    pub(crate) fn plugin(mut self) -> Self {
+        self.plugin = true;
         self
     }
 
@@ -743,6 +754,17 @@ impl AcpEngineConfig {
     ) -> Result<Option<RunDirectory>, AgentError> {
         let unsupported = || EngineError::Admission(ReadinessReason::ModeUnsupported);
         let Some(preset) = preset::PRESETS.iter().find(|p| p.engine_id == engine) else {
+            if !self.plugin {
+                // The bare launch of a non-preset engine (the engine tests, a raw
+                // descriptor without a plugin), exactly as before this slice: a default-mode
+                // worker only, no profile.
+                if options.role != SessionRole::Worker
+                    || options.permission_mode != PermissionMode::Default
+                {
+                    return Err(unsupported().into());
+                }
+                return Ok(None);
+            }
             // A harness plugin engine (octog/octog#168 D3): every admissible worker
             // `PermissionMode` is accepted (the RFC 0057 amendment rule of the built-ins);
             // the bridge runs in the one ACP `default` mode and octog's Permission Handler
@@ -1622,14 +1644,36 @@ mod tests {
                 .is_err()
         );
         let mut ordinary = SessionOptions::default();
-        // A worker on an id that is not a preset is a harness plugin engine: it gets the
-        // same throwaway profile as a built-in (octog/octog#168 D3), never a bare launch.
+        // A non-preset id without the plugin mark is the bare launch (no profile), as the
+        // engine tests of the raw adapter use it.
         assert!(
             config
                 .clone()
                 .prepare_session("acp:other", &mut ordinary)
                 .unwrap()
+                .is_none()
+        );
+        // A harness plugin engine (octog/octog#168 D3) gets the same throwaway profile as
+        // a built-in, never a bare launch.
+        assert!(
+            config
+                .clone()
+                .plugin()
+                .prepare_session("acp:other", &mut ordinary)
+                .unwrap()
                 .is_some()
+        );
+        // ... and a plugin is never a brain.
+        let mut plugin_brain = SessionOptions {
+            role: SessionRole::Brain,
+            ..SessionOptions::default()
+        };
+        assert!(
+            config
+                .clone()
+                .plugin()
+                .prepare_session("acp:other", &mut plugin_brain)
+                .is_err()
         );
         assert!(
             config
@@ -1666,7 +1710,9 @@ mod tests {
             "openai_api_key",
             "OPENAI_BASE_URL",
         ] {
-            let config = AcpEngineConfig::new("fake-acp", "data").env(reserved);
+            let config = AcpEngineConfig::new("fake-acp", "data")
+                .plugin()
+                .env(reserved);
             assert!(
                 config
                     .clone()
@@ -1675,7 +1721,9 @@ mod tests {
                 "`{reserved}` must be refused on a plugin launch"
             );
         }
-        let allowed = AcpEngineConfig::new("fake-acp", "data").env("OCTOG_T7_ALLOW_ME");
+        let allowed = AcpEngineConfig::new("fake-acp", "data")
+            .plugin()
+            .env("OCTOG_T7_ALLOW_ME");
         assert!(
             allowed
                 .clone()
