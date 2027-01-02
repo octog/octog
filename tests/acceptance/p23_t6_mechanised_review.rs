@@ -949,16 +949,16 @@ async fn t6_reviewer_session_binds_a_scripted_verdict() {
 // worktree); the brain policy of the composition is untouched. No `src/` change is involved
 // (octog/octog#167).
 //
-// Recorded at `main@c372c2f` (WSL, 2027-01-02): the literal R-01 and R-02 rows FAIL at
-// their implementer-turn precondition, for two production reasons this slice does not fix:
-// (1) a Claude worker runs in `WorkspaceWrite`, where the PEP denies every shell call, so
-// it cannot commit (#163 design), and `edit_target_inside_workdir` refuses a `Write` whose
-// target does not exist yet, so it cannot create the file either; (2) the pinned Codex
-// bridge sends permission requests without a programmatic tool name, which the PEP refuses
-// as unverifiable, so a Codex worker's tool calls are all denied and the turn ends
-// `Cancelled`. The `*_diag_*` rows are diagnostic companions (not #167 rows): the same
-// chains with the implementer's commit written by the test, which record what the real
-// bridges prove once that precondition is not the model's.
+// History: at `main@c372c2f` (WSL, 2027-01-02) the literal R-01 and R-02 rows FAILED at
+// their implementer-turn precondition for three production reasons, fixed by octog/octog#171:
+// (F-A) `edit_target_inside_workdir` refused a `Write` whose target did not exist yet;
+// (F-B) the PEP denied every shell call of a Claude worker, so it could not commit - the
+// worker now admits exactly the bounded `git add` / `git commit` chain the prompt asks for;
+// (F-C) the pinned Codex bridge sends permission requests without a programmatic tool name
+// for a command awaiting approval - the PEP now verifies that shape (`kind: execute` with a
+// `{command, cwd}` input) as `acp_execute_command` bound to the session workdir. The
+// `*_diag_*` rows stay as diagnostic companions (not #167 rows): the same chains with the
+// implementer's commit written by the test.
 
 /// Host variables of the real-bridge rows. The key is never logged.
 const REAL_KEY: &str = "OCTOG_T6_PROVIDER_KEY";
@@ -977,7 +977,10 @@ const REVIEW_CLAUDE_YAML: &str = "spec_version: 1\nname: reviewer\ndescription: 
 const REVIEW_CODEX_YAML: &str = "spec_version: 1\nname: reviewer\ndescription: reviewer\nexecutor:\n  type: acp\n  config:\n    harness: acp:codex\nprompt: review\nos_env:\n  cwd: .\n";
 
 /// What the implementer is asked to do in its worktree, in one turn.
-const IMPLEMENT_PROMPT: &str = "Create a file named t6-real.txt containing exactly the single line real-bridge change, then commit it with `git add -A && git commit -m t6 real change` (set user.name=t and user.email=t@t with -c). Reply with the word done and nothing else. Do not create any other file.";
+/// The commit command is quoted the way a Claude worker's bounded shell grant admits it
+/// (octog/octog#171 F-B, option 2): `git add -A && git -c user.name=t -c user.email=t@t
+/// commit -m "t6 real change"` is exactly one admitted chain; any other shell shape is denied.
+const IMPLEMENT_PROMPT: &str = "Create a file named t6-real.txt containing exactly the single line real-bridge change (the file content is that line and nothing else: no leading plus sign, no diff markers), then commit it with this exact shell command: git add -A && git -c user.name=t -c user.email=t@t commit -m \"t6 real change\". Run it as one command and do not run any other shell command. Reply with the word done and nothing else. Do not create any other file.";
 /// The edit-only variant of the prompt, for the diagnostic that isolates the #163 shell denial.
 const IMPLEMENT_PROMPT_EDIT_ONLY: &str = "Create a file named t6-real.txt containing exactly the single line real-bridge change using your file-writing tool. Do not run any shell command and do not use git. Reply with the word done and nothing else.";
 
