@@ -403,6 +403,13 @@ fn manifest_surface_digest(
     readiness::tool_surface_digest(&internal_tool_registry(), &surface)
 }
 
+/// Which worker rows a preflight probes: every declared one, or only the plugin rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerProbes {
+    All,
+    PluginsOnly,
+}
+
 /// Each alias has one result even when multiple peers share the same bridge.
 /// This function can also be exercised independently on the acceptance host.
 ///
@@ -414,6 +421,7 @@ fn manifest_surface_digest(
 async fn probe_workers(
     directory: &AgentDirectory,
     plugins: &[crate::contracts::harness::HarnessDescriptor],
+    builtins: WorkerProbes,
     probe: impl AsyncFn(&RunSession) -> Result<bool, ProbeFailure>,
 ) -> (Harnesses, Vec<&'static str>) {
     let mut rows = unverified_harnesses();
@@ -429,6 +437,12 @@ async fn probe_workers(
             continue;
         };
         if !rows.contains_key(key) || !tested.insert(key.clone()) {
+            continue;
+        }
+        if builtins == WorkerProbes::PluginsOnly {
+            // A refused brain must not open a bridge (#66 A-04: the binary does not talk
+            // to the bridge when admission fails); the built-in rows keep their declared
+            // values, and only the plugin rows are read-only handshakes.
             continue;
         }
         let status = match probe(&worker).await {
@@ -518,7 +532,8 @@ async fn check_run(
     if !authenticated {
         return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
     }
-    let (harnesses, unavailable) = probe_workers(directory, plugins, probe_session).await;
+    let (harnesses, unavailable) =
+        probe_workers(directory, plugins, WorkerProbes::All, probe_session).await;
     Ok((harnesses, unavailable, brain))
 }
 
@@ -538,8 +553,12 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
                 // A brain refusal still reports the worker rows truthfully (#168 T7-01):
                 // the plugin probes are read-only handshakes with no prompt, so an operator
                 // sees the whole table before the run is refused.
-                let (rows, unavailable) =
-                    runtime.block_on(probe_workers(&directory, &plugins, probe_session));
+                let (rows, unavailable) = runtime.block_on(probe_workers(
+                    &directory,
+                    &plugins,
+                    WorkerProbes::PluginsOnly,
+                    probe_session,
+                ));
                 (rows, unavailable, Some(reason), None)
             }
         };
@@ -3986,7 +4005,8 @@ mod preflight_tests {
         let directory =
             AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
                 .unwrap();
-        let (snapshot, unavailable) = probe_workers(&directory, &[], probe_session).await;
+        let (snapshot, unavailable) =
+            probe_workers(&directory, &[], WorkerProbes::All, probe_session).await;
         assert!(unavailable.is_empty());
         let info = snapshot.session_info(&directory);
         assert!(info.declared_package_harnesses.is_empty());
@@ -4013,21 +4033,23 @@ mod preflight_tests {
             AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
                 .unwrap();
         for failed in [preset::CLAUDE_CODE, preset::CODEX] {
-            let (snapshot, errors) = probe_workers(&directory, &[], async |worker| {
-                assert_eq!(worker.options.role, SessionRole::Worker);
-                if worker.preset.engine_id == failed.engine_id {
-                    Err(ProbeFailure::Transport)
-                } else {
-                    Ok(true)
-                }
-            })
-            .await;
+            let (snapshot, errors) =
+                probe_workers(&directory, &[], WorkerProbes::All, async |worker| {
+                    assert_eq!(worker.options.role, SessionRole::Worker);
+                    if worker.preset.engine_id == failed.engine_id {
+                        Err(ProbeFailure::Transport)
+                    } else {
+                        Ok(true)
+                    }
+                })
+                .await;
             assert_eq!(errors, [failed.engine_id]);
             assert_eq!(snapshot.session_info(&directory).spawnable_agents.len(), 1);
         }
-        let (none, _) = probe_workers(&directory, &[], async |_| Ok(false)).await;
+        let (none, _) =
+            probe_workers(&directory, &[], WorkerProbes::All, async |_| Ok(false)).await;
         assert!(none.session_info(&directory).spawnable_agents.is_empty());
-        let (snapshot, _) = probe_workers(&directory, &[], async |worker| {
+        let (snapshot, _) = probe_workers(&directory, &[], WorkerProbes::All, async |worker| {
             if worker.preset.engine_id == preset::CODEX.engine_id {
                 Err(ProbeFailure::Rejected(ReadinessReason::ModeUnsupported))
             } else {
