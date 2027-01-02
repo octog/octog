@@ -370,7 +370,9 @@ fn t1b_violations(tree: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
         // the token starts on.
         let (folded, line_starts, joins) = fold_lines(&String::from_utf8_lossy(bytes));
         let mut search_from = 0;
-        while let Some((tool, at)) = unmounted_tool_reference(&folded[search_from..], &joins) {
+        while let Some((tool, at)) = unmounted_tool_reference(&folded[search_from..], |at| {
+            joins.contains(&(search_from + at))
+        }) {
             let at = search_from + at;
             let line = line_starts.partition_point(|&start| start <= at);
             violations.push(format!("{path}:{line}: reference to `{tool}`"));
@@ -451,8 +453,9 @@ fn joins_name(byte: u8) -> bool {
 // The first unmounted-tool token in `text` with its byte offset; among tokens starting at the
 // same offset the longest is reported, so `sys_os_*` and `sys_os_shell` are both reported by
 // name rather than by the shared prefix. A token ends at a line join, so two tokens that merely
-// sit on adjacent lines are not reported as one fabricated name.
-fn unmounted_tool_reference(text: &str, joins: &BTreeSet<usize>) -> Option<(String, usize)> {
+// sit on adjacent lines are not reported as one fabricated name. `is_join` takes an offset in
+// `text`, so the caller keeps `text` and the join set in one coordinate system.
+fn unmounted_tool_reference(text: &str, is_join: impl Fn(usize) -> bool) -> Option<(String, usize)> {
     let mut found: Option<String> = None;
     let mut found_at = text.len();
     for tool in ["sys_terminal_launch", "sys_timer_set", "sys_os_"] {
@@ -464,7 +467,7 @@ fn unmounted_tool_reference(text: &str, joins: &BTreeSet<usize>) -> Option<(Stri
             found_at = at;
             let mut end = at + tool.len();
             for (offset, ch) in text[at + tool.len()..].char_indices() {
-                if joins.contains(&(at + tool.len() + offset)) {
+                if is_join(at + tool.len() + offset) {
                     break;
                 }
                 if ch.is_ascii_alphanumeric() || ch == '_' || ch == '*' {
@@ -603,11 +606,12 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
             ),
             (
                 131,
-                132,
+                133,
                 r#"  first non-whitespace token; put the full `IMPLEMENT` task, acceptance
   contract, required green gates, and PR requirement inside the
   condition (octog: never name a worktree path — the `implement` dispatch
-  gets its worktree from octog). Do not use child goal mode for `review`, `explore`, or `search`."#,
+  gets its worktree from octog). Do not use child goal mode for `review`,
+  `explore`, or `search`."#,
             ),
             (
                 143,
@@ -1188,6 +1192,35 @@ fn t1b_scan_rejects_unmounted_tools_ignored_keys_and_shell_actions() {
                 "config.yaml:8: reference to `sys_timer_set`".to_owned(),
             ],
             "folded scan must report whole tokens with their start line"
+        );
+    }
+    // Three tokens on adjacent lines with no separator are joined by `fold_lines`; each is
+    // reported on its own line with its own name, and two tokens on one line are both reported.
+    for (injected, expected) in [
+        (
+            "sys_os_shell\nsys_timer_set\nsys_os_shell\n".to_owned(),
+            vec![
+                "skills/fanout/SKILL.md:2: reference to `sys_os_shell`",
+                "skills/fanout/SKILL.md:3: reference to `sys_timer_set`",
+                "skills/fanout/SKILL.md:4: reference to `sys_os_shell`",
+            ],
+        ),
+        (
+            "sys_os_shell sys_timer_set\n".to_owned(),
+            vec![
+                "skills/fanout/SKILL.md:2: reference to `sys_os_shell`",
+                "skills/fanout/SKILL.md:2: reference to `sys_timer_set`",
+            ],
+        ),
+    ] {
+        let mut tree = clean.clone();
+        tree.get_mut("skills/fanout/SKILL.md")
+            .unwrap()
+            .extend_from_slice(injected.as_bytes());
+        assert_eq!(
+            t1b_violations(&tree),
+            expected,
+            "multi-token scan for {injected:?}"
         );
     }
     // A leading blank line leaves `folded` empty when the join is decided; no panic, and the

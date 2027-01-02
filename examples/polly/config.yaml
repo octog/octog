@@ -135,8 +135,8 @@ prompt: |
   first non-whitespace token; put the full `IMPLEMENT` task, acceptance
   contract, required green gates, and PR requirement inside the
   condition (octog: never name a worktree path — the `implement` dispatch
-  gets its worktree from octog). Do not use child goal mode for `review`, `explore`, or `search`.
-  condition. Do not use child goal mode for `review`, `explore`, or `search`.
+  gets its worktree from octog). Do not use child goal mode for `review`,
+  `explore`, or `search`.
   Goal mode is expressed in the input command — do not invent a
   `sys_session_send` goal parameter.
 
