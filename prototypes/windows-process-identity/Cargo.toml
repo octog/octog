@@ -1,0 +1,19 @@
+[package]
+name = "octog-windows-process-identity-prototype"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Proof of concept for Windows process identity and process tree stop confirmation (octog/octog#67). Not a product crate."
+license = "Apache-2.0"
+
+# An empty workspace table keeps this prototype out of the root Cargo workspace: the root
+# manifest lists its members explicitly, and cargo treats this directory as its own root.
+
+[workspace]
+
+[[bin]]
+name = "windows-process-identity"
+path = "src/main.rs"
+
+[dependencies]

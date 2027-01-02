@@ -281,3 +281,77 @@ jobs:
         run: |
           cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant reclaim-tree
           cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant lease-drop
+
+  # Windows process identity prototype (Issue #67). It is a proof of concept outside the
+  # product workspace, and this job records what the candidate mechanisms do on a
+  # GitHub-hosted Windows runner. It changes no product behaviour. The commands are the
+  # prototype's own and are registered in AGENTS.md "Acceptance commands"; the design
+  # text is docs/rfcs/0143-windows-process-identity-and-stop-confirmation.en.md.
+  windows-process-identity:
+    name: windows process identity prototype
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # Fail fast and loud: a missing prototype is a broken delivery, never a reason to
+      # skip the Windows evidence.
+      - name: Verify the prototype exists
+        run: |
+          if (-not (Test-Path prototypes/windows-process-identity/Cargo.toml)) {
+            echo "::error::prototypes/windows-process-identity is missing; the Windows prototype job must not be skipped."
+            exit 1
+          }
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Check the prototype formatting and lints
+        working-directory: prototypes/windows-process-identity
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets -- -D warnings
+          exit $LASTEXITCODE
+
+      - name: Run the prototype unit tests
+        working-directory: prototypes/windows-process-identity
+        run: cargo test --locked
+
+      # The prototype writes its own result, note and assertion lines to the evidence
+      # files; the exit code alone is never the evidence.
+      - name: Run the prototype scenarios
+        working-directory: prototypes/windows-process-identity
+        run: cargo run --locked --quiet -- run --evidence evidence-run.txt
+
+      - name: Run the A-04 reason check in a fresh process
+        working-directory: prototypes/windows-process-identity
+        run: cargo run --locked --quiet -- run --scenario a04-reasons-distinct --evidence evidence-a04.txt
+
+      - name: Run the red baselines of the prototype
+        working-directory: prototypes/windows-process-identity
+        run: |
+          cargo run --locked --quiet -- red --mutant pid-only-identity --evidence evidence-red-pid-only-identity.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --locked --quiet -- red --mutant assume-stopped --evidence evidence-red-assume-stopped.txt
+          exit $LASTEXITCODE
+
+      - name: Print the evidence
+        if: always()
+        working-directory: prototypes/windows-process-identity
+        run: |
+          Get-ChildItem evidence-*.txt | ForEach-Object { Write-Output "== $($_.Name)"; Get-Content $_.FullName }
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-process-identity-evidence
+          path: prototypes/windows-process-identity/evidence-*.txt
+          if-no-files-found: error

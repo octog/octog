@@ -110,6 +110,7 @@ the merged current baseline and notes "introduced by RFC NNNN" in the relevant s
 - [0006-phase23-declarative-agent-orchestration.en.md](0006-phase23-declarative-agent-orchestration.en.md): Phase 23 proposal — agents declared by directory-level YAML, sub-agents as persisted child Tasks dispatched through the octog governance chain, accepted against `examples/polly` changed only on whitelisted keys.
 - [0015-phase24-evaluation-harness.en.md](0015-phase24-evaluation-harness.en.md): Phase 24 proposal — a dev-only evaluation harness with regression datasets, deterministic L0/L1 graders, immutable provenance-bound evidence reports, and fail-closed outcome semantics.
 - [0071-attempt-scoped-resource-locks.en.md](0071-attempt-scoped-resource-locks.en.md): Attempt-scoped resource-lock ownership, renewal, release, monitoring and migration contract.
+- [0143-windows-process-identity-and-stop-confirmation.en.md](0143-windows-process-identity-and-stop-confirmation.en.md): Windows process identity and process tree stop confirmation draft — a prototype outside the product measures two sub-clauses separately and records candidate behaviour only; the mainline is unchanged.
 
 Phase 9–17 phase boundaries no longer keep standalone RFCs: those boundaries are fully
 captured by the Phase deliverables in spec §16 and by the source code, so the thin boundary

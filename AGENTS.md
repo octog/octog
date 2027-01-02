@@ -186,6 +186,20 @@ cargo run --locked --quiet -p octog-eval --bin octog-e2e -- red --mutant lease-d
 
 `octog-e2e` is a separate binary of the dev-only tool crate, not a `cargo test` target: it is independent of the offline `cargo test --locked --workspace` gate, which only compiles it. It builds the real `octog` binary from the workspace, runs it inside a temporary root with a cleared environment, and asserts the lifecycle stages of the #66 acceptance matrix (startup, configuration boundaries, storage initialization, the data-directory lease, abnormal exit, restart after a crash, one governed turn, and the reclaim of the agent process tree). The ACP backend is an independently built fake executable (`octog-e2e-fake-acp`); it starts the brain tool relay that `octog run` serializes into `session/new` and performs the MCP handshake with that relay (`initialize`, `notifications/initialized`, `tools/list`) as a real bridge does, since octog/octog#107 v1.2 admits a brain session only after that handshake, and no real bridge, model provider or external MCP server is involved, so a green run proves nothing about a real harness. `isolation-check` copies the target's sources below `tests/` of a disposable root and scans them with `octog-test-isolation` (positive and negative control). `red` breaks one lifecycle behaviour in a disposable Git worktree and requires the matching assertion to fail for that behaviour and pass after the restore. `run --case <id>` selects one case and `run --timeout <secs>` bounds each run of the binary. Every subcommand (`run`, `isolation-check`, `identity-rebuild`, `red`) prints the substitution statement (real `octog` binary, fake ACP executable, admission evidence staged as fixtures) at the head of its summary, and `run` repeats it in the evidence of every case, so no result is reported without it.
 
+Windows process identity prototype (Issue #67). The CI `windows-process-identity` job runs these commands on `windows-latest`. The unit tests are portable. The Win32 scenarios and red controls report `NOT_RUN` on macOS and Linux. Run from `prototypes/windows-process-identity/`:
+
+```
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo run --locked --quiet -- run --evidence evidence-run.txt
+cargo run --locked --quiet -- run --scenario a04-reasons-distinct --evidence evidence-a04.txt
+cargo run --locked --quiet -- red --mutant pid-only-identity --evidence evidence-red-pid-only-identity.txt
+cargo run --locked --quiet -- red --mutant assume-stopped --evidence evidence-red-assume-stopped.txt
+```
+
+The prototype is a dev-only, dependency-free crate outside the root workspace (`prototypes/windows-process-identity/Cargo.toml` declares an empty `[workspace]` table; the root manifest does not list it). It is the one place outside the product crates that contains `unsafe`: minimal, hand-written Win32 declarations (`src/win.rs`), authorized by the owner in octog/octog#67 (comment 8248475018). Product crates, `#![forbid(unsafe_code)]`, invariant 8 and the dependency allowlist are unchanged. `run` executes the scenarios of the #67 matrix and prints `RESULT`, `NOTE` and `ASSERT` lines; `red` changes one statement in a disposable copy and requires the named assertion to fail there and pass in the unmodified binary. A green run records candidate behaviour on one Windows runner and proves nothing about production.
+
 Isolation plugin controls (RFC 0057, #116; run by the CI `test` matrix entry after `cargo test`). They need `node` and the pinned Claude SDK, the exact version `claude-agent-acp@0.117.1` depends on, installed into a throwaway `node_modules`; no provider credentials:
 
 ```
