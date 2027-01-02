@@ -1749,11 +1749,22 @@ where
                 return Err(ReviewRequestRefusal::Launch(refusal));
             }
         };
-        review
-            .results
-            .create(snapshot.clone())
-            .await
-            .map_err(ReviewRequestRefusal::Storage)?;
+        // The snapshot row is the pending marker of this review; when it cannot be written
+        // the launched reviewer has nothing to bind to, so it is stopped and closed rather
+        // than left running undriven (it would also block every retry of the commit).
+        if let Err(error) = review.results.create(snapshot.clone()).await {
+            let stopped = matches!(
+                self.stop_child_worker(&reviewer_child).await,
+                Ok(StopVerdict::Confirmed)
+            );
+            if !stopped {
+                tracing::error!(child = %reviewer_child, "unrecorded reviewer stop unconfirmed; the dispatch stays Executing for restart reconciliation");
+            } else if let Err(close_error) = self.complete_child(&reviewer_child, None, true).await
+            {
+                tracing::error!(child = %reviewer_child, %close_error, "unrecorded reviewer could not be closed");
+            }
+            return Err(ReviewRequestRefusal::Storage(error));
+        }
         let reviewer_vendor = launcher
             .command_of(&spawned.harness)
             .and_then(|command| command.vendor)
@@ -1812,17 +1823,20 @@ where
 
     /// Hands a launched reviewer to the run driver, which runs its governed turn.
     pub fn park_reviewer(&self, reviewer: SpawnedReviewer) {
-        if let Ok(mut pending) = self.pending_reviewers.lock() {
-            pending.push(reviewer);
-        }
+        // A poisoned lock still holds the queue; the reviewer is never dropped silently.
+        self.pending_reviewers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(reviewer);
     }
 
     /// Takes every reviewer launched since the last call.
     pub fn take_reviewers(&self) -> Vec<SpawnedReviewer> {
-        self.pending_reviewers
+        let mut pending = self
+            .pending_reviewers
             .lock()
-            .map(|mut pending| std::mem::take(&mut *pending))
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *pending)
     }
 
     /// The title of the `attempt`-th reviewer of `snapshot_id`: `review-<id>`, then `-2`, `-3`, ...
@@ -1882,13 +1896,7 @@ where
                 None,
             ));
         }
-        let dispatch = self
-            .subtasks
-            .latest_dispatch(reviewer_task_id)
-            .await
-            .map_err(|error| error.to_string())
-            .ok()
-            .flatten();
+        let dispatch = self.subtasks.latest_dispatch(reviewer_task_id).await?;
         let Some(dispatch) = dispatch else {
             return Ok(refused(
                 ReviewRefusal::UnknownSnapshot(snapshot.snapshot_id.clone()),
