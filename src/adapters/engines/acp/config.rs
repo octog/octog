@@ -709,7 +709,10 @@ impl AcpEngineConfig {
             {
                 return Err(unsupported().into());
             }
-            return Ok(None);
+            // A harness plugin engine (octog/octog#168 D3): the same throwaway profile as a
+            // built-in, with the manifest's env allowlist as the only host variables the child
+            // sees. No octog-resolved credential is ever placed in a plugin launch.
+            return self.isolate_plugin().map(Some);
         };
         if self.service && options.role == SessionRole::Worker {
             if options.permission_mode == PermissionMode::Default {
@@ -735,6 +738,28 @@ impl AcpEngineConfig {
             .mode_id(options.permission_mode)
             .ok_or_else(unsupported)?;
         self.isolate(engine).map(Some)
+    }
+
+    /// A plugin launch never reuses a profile and never carries a built-in credential.
+    pub(super) fn isolate_plugin(&mut self) -> Result<RunDirectory, AgentError> {
+        if self.env.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "npm_config_cache"
+                    | "ANTHROPIC_API_KEY"
+                    | "ANTHROPIC_BASE_URL"
+                    | "ANTHROPIC_MODEL"
+                    | "OPENAI_API_KEY"
+                    | "OPENAI_BASE_URL"
+            )
+        }) {
+            return Err(isolation_error());
+        }
+        let dir = RunDirectory::create()?;
+        prepare_profile(&dir.0).map_err(|_| isolation_error())?;
+        self.profile_dir = Some(dir.0.clone());
+        self.isolated = true;
+        Ok(dir)
     }
 
     /// A run session never reuses a profile. Keep the guard until the process tree exits.
@@ -1560,12 +1585,14 @@ mod tests {
                 .is_err()
         );
         let mut ordinary = SessionOptions::default();
+        // A worker on an id that is not a preset is a harness plugin engine: it gets the
+        // same throwaway profile as a built-in (octog/octog#168 D3), never a bare launch.
         assert!(
             config
                 .clone()
                 .prepare_session("acp:other", &mut ordinary)
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         assert!(
             config

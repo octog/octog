@@ -149,6 +149,30 @@ fn spawn_pipe_holder(control: &std::path::Path) {
 
 /// Serves the ACP subset until stdin EOF or a signal.
 fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
+    // Environment observation for the plugin isolation rows (octog/octog#168 T7-08): when
+    // the control directory holds `dump-env`, the sorted `NAME=VALUE` lines of this
+    // process's environment are appended to `env.txt` (one block per process).
+    if control.join("dump-env").exists() {
+        let mut names: Vec<(String, String)> = std::env::vars_os()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        names.sort();
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(control.join("env.txt"))
+        {
+            for (name, value) in names {
+                let _ = writeln!(file, "{name}={value}");
+            }
+            let _ = writeln!(file, "--");
+        }
+    }
     let artifact_digest = std::fs::read_to_string(control.join("artifact_digest"))
         .map(|value| value.trim().to_string())
         .ok();
@@ -179,8 +203,69 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if hang_prompt && message.get("method").and_then(Value::as_str) == Some("session/prompt") {
-            // The turn never ends: the binary's own budget or the runner's deadline must.
+        if message.get("method").and_then(Value::as_str) == Some("session/prompt") {
+            if hang_prompt {
+                // The turn never ends: the binary's own budget or the runner's deadline must.
+                continue;
+            }
+            if scenario == "permission-call" {
+                // One high-risk tool call on the ACP connection (octog/octog#168 T7-09): the
+                // bridge reports the call, asks for permission, waits for octog's answer and
+                // records it, then ends the turn. The permission handler under test decides.
+                let session = message
+                    .pointer("/params/sessionId")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call-t7",
+                                "title": "sys_session_send",
+                                "kind": "other",
+                                "status": "pending",
+                                "rawInput": {"agent": "x", "message": "y"}
+                            }
+                        }
+                    })
+                );
+                let _ = stdout.flush();
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 9001,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session,
+                        "toolCall": {
+                            "toolCallId": "call-t7",
+                            "title": "sys_session_send",
+                            "kind": "other",
+                            "status": "pending",
+                            "rawInput": {"agent": "x", "message": "y"}
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                        ]
+                    }
+                });
+                let _ = writeln!(stdout, "{request}");
+                let _ = stdout.flush();
+                // The answer is handled by the main loop below: `stdin.lock()` is already
+                // held by its iterator, and a nested lock would deadlock this process.
+            }
+        }
+        if message.get("id").and_then(Value::as_u64) == Some(9001) {
+            relay_log(
+                control,
+                &format!("permission answer: {}", message["result"]),
+            );
             continue;
         }
         if let Some(digest) = message

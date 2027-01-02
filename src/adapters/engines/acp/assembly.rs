@@ -16,19 +16,29 @@ use agent_client_protocol::v1::schema::{
 };
 
 use crate::contracts::errors::{AgentError, EngineError};
-use crate::contracts::ports::{SessionOptions, SystemPromptMode as SpecMode};
+use crate::contracts::ports::{SessionOptions, SessionRole, SystemPromptMode as SpecMode};
 use crate::contracts::readiness::CapabilityManifest;
 use crate::kernel::json_digest::canonical_sha256;
+
+/// The one ACP mode id a harness plugin worker session runs in (octog/octog#168 D3).
+pub(super) const PLUGIN_WORKER_MODE_ID: &str = "default";
 
 /// Derive the wire mode id from the preset and the immutable session options
 /// together. It is part of the launch digest and of the `session/set_mode`
 /// request the driver sends right after `session/new`.
 pub(super) fn mode_id(engine: &str, options: &SessionOptions) -> Option<&'static str> {
     options.validate().ok()?;
-    super::preset::PRESETS
+    let Some(preset) = super::preset::PRESETS
         .iter()
-        .find(|preset| preset.engine_id == engine)?
-        .mode_id(options.permission_mode)
+        .find(|preset| preset.engine_id == engine)
+    else {
+        // A harness plugin has no preset mode vocabulary (octog/octog#168 D3): its worker
+        // session runs in the one ACP `default` mode, and octog's PermissionMode is
+        // enforced by the Permission Handler, never delegated to the bridge. The id still
+        // rides the launch digest and the `session/set_mode` request like a built-in's.
+        return (options.role == SessionRole::Worker).then_some(PLUGIN_WORKER_MODE_ID);
+    };
+    preset.mode_id(options.permission_mode)
 }
 
 /// Builds the `session/new` request for `options` against the agent's advertised session
@@ -378,7 +388,9 @@ mod tests {
             // and the octog PEP, not the bridge mode, scopes the session.
             assert_eq!(first, Some("default"));
             assert_eq!(second.is_some(), mode != PermissionMode::Default);
-            assert!(mode_id("acp:other", &options).is_none());
+            // A harness plugin (octog/octog#168 D3) has no preset vocabulary: every
+            // admitted worker mode rides on the one ACP `default` id.
+            assert_eq!(mode_id("acp:other", &options), Some("default"));
             assert_eq!(second.or(first), Some(expected));
             // The same id rides on the `session/set_mode` request the driver
             // sends, which is the shape the bridge acknowledges.

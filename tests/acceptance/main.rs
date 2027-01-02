@@ -20,3 +20,5 @@ mod p23_t5_crash_recovery;
 pub mod boundary_support;
 #[path = "p23_t6_mechanised_review.rs"]
 mod p23_t6_mechanised_review;
+#[path = "p23_t7_plugin_admission.rs"]
+mod p23_t7_plugin_admission;

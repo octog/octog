@@ -80,7 +80,7 @@ fn run_with<L, P, A>(
 ) -> ExitCode
 where
     L: FnOnce() -> Result<Config, ConfigError>,
-    P: FnOnce(&std::path::Path) -> Option<RunReport>,
+    P: FnOnce(&std::path::Path, &Config) -> Option<RunReport>,
     A: FnOnce(
         &std::path::Path,
         &str,
@@ -128,7 +128,7 @@ where
                 return ExitCode::from(EXIT_USAGE);
             }
         };
-        if let Some(report) = preflight(&root) {
+        if let Some(report) = preflight(&root, &config) {
             println!(
                 "{}",
                 serde_json::json!({
@@ -386,7 +386,7 @@ mod tests {
             let code = run_with(
                 run_args(),
                 || Err(error),
-                |_| {
+                |_, _| {
                     preflight_calls.set(preflight_calls.get() + 1);
                     None
                 },
@@ -411,7 +411,7 @@ mod tests {
                 order.borrow_mut().push("load");
                 Ok(Config::new("unused"))
             },
-            |_| {
+            |_, _| {
                 preflight_calls.set(preflight_calls.get() + 1);
                 order.borrow_mut().push("preflight");
                 None
@@ -440,7 +440,7 @@ mod tests {
                 Config::new("unused")
                     .with_signal_sources_yaml("agent_defaults:\n  agent_dir: another-directory\n")
             },
-            |_| {
+            |_, _| {
                 preflight_calls.set(preflight_calls.get() + 1);
                 order.borrow_mut().push("preflight");
                 Some(RunReport {

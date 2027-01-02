@@ -161,6 +161,9 @@ pub enum ReadinessReason {
     IsolationUnsupported,
     /// Required behavioral evidence is missing or failed.
     AttestationFailed,
+    /// The harness command resolved but did not complete the ACP `initialize`
+    /// handshake within the budget (octog/octog#168 D2).
+    AcpInitFailed,
 }
 
 impl ReadinessReason {
@@ -173,6 +176,7 @@ impl ReadinessReason {
             Self::ModeUnsupported => "mode-unsupported",
             Self::IsolationUnsupported => "isolation-unsupported",
             Self::AttestationFailed => "attestation-failed",
+            Self::AcpInitFailed => "acp-init-failed",
         }
     }
 }

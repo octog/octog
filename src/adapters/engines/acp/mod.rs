@@ -32,7 +32,7 @@ pub mod worker;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
@@ -86,6 +86,14 @@ const NAME_CACHE_LIMIT: usize = 256;
 /// answers nothing yields `None`; only brain admission requires the manifest,
 /// a worker session does not.
 type Handshake = (String, Option<CapabilityManifest>, String);
+
+/// How `AcpSession::connect` obtains the agent's pipes (#168 D2).
+enum ConnectSource {
+    /// Spawn a new process; `handshake_only` stops the driver after `initialize`.
+    Spawn { handshake_only: bool },
+    /// Bind pipes a `WorkerLauncher` already owns.
+    Attached(AttachedProcess),
+}
 type HandshakeSlot = Arc<Mutex<Option<oneshot::Sender<Result<Handshake, AgentError>>>>>;
 
 /// Takes the handshake sender; `None` means the outcome was already reported.
@@ -184,6 +192,12 @@ pub struct AcpEngine {
     permission: Arc<dyn PermissionHandler>,
     audit: DenialAudit,
     brain_mount: Option<Arc<dyn BrainMountHooks>>,
+    /// Set on a probe engine: `run_session` reports success right after `initialize`
+    /// and never sends `session/new` (octog/octog#168 D2).
+    handshake_only: bool,
+    /// Set on an engine built from a harness plugin descriptor: the descriptor's id, so
+    /// admission can name the descriptor the engine was built from.
+    plugin_id: Option<String>,
 }
 
 impl AcpEngine {
@@ -204,7 +218,97 @@ impl AcpEngine {
             permission,
             audit: DenialAudit::default(),
             brain_mount: None,
+            handshake_only: false,
+            plugin_id: None,
         })
+    }
+
+    /// Builds the engine of a harness plugin from its descriptor (octog/octog#168 D3).
+    ///
+    /// The engine carries no provider binding: a plugin gets a key only through the
+    /// manifest-named vendor and the validated binding mechanism, neither of which this
+    /// constructor adds. The descriptor's `env_allowlist` names the host variables the child
+    /// may see, copied one to one (never a credential octog resolves itself).
+    pub fn from_plugin_descriptor(
+        descriptor: &crate::contracts::harness::HarnessDescriptor,
+        data_dir: impl Into<std::path::PathBuf>,
+        permission: Arc<dyn PermissionHandler>,
+    ) -> Result<Self, AgentError> {
+        let id = Self::intern_plugin_id(&descriptor.id);
+        let mut config = AcpEngineConfig::new(descriptor.command.clone(), data_dir)
+            .args(descriptor.args.iter().cloned())
+            .vendor(descriptor.vendor.clone());
+        for name in &descriptor.env_allowlist {
+            config = config.env(name.clone());
+        }
+        let mut engine = Self::new(id, config, permission)?;
+        engine.plugin_id = Some(descriptor.id.clone());
+        Ok(engine)
+    }
+
+    /// The plugin descriptor id this engine was built from, if any.
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.plugin_id.as_deref()
+    }
+
+    /// A `'static` engine id for a plugin descriptor id (octog/octog#168 D3).
+    ///
+    /// `ExecutionEnginePort::id()` returns `&'static str` and a descriptor id is owned
+    /// data, so the string has to outlive the engine. Interning it keeps one copy per
+    /// distinct id for the life of the process (the same lifetime a preset id has) instead
+    /// of leaking a fresh copy for every engine a run builds.
+    fn intern_plugin_id(id: &str) -> &'static str {
+        static IDS: OnceLock<Mutex<std::collections::HashSet<&'static str>>> = OnceLock::new();
+        let ids = IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        let mut guard = ids.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&found) = guard.get(id) {
+            return found;
+        }
+        let leaked: &'static str = Box::leak(id.to_string().into_boxed_str());
+        guard.insert(leaked);
+        leaked
+    }
+
+    /// Limits this engine to the ACP `initialize` handshake (octog/octog#168 D2).
+    pub fn handshake_only(mut self) -> Self {
+        self.handshake_only = true;
+        self
+    }
+
+    /// Probes the harness with one `initialize` and no prompt: `Ok(())` when the
+    /// handshake completes, `Err(ReadinessReason)` otherwise. The process tree is
+    /// reclaimed before either outcome is returned. The `workdir` is an empty directory
+    /// the caller owns and removes afterwards.
+    pub async fn probe_handshake(&self, workdir: &std::path::Path) -> Result<(), ReadinessReason> {
+        if config::resolve_executable(self.config.command()).is_none() {
+            return Err(ReadinessReason::BinaryMissing);
+        }
+        let options = SessionOptions {
+            role: SessionRole::Worker,
+            permission_mode: crate::contracts::ports::PermissionMode::Default,
+            workdir: workdir.to_string_lossy().into_owned(),
+            ..SessionOptions::default()
+        };
+        let session = AcpSession::connect(
+            self.id,
+            self.config.clone(),
+            Arc::new(DenyAllTools),
+            DenialAudit::default(),
+            None,
+            options,
+            ConnectSource::Spawn {
+                handshake_only: true,
+            },
+        )
+        .await;
+        match session {
+            Ok(live) => {
+                drop(live);
+                Ok(())
+            }
+            Err(AgentError::Engine(EngineError::Admission(reason))) => Err(reason),
+            Err(_) => Err(ReadinessReason::AcpInitFailed),
+        }
     }
 
     /// Installs the brain-tool mount lifecycle for brain sessions created by this engine. A
@@ -308,7 +412,7 @@ impl AcpEngine {
             self.audit.clone(),
             None,
             options,
-            Some(attached),
+            ConnectSource::Attached(attached),
         )
         .await?;
         Ok(Box::new(session))
@@ -397,7 +501,9 @@ impl ExecutionEnginePort for AcpEngine {
             self.audit.clone(),
             self.brain_mount.clone(),
             options,
-            None,
+            ConnectSource::Spawn {
+                handshake_only: self.handshake_only,
+            },
         )
         .await?;
         Ok(Box::new(session))
@@ -468,7 +574,7 @@ impl AcpSession {
         audit: DenialAudit,
         brain_mount: Option<Arc<dyn BrainMountHooks>>,
         options: SessionOptions,
-        attached: Option<AttachedProcess>,
+        source: ConnectSource,
     ) -> Result<Self, AgentError> {
         let workdir = PathBuf::from(&options.workdir);
         if !workdir.is_absolute() {
@@ -478,6 +584,12 @@ impl AcpSession {
             }));
         }
 
+        let (handshake_only, source) = match source {
+            ConnectSource::Spawn { handshake_only } => (handshake_only, SpawnSource::Spawn),
+            ConnectSource::Attached(attached) => {
+                (false, SpawnSource::Attached(attached.into_parts()))
+            }
+        };
         let mut options = options;
         let profile = config.prepare_session(engine_id, &mut options)?;
         let mounted_brain = Arc::new(Mutex::new(None));
@@ -501,13 +613,10 @@ impl AcpSession {
             mounted_brain: Arc::clone(&mounted_brain),
             launch_options: Mutex::new(None),
             turn_scope: crate::kernel::policy_scope::current_tool_scope(),
+            handshake_only,
         };
         let finished = Arc::new(Notify::new());
         let reclaimed = finished.clone();
-        let source = match attached {
-            Some(attached) => SpawnSource::Attached(attached.into_parts()),
-            None => SpawnSource::Spawn,
-        };
         let driver = tokio::spawn(async move {
             run_driver(state, source, commands_rx, ready).await;
             drop(profile);
@@ -695,6 +804,8 @@ struct DriverState {
     /// The options as sent on `session/new`: `options` with the Phase-A relay arguments filled
     /// into `brain_tools`. `None` until Phase A ran (or when no mount is asked).
     launch_options: Mutex<Option<SessionOptions>>,
+    /// Stop after `initialize` and report success without `session/new` (#168 D2).
+    handshake_only: bool,
     /// The caller's tool execution scope at `connect` time (task-locals do not cross
     /// `tokio::spawn`): Phase A re-establishes it so the mount registers under the turn scope.
     turn_scope: Option<Arc<crate::kernel::policy_scope::ToolExecutionScope>>,
@@ -1018,6 +1129,13 @@ async fn run_session(
         Ok(Ok(response)) => {
             debug!(engine = engine_id, "acp handshake completed");
             auth_status = response.agent_capabilities.auth.status.is_some();
+            if state.handshake_only {
+                // A plugin admission probe stops here (octog/octog#168 D2): `initialize`
+                // proved the transport speaks ACP; no session is created, no prompt is
+                // sent, and the driver reclaims the process tree on return.
+                report_handshake(ready, Ok((String::new(), None, String::new())));
+                return Ok(());
+            }
             if state.config.has_provider_key(engine_id) && engine_id == preset::CODEX.engine_id {
                 let Ok(request) = api_key_request(&response.auth_methods) else {
                     fail_handshake(state, ready, needs_auth()).await;
@@ -2039,6 +2157,7 @@ mod tests {
             mounted_brain: Arc::new(Mutex::new(None)),
             launch_options: Mutex::new(None),
             turn_scope: None,
+            handshake_only: false,
             audit: DenialAudit {
                 ledger: Some(refusals.clone()),
                 observer: Some(Arc::new(move |_, name| {
@@ -2223,6 +2342,7 @@ mod tests {
             mounted_brain: Arc::new(Mutex::new(None)),
             launch_options: Mutex::new(None),
             turn_scope: None,
+            handshake_only: false,
             audit: DenialAudit {
                 ledger: None,
                 observer: None,
