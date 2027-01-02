@@ -34,8 +34,9 @@ use crate::adapters::engines::registry::EngineCatalog;
 use crate::adapters::gates::cargo::CargoGateRunner;
 use crate::adapters::http::operation_review::{self, ReviewHost, ReviewSubmit};
 use crate::adapters::http::{ProcessIdentity, ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
+use crate::adapters::mcp::McpToolProxy;
+use crate::adapters::mcp::proxy::{CatalogTool, McpServerSpec, list_server_tools};
 use crate::adapters::mcp::sys_tools::{BrainMount, relay_mount};
-use crate::adapters::mcp::{McpServerSpec, McpToolProxy};
 use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
 use crate::adapters::signals::address::ValidatingResolver;
 use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
@@ -2029,11 +2030,44 @@ fn checkout_error() -> crate::contracts::errors::StorageError {
     }
 }
 
+/// Converts one declared `mcp.servers` entry into the proxy launch spec. Spawning the
+/// executable is a deployment-trust decision made by the operator in the settings file
+/// (octog/octog#173 D2); nothing here resolves or rewrites the command.
+fn mcp_server_spec(settings: &config::McpServerSettings) -> McpServerSpec {
+    let mut spec = McpServerSpec::new(settings.name(), settings.command()).args(settings.args());
+    for (key, value) in settings.env() {
+        spec = spec.env(key, value);
+    }
+    spec
+}
+
+/// Enumerates the tool catalog of every configured server, in configuration order (D1).
+///
+/// One bounded `initialize` + `tools/list` per server through the proxy's own spawn path; the
+/// server is stopped before the function returns. Any failure refuses the composition with a
+/// named reason: a server whose surface cannot be read cannot be served, and a partial catalog
+/// would hide the gap from the brain.
+async fn enumerate_mcp_catalog(
+    config: &Config,
+) -> Result<Vec<(String, Vec<CatalogTool>)>, crate::contracts::errors::StorageError> {
+    let mut catalog = Vec::with_capacity(config.mcp_servers().len());
+    for settings in config.mcp_servers() {
+        let spec = mcp_server_spec(settings);
+        let tools = list_server_tools(&spec).await.map_err(|error| {
+            crate::contracts::errors::StorageError::InvalidConfiguration {
+                reason: format!("external MCP catalog cannot be enumerated: {error}"),
+            }
+        })?;
+        catalog.push((settings.name().to_owned(), tools));
+    }
+    Ok(catalog)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_persistent_with_registry(
     config: &Config,
     registry: Option<EngineCatalog>,
-    governance: ToolGovernance,
+    mut governance: ToolGovernance,
     core_source_override: Option<&Path>,
     review_host: Option<Arc<dyn ReviewHost>>,
     run_admission: Option<crate::runtime::orchestration::Harnesses>,
@@ -2046,6 +2080,15 @@ async fn build_persistent_with_registry(
     ),
     crate::contracts::errors::StorageError,
 > {
+    // External MCP servers (octog/octog#173 D2): the production `mcp.servers` section is the
+    // only producer of proxy specs besides tests. The catalog is enumerated once per server
+    // before any Session exists (D1), frozen for the process lifetime, and served through the
+    // brain relay next to the `sys_*` tools. An unreachable, oversized or malformed server
+    // fails composition closed with a named reason; nothing is retried in the background.
+    let mcp_catalog = enumerate_mcp_catalog(config).await?;
+    for settings in config.mcp_servers() {
+        governance = governance.with_mcp_server(mcp_server_spec(settings));
+    }
     config.notification_policy().validate().map_err(|error| {
         crate::contracts::errors::StorageError::InvalidConfiguration {
             reason: format!(
@@ -2167,6 +2210,7 @@ async fn build_persistent_with_registry(
             config.data_dir().join("brain-mounts"),
             relay_command,
             None,
+            mcp_catalog,
         )
         .await
         .map_err(|error| StorageError::InvalidConfiguration {

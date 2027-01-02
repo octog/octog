@@ -22,3 +22,5 @@ pub mod boundary_support;
 mod p23_t6_mechanised_review;
 #[path = "p23_t7_plugin_admission.rs"]
 mod p23_t7_plugin_admission;
+#[path = "p23_t8_tool_surface.rs"]
+mod p23_t8_tool_surface;

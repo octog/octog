@@ -6,14 +6,33 @@
 // newline-delimited JSON-RPC (the MCP stdio transport) and is intentionally tiny:
 // `tools/call` appends a structured record to OCTOG_MOCK_LOG, optionally waits for
 // OCTOG_MOCK_GATE, and either confirms or ignores `notifications/cancelled` depending on
-// OCTOG_MOCK_CANCEL_MODE.
+// OCTOG_MOCK_CANCEL_MODE. OCTOG_MOCK_TOOLS (a JSON file holding an array of tool objects)
+// replaces the default one-tool `tools/list` answer; OCTOG_MOCK_LIST_MODE `oversized`
+// announces more tools than the octog catalog bound accepts, `stall` never answers
+// `tools/list` (octog stops the server). Every `initialize` / `tools/list` is journaled.
 
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const logPath = process.env.OCTOG_MOCK_LOG || "";
 const gatePath = process.env.OCTOG_MOCK_GATE || "";
 const cancelMode = process.env.OCTOG_MOCK_CANCEL_MODE || "confirm";
+const toolsPath = process.env.OCTOG_MOCK_TOOLS || "";
+const listMode = process.env.OCTOG_MOCK_LIST_MODE || "";
+
+// Control-plane journaling (initialize / tools/list) is opt-in through OCTOG_MOCK_TOOLS so the
+// Phase 23-A proxy rows, which index the journal from its first line, keep observing only
+// `tools/call` records.
+const journalControlPlane = Boolean(toolsPath);
+
+const DEFAULT_TOOLS = [
+  { name: "write", description: "Mock side-effecting tool", inputSchema: { type: "object" } },
+];
+
+function announcedTools() {
+  if (!toolsPath) return DEFAULT_TOOLS;
+  return JSON.parse(readFileSync(toolsPath, "utf8"));
+}
 
 function log(record) {
   if (!logPath) return;
@@ -76,6 +95,7 @@ lines.on("line", (line) => {
   }
 
   if (message.method === "initialize") {
+    if (journalControlPlane) log({ event: "initialize" });
     const requested =
       message.params && typeof message.params.protocolVersion === "string"
         ? message.params.protocolVersion
@@ -101,17 +121,18 @@ lines.on("line", (line) => {
   }
 
   if (message.method === "tools/list") {
+    if (journalControlPlane) log({ event: "tools_list" });
+    if (listMode === "stall") return;
+    let tools = announcedTools();
+    if (listMode === "oversized") {
+      tools = Array.from({ length: 512 }, (_, index) => ({
+        name: `tool_${index}`,
+        inputSchema: { type: "object" },
+      }));
+    }
     send({
       id: message.id,
-      result: {
-        tools: [
-          {
-            name: "write",
-            description: "Mock side-effecting tool",
-            inputSchema: { type: "object" },
-          },
-        ],
-      },
+      result: { tools },
     });
     return;
   }

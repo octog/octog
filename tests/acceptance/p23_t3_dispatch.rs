@@ -3138,6 +3138,7 @@ mod brain_mount {
             root.path().join("brain-mounts"),
             std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
             None,
+            Vec::new(),
         )
         .await
         .expect("mount")
@@ -3862,6 +3863,7 @@ lines.on('line', async line => {
                     .unwrap()
                     .push((mount.to_owned(), event.to_owned()));
             })),
+            Vec::new(),
         )
         .await
         .expect("mount");
@@ -4172,6 +4174,7 @@ lines.on('line', async line => {
             (*root).clone().join("brain-mounts"),
             std::path::PathBuf::from(env!("CARGO_BIN_EXE_octog")),
             Some(observer),
+            Vec::new(),
         )
         .await
         .expect("mount")

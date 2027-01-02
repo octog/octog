@@ -55,6 +55,21 @@ const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
 /// How long the RMCP handshake may take before the child is considered unusable.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound on one catalog enumeration (`initialize` + `tools/list` pages) per configured server.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Bound on `tools/list` pages read during one catalog enumeration.
+const CATALOG_MAX_PAGES: usize = 16;
+
+/// Bound on the number of tools one configured server may contribute to the catalog.
+const CATALOG_MAX_TOOLS_PER_SERVER: usize = 256;
+
+/// Bound on the serialized size (bytes) of one catalog entry's input schema.
+const CATALOG_MAX_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// Bound on the serialized size (bytes) of one catalog entry's description.
+const CATALOG_MAX_DESCRIPTION_BYTES: usize = 8 * 1024;
+
 /// Default window in which an aborted call must prove it stopped.
 const DEFAULT_ABORT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -103,6 +118,229 @@ impl McpServerSpec {
         self.env.insert(name.into(), value.into());
         self
     }
+}
+
+/// One external tool enumerated from a configured MCP server (untrusted upstream text).
+///
+/// The name and input schema are validated before an entry exists; the description is the
+/// server's own untrusted text, bounded in size, and is passed to the brain only as a tool
+/// description, never as an instruction octog acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogTool {
+    /// Upstream tool name as announced by the server (validated MCP identifier).
+    pub name: String,
+    /// Server-provided description (untrusted, bounded).
+    pub description: Option<String>,
+    /// Server-provided input schema: a JSON object, bounded in size.
+    pub input_schema: serde_json::Value,
+}
+
+/// Failure of one catalog enumeration. Every variant fails closed: the server is refused.
+#[derive(Debug, thiserror::Error)]
+pub enum CatalogError {
+    /// The server process could not be spawned.
+    #[error("failed to spawn MCP server `{server}`: {reason}")]
+    Spawn {
+        /// Server name from the configuration.
+        server: String,
+        /// Sanitized spawn failure.
+        reason: String,
+    },
+    /// `initialize` did not complete in time.
+    #[error("MCP server `{server}` catalog handshake timed out")]
+    HandshakeTimeout {
+        /// Server name from the configuration.
+        server: String,
+    },
+    /// `initialize` failed.
+    #[error("MCP server `{server}` catalog handshake failed: {reason}")]
+    HandshakeFailed {
+        /// Server name from the configuration.
+        server: String,
+        /// Sanitized handshake failure.
+        reason: String,
+    },
+    /// The whole enumeration exceeded its time bound.
+    #[error("MCP server `{server}` catalog enumeration timed out")]
+    EnumerationTimeout {
+        /// Server name from the configuration.
+        server: String,
+    },
+    /// `tools/list` failed or paged beyond the bound.
+    #[error("MCP server `{server}` tools/list failed: {reason}")]
+    ListFailed {
+        /// Server name from the configuration.
+        server: String,
+        /// Sanitized listing failure.
+        reason: String,
+    },
+    /// More tools than the per-server bound.
+    #[error("MCP server `{server}` announces {count} tools, above the bound of {max}")]
+    TooManyTools {
+        /// Server name from the configuration.
+        server: String,
+        /// Announced count.
+        count: usize,
+        /// Bound.
+        max: usize,
+    },
+    /// A tool name is not a valid MCP identifier, collides with a reserved prefix, or is a
+    /// duplicate within the server.
+    #[error("MCP server `{server}` announces an invalid or duplicate tool name `{tool}`")]
+    InvalidToolName {
+        /// Server name from the configuration.
+        server: String,
+        /// The rejected name.
+        tool: String,
+    },
+    /// An input schema is not a JSON object or exceeds the size bound.
+    #[error(
+        "MCP server `{server}` tool `{tool}` has an input schema that is not an object or is too large"
+    )]
+    InvalidSchema {
+        /// Server name from the configuration.
+        server: String,
+        /// Tool name.
+        tool: String,
+    },
+    /// A description exceeds the size bound.
+    #[error("MCP server `{server}` tool `{tool}` description exceeds the size bound")]
+    DescriptionTooLarge {
+        /// Server name from the configuration.
+        server: String,
+        /// Tool name.
+        tool: String,
+    },
+}
+
+/// Whether `name` is a valid MCP tool identifier: ASCII alphanumeric or `_` / `-` / `.`,
+/// non-empty, at most 64 characters, and not a `__` sequence (the `mcp__<server>__<tool>`
+/// separator).
+pub(crate) fn valid_mcp_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.contains("__")
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.'
+        })
+}
+
+/// Free-function catalog enumeration shared by the proxy and the composition root.
+///
+/// Spawns the server exactly as [`McpToolProxy::execute`] does (cleared environment, host
+/// allowlist, own process group, tree reclamation), performs `initialize`, reads `tools/list`
+/// with bounded pages, validates every entry, and stops the server. Nothing here executes a
+/// tool; the result is untrusted text plus a validated schema.
+pub async fn list_server_tools(spec: &McpServerSpec) -> Result<Vec<CatalogTool>, CatalogError> {
+    tokio::time::timeout(CATALOG_TIMEOUT, enumerate_server_tools(spec))
+        .await
+        .unwrap_or(Err(CatalogError::EnumerationTimeout {
+            server: spec.name.clone(),
+        }))
+}
+
+async fn enumerate_server_tools(spec: &McpServerSpec) -> Result<Vec<CatalogTool>, CatalogError> {
+    let mut command = McpToolProxy::build_command(spec);
+    let mut child = command.spawn().map_err(|error| CatalogError::Spawn {
+        server: spec.name.clone(),
+        reason: error.to_string(),
+    })?;
+    let stdin = child.stdin.take().ok_or_else(|| CatalogError::Spawn {
+        server: spec.name.clone(),
+        reason: "stdin was not captured".to_string(),
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| CatalogError::Spawn {
+        server: spec.name.clone(),
+        reason: "stdout was not captured".to_string(),
+    })?;
+    let transport = AsyncRwTransport::new(stdout, stdin);
+    let client = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        serve_client(ClientConfig::default(), transport),
+    )
+    .await
+    {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            stop_session_after_failed_handshake(child).await;
+            return Err(CatalogError::HandshakeFailed {
+                server: spec.name.clone(),
+                reason: error.to_string(),
+            });
+        }
+        Err(_) => {
+            stop_session_after_failed_handshake(child).await;
+            return Err(CatalogError::HandshakeTimeout {
+                server: spec.name.clone(),
+            });
+        }
+    };
+    let listed = client
+        .peer()
+        .list_all_tools_with_max_pages(CATALOG_MAX_PAGES)
+        .await;
+    let result = match listed {
+        Ok(listed) => validate_catalog(spec, listed.items),
+        Err(error) => Err(CatalogError::ListFailed {
+            server: spec.name.clone(),
+            reason: error.to_string(),
+        }),
+    };
+    stop_session(client, child).await;
+    result
+}
+
+fn validate_catalog(
+    spec: &McpServerSpec,
+    tools: Vec<rmcp::model::Tool>,
+) -> Result<Vec<CatalogTool>, CatalogError> {
+    if tools.len() > CATALOG_MAX_TOOLS_PER_SERVER {
+        return Err(CatalogError::TooManyTools {
+            server: spec.name.clone(),
+            count: tools.len(),
+            max: CATALOG_MAX_TOOLS_PER_SERVER,
+        });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut catalog = Vec::with_capacity(tools.len());
+    for tool in tools {
+        if !valid_mcp_tool_name(&tool.name) || !seen.insert(tool.name.to_string()) {
+            return Err(CatalogError::InvalidToolName {
+                server: spec.name.clone(),
+                tool: tool.name.chars().take(64).collect(),
+            });
+        }
+        let schema =
+            serde_json::to_value(&*tool.input_schema).map_err(|_| CatalogError::InvalidSchema {
+                server: spec.name.clone(),
+                tool: tool.name.to_string(),
+            })?;
+        if !schema.is_object()
+            || serde_json::to_vec(&schema)
+                .map_or(true, |bytes| bytes.len() > CATALOG_MAX_SCHEMA_BYTES)
+        {
+            return Err(CatalogError::InvalidSchema {
+                server: spec.name.clone(),
+                tool: tool.name.to_string(),
+            });
+        }
+        let description = tool.description.map(|description| description.to_string());
+        if description
+            .as_ref()
+            .is_some_and(|description| description.len() > CATALOG_MAX_DESCRIPTION_BYTES)
+        {
+            return Err(CatalogError::DescriptionTooLarge {
+                server: spec.name.clone(),
+                tool: tool.name.to_string(),
+            });
+        }
+        catalog.push(CatalogTool {
+            name: tool.name.to_string(),
+            description,
+            input_schema: schema,
+        });
+    }
+    Ok(catalog)
 }
 
 struct ProxyInner {
@@ -167,7 +405,7 @@ impl McpToolProxy {
         Some((server, tool))
     }
 
-    fn build_command(spec: &McpServerSpec) -> Command {
+    pub(crate) fn build_command(spec: &McpServerSpec) -> Command {
         let mut command = Command::new(&spec.command);
         command.args(&spec.args);
         command.env_clear();
@@ -610,6 +848,156 @@ mod tests {
         assert_eq!(McpToolProxy::split_tool_name("workspace.read"), None);
         assert_eq!(McpToolProxy::split_tool_name("mcp__mock"), None);
         assert_eq!(McpToolProxy::split_tool_name("mcp____write"), None);
+    }
+
+    #[test]
+    fn catalog_tool_names_are_validated() {
+        for valid in ["alpha", "beta_v2", "a.b-c"] {
+            assert!(valid_mcp_tool_name(valid), "{valid}");
+        }
+        for invalid in ["", "a__b", "with space", "mcp__x__y", "工具"] {
+            assert!(!valid_mcp_tool_name(invalid), "{invalid}");
+        }
+        let long = "a".repeat(65);
+        assert!(!valid_mcp_tool_name(&long));
+    }
+
+    fn catalog_tool(name: impl Into<String>, schema: serde_json::Value) -> rmcp::model::Tool {
+        rmcp::model::Tool::new(
+            name.into(),
+            String::new(),
+            Arc::new(serde_json::from_value(schema).expect("schema object")),
+        )
+    }
+
+    #[test]
+    fn catalog_rejects_non_object_and_oversized_schemas() {
+        let spec = McpServerSpec::new("srv", "unused");
+        let object = || serde_json::json!({"type": "object"});
+        let oversized = catalog_tool(
+            "big",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "blob": { "type": "string", "description": "x".repeat(CATALOG_MAX_SCHEMA_BYTES) }
+                }
+            }),
+        );
+        assert!(matches!(
+            validate_catalog(&spec, vec![oversized]),
+            Err(CatalogError::InvalidSchema { .. })
+        ));
+        assert!(matches!(
+            validate_catalog(&spec, vec![catalog_tool("dup", object()), catalog_tool("dup", object())]),
+            Err(CatalogError::InvalidToolName { tool, .. }) if tool == "dup"
+        ));
+        assert!(matches!(
+            validate_catalog(&spec, vec![catalog_tool("a__b", object())]),
+            Err(CatalogError::InvalidToolName { .. })
+        ));
+        let too_many: Vec<_> = (0..=CATALOG_MAX_TOOLS_PER_SERVER)
+            .map(|index| catalog_tool(format!("t{index}"), object()))
+            .collect();
+        assert!(matches!(
+            validate_catalog(&spec, too_many),
+            Err(CatalogError::TooManyTools {
+                max: CATALOG_MAX_TOOLS_PER_SERVER,
+                ..
+            })
+        ));
+    }
+
+    fn journal_events(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .expect("journal")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("record")["event"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// T8-02 (octog/octog#173): the catalog is read once through the real spawn path with
+    /// bounded `initialize` + `tools/list`, validated, and the server is stopped afterwards.
+    #[tokio::test]
+    async fn catalog_enumerates_a_reachable_server_once_and_stops_it() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let journal = dir.path().join("journal.log");
+        let tools = dir.path().join("tools.json");
+        std::fs::write(
+            &tools,
+            serde_json::to_vec(&serde_json::json!([
+                { "name": "alpha", "description": "read", "inputSchema": { "type": "object" } },
+                { "name": "beta", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } }
+            ]))
+            .expect("tools"),
+        )
+        .expect("write tools");
+        let spec = McpServerSpec::new("ext", "node")
+            .arg(format!(
+                "{}/tests/fixtures/mock_mcp_stdio_server.mjs",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .env("OCTOG_MOCK_LOG", journal.display().to_string())
+            .env("OCTOG_MOCK_TOOLS", tools.display().to_string());
+        let catalog = list_server_tools(&spec).await.expect("catalog");
+        assert_eq!(
+            catalog
+                .iter()
+                .map(|tool| (tool.name.as_str(), tool.description.as_deref()))
+                .collect::<Vec<_>>(),
+            [("alpha", Some("read")), ("beta", None)]
+        );
+        assert_eq!(
+            catalog[1].input_schema["properties"]["path"]["type"],
+            "string"
+        );
+        assert_eq!(journal_events(&journal), ["initialize", "tools_list"]);
+    }
+
+    /// T8-02 negative rows: an oversized `tools/list` and an unreachable executable refuse the
+    /// server with a named reason; a stalled `tools/list` is bounded in time.
+    #[tokio::test]
+    async fn catalog_refuses_oversized_unreachable_and_stalled_servers() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let fixture = format!(
+            "{}/tests/fixtures/mock_mcp_stdio_server.mjs",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let oversized = McpServerSpec::new("big", "node")
+            .arg(&fixture)
+            .env(
+                "OCTOG_MOCK_LOG",
+                dir.path().join("a.log").display().to_string(),
+            )
+            .env("OCTOG_MOCK_LIST_MODE", "oversized");
+        assert!(matches!(
+            list_server_tools(&oversized).await,
+            Err(CatalogError::TooManyTools { server, .. }) if server == "big"
+        ));
+        let unreachable = McpServerSpec::new(
+            "gone",
+            dir.path().join("missing-binary").display().to_string(),
+        );
+        assert!(matches!(
+            list_server_tools(&unreachable).await,
+            Err(CatalogError::Spawn { server, .. }) if server == "gone"
+        ));
+        let stalled = McpServerSpec::new("stall", "node")
+            .arg(&fixture)
+            .env("OCTOG_MOCK_LIST_MODE", "stall");
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            list_server_tools(&stalled).await,
+            Err(CatalogError::EnumerationTimeout { server, .. }) if server == "stall"
+        ));
+        assert!(
+            started.elapsed() < CATALOG_TIMEOUT + Duration::from_secs(10),
+            "enumeration is bounded"
+        );
     }
 
     fn one_poll_from_ready(polls: usize) -> impl Future<Output = u32> + Unpin {

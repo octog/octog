@@ -30,6 +30,7 @@ use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::engines::acp::{BrainMountHooks, MountedBrain};
+use crate::adapters::mcp::proxy::CatalogTool;
 use crate::adapters::mcp::server::{MCP_AUTH_META_KEY, McpServerConfig};
 use crate::contracts::errors::{AgentError, EngineError, ToolError};
 use crate::contracts::harness::ReadinessReason;
@@ -74,55 +75,112 @@ pub enum BrainToolError {
         /// Why binding failed.
         reason: String,
     },
+    /// The frozen catalog could not be merged into the manifest (fail closed).
+    #[error("brain tool manifest is invalid: {reason}")]
+    ManifestInvalid {
+        /// Which entry was refused.
+        reason: String,
+    },
 }
 
 /// One frozen manifest entry: the served `Tool` plus its schema for call-time validation.
+///
+/// `external` marks an `mcp__<server>__<tool>` entry from a configured server's catalog. Its
+/// schema is untrusted upstream text: it is served to the brain verbatim as `inputSchema`,
+/// but it is never interpreted by the relay; the relay only checks that the call arguments
+/// are a JSON object (the proxy and the upstream server validate the schema).
 #[derive(Debug, Clone)]
 struct FrozenTool {
     name: String,
     schema: serde_json::Value,
+    description: Option<String>,
+    external: bool,
 }
 
 /// The frozen manifest served to every mount: names, input schemas and the digest over them.
 ///
-/// One manifest per process, generated from the kernel `brain_tools()` list. `tools/list`
-/// returns only this object; every `tools/call` is validated against the same schemas.
+/// One manifest per process: the kernel `brain_tools()` list plus the external catalog the
+/// composition froze at start-up (octog/octog#173 D1). `tools/list` returns only this object;
+/// every `tools/call` is validated against the same manifest.
 #[derive(Debug, Clone)]
 pub struct FrozenManifest {
     tools: Vec<FrozenTool>,
     digest: String,
 }
 
+/// Prefix of every external tool served through the relay.
+const EXTERNAL_TOOL_PREFIX: &str = "mcp__";
+
 impl FrozenManifest {
     /// Builds the manifest from the kernel list.
     pub fn new(specs: &[BrainToolSpec]) -> Self {
-        let tools = specs
+        // An empty catalog cannot fail: the kernel list has unique names.
+        Self::with_catalog(specs, &[]).expect("kernel manifest is always valid")
+    }
+
+    /// Builds the manifest from the kernel list plus the frozen external catalog of every
+    /// configured server, in configuration order. Every external tool is served as
+    /// `mcp__<server>__<tool>`, which is also the name `SystemToolRouter` routes to the
+    /// proxy. Fails closed: a server name or tool name that cannot form a normalized name,
+    /// a duplicate normalized name, or a non-object schema refuses the whole manifest.
+    pub fn with_catalog(
+        specs: &[BrainToolSpec],
+        catalog: &[(String, Vec<CatalogTool>)],
+    ) -> Result<Self, ManifestError> {
+        let mut tools = specs
             .iter()
             .map(|spec| FrozenTool {
                 name: spec.name.to_owned(),
                 schema: spec.input_schema.clone(),
+                description: None,
+                external: false,
             })
             .collect::<Vec<_>>();
+        for (server, entries) in catalog {
+            if !crate::adapters::mcp::proxy::valid_mcp_tool_name(server) {
+                return Err(ManifestError::InvalidServerName(server.clone()));
+            }
+            for entry in entries {
+                let name = format!("{EXTERNAL_TOOL_PREFIX}{server}__{}", entry.name);
+                if tools.iter().any(|tool| tool.name == name) {
+                    return Err(ManifestError::DuplicateTool(name));
+                }
+                if !entry.input_schema.is_object() {
+                    return Err(ManifestError::InvalidSchema(name));
+                }
+                tools.push(FrozenTool {
+                    name,
+                    schema: entry.input_schema.clone(),
+                    description: entry.description.clone(),
+                    external: true,
+                });
+            }
+        }
         let digest = canonical_sha256(
             &serde_json::to_value(
-                specs
+                tools
                     .iter()
-                    .map(|spec| {
+                    .map(|tool| {
                         serde_json::json!({
-                            "name": spec.name,
-                            "inputSchema": spec.input_schema,
+                            "name": tool.name,
+                            "inputSchema": tool.schema,
                         })
                     })
                     .collect::<Vec<_>>(),
             )
             .expect("manifest is serializable"),
         );
-        Self { tools, digest }
+        Ok(Self { tools, digest })
     }
 
     /// Digest over the frozen names and input schemas.
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+
+    /// The normalized names in the frozen manifest, in served order.
+    pub fn tool_names(&self) -> Vec<&str> {
+        self.tools.iter().map(|tool| tool.name.as_str()).collect()
     }
 
     fn tool(&self, name: &str) -> Option<&FrozenTool> {
@@ -137,12 +195,47 @@ impl FrozenManifest {
                     .expect("frozen schema is a JSON object");
                 Tool::new(
                     tool.name.clone(),
-                    format!("octog orchestration tool `{}`.", tool.name),
+                    if tool.external {
+                        format!(
+                            "External MCP tool `{}` served through the octog governed boundary. Upstream description (untrusted): {}",
+                            tool.name,
+                            tool.description.as_deref().unwrap_or("(none)")
+                        )
+                    } else {
+                        format!("octog orchestration tool `{}`.", tool.name)
+                    },
                     Arc::new(schema),
                 )
             })
             .collect()
     }
+
+    /// Whether the frozen arguments shape of `tool` admits `arguments`.
+    ///
+    /// Kernel tools are validated against their frozen subset-of-JSON-Schema. External tools
+    /// carry an untrusted upstream schema the relay does not interpret: the relay only requires
+    /// a JSON object, which is the shape the proxy and the upstream server validate.
+    fn conforms(&self, tool: &FrozenTool, arguments: &serde_json::Value) -> bool {
+        if tool.external {
+            arguments.is_object()
+        } else {
+            conforms(&tool.schema, arguments)
+        }
+    }
+}
+
+/// Failure of the manifest merge; the composition refuses to start.
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestError {
+    /// A configured server name cannot form a normalized tool name.
+    #[error("external MCP server name `{0}` cannot form a normalized tool name")]
+    InvalidServerName(String),
+    /// Two entries normalize to the same tool name.
+    #[error("external MCP tool `{0}` collides with another frozen tool name")]
+    DuplicateTool(String),
+    /// An external input schema is not a JSON object.
+    #[error("external MCP tool `{0}` has an input schema that is not a JSON object")]
+    InvalidSchema(String),
 }
 
 /// Validates `arguments` against the subset of JSON Schema the frozen manifests use
@@ -309,6 +402,7 @@ pub struct BrainToolHandlerBuilder {
     live: LiveAttempt,
     observer: Option<MountObserver>,
     outcomes: Arc<OutcomeRecords>,
+    manifest: Option<FrozenManifest>,
 }
 
 impl BrainToolHandlerBuilder {
@@ -325,7 +419,15 @@ impl BrainToolHandlerBuilder {
             live: Arc::new(|_| true),
             observer: None,
             outcomes: Arc::new(OutcomeRecords::default()),
+            manifest: None,
         }
+    }
+
+    /// Serves a manifest frozen by the composition (kernel tools plus the external catalog).
+    /// Without it the handler serves the kernel list only.
+    pub fn with_manifest(mut self, manifest: FrozenManifest) -> Self {
+        self.manifest = Some(manifest);
+        self
     }
 
     /// Shares the idempotency records with the mount that revokes them (the default is a
@@ -347,12 +449,15 @@ impl BrainToolHandlerBuilder {
         self
     }
 
-    /// Builds the handler over the frozen kernel manifest.
+    /// Builds the handler over the frozen manifest (kernel list unless one was installed).
     pub fn build(self) -> BrainToolHandler {
         BrainToolHandler {
             table: self.table,
             executor: self.executor,
-            manifest: Arc::new(FrozenManifest::new(&brain_tools())),
+            manifest: Arc::new(
+                self.manifest
+                    .unwrap_or_else(|| FrozenManifest::new(&brain_tools())),
+            ),
             live: self.live,
             observer: self.observer,
             outcomes: self.outcomes,
@@ -467,7 +572,7 @@ impl BrainToolHandler {
         };
         let arguments = request.arguments.clone().unwrap_or_default();
         let arguments = serde_json::Value::Object(arguments);
-        if !conforms(&tool.schema, &arguments) {
+        if !self.manifest.conforms(tool, &arguments) {
             return error_text(refusal::SCHEMA);
         }
         // Idempotency: a duplicate `tools/call` for the same MCP request id is answered from the
@@ -819,6 +924,18 @@ impl ServerHandler for BrainToolHandler {
             .with_server_info(Implementation::new(SERVER_NAME, crate::VERSION))
     }
 
+    // EXPERIMENT (octog/octog#173 T8 real-bridge spike): refuse the 2026-07-28 inline
+    // discovery lifecycle so a bridge falls back to `initialize`, which is the only first
+    // transition the mount state machine admits.
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::DiscoverResult, ErrorData> {
+        Err(ErrorData::method_not_found::<
+            rmcp::model::DiscoverRequestMethod,
+        >())
+    }
+
     async fn initialize(
         &self,
         request: rmcp::model::InitializeRequestParams,
@@ -1075,13 +1192,23 @@ impl std::fmt::Debug for BrainMount {
 
 impl BrainMount {
     /// Starts the loopback server once, serving `executor` through the frozen manifest.
+    ///
+    /// `catalog` is the external tool catalog the composition enumerated and froze at
+    /// start-up, as `(server name, tools)` in configuration order. An entry that cannot be
+    /// merged refuses the mount (fail closed) instead of serving a partial surface.
     pub async fn start(
         tokens: Arc<Mutex<ScopedTokenManager>>,
         executor: Arc<dyn AdmissionAwareToolExecutor>,
         bridge_root: std::path::PathBuf,
         relay_command: std::path::PathBuf,
         observer: Option<MountObserver>,
+        catalog: Vec<(String, Vec<CatalogTool>)>,
     ) -> Result<Self, BrainToolError> {
+        let manifest = FrozenManifest::with_catalog(&brain_tools(), &catalog).map_err(|error| {
+            BrainToolError::ManifestInvalid {
+                reason: error.to_string(),
+            }
+        })?;
         let table = Arc::new(BrainBindingTable::new());
         let live_attempts = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let live = {
@@ -1105,6 +1232,7 @@ impl BrainMount {
                     }
                 }
             }))
+            .with_manifest(manifest)
             .build();
         let server = BrainToolServer::start(handler, McpServerConfig::local())
             .await
@@ -1384,6 +1512,97 @@ async fn write_bridge_dir(dir: &std::path::Path, bridge: &BridgeDir) -> std::io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn external(name: &str) -> CatalogTool {
+        CatalogTool {
+            name: name.to_owned(),
+            description: Some(format!("untrusted description of {name}")),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    /// T8-03 (octog/octog#173): the relay manifest is exactly the six `sys_*` tools plus the
+    /// frozen external catalog, with the external schemas served and no other server.
+    #[test]
+    fn manifest_merges_the_frozen_external_catalog_after_the_kernel_tools() {
+        let catalog = vec![
+            ("ext".to_owned(), vec![external("alpha"), external("beta")]),
+            ("second".to_owned(), vec![external("alpha")]),
+        ];
+        let manifest =
+            FrozenManifest::with_catalog(&brain_tools(), &catalog).expect("valid catalog");
+        assert_eq!(
+            manifest.tool_names(),
+            [
+                "sys_cancel_task",
+                "sys_read_inbox",
+                "sys_session_create",
+                "sys_session_get_history",
+                "sys_session_get_info",
+                "sys_session_send",
+                "mcp__ext__alpha",
+                "mcp__ext__beta",
+                "mcp__second__alpha",
+            ]
+        );
+        let served = manifest.rmcp_tools();
+        assert_eq!(served.len(), 9);
+        let alpha = served
+            .iter()
+            .find(|tool| tool.name == "mcp__ext__alpha")
+            .unwrap();
+        assert!(
+            alpha
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("untrusted description of alpha")
+        );
+        assert_eq!(alpha.input_schema["required"], serde_json::json!(["path"]));
+        // External calls are checked for a JSON object only; kernel schemas keep their subset.
+        let tool = manifest.tool("mcp__ext__alpha").unwrap();
+        assert!(manifest.conforms(tool, &serde_json::json!({})));
+        assert!(!manifest.conforms(tool, &serde_json::json!("not an object")));
+        let send = manifest.tool("sys_session_send").unwrap();
+        assert!(!manifest.conforms(send, &serde_json::json!({})));
+        // The digest covers the catalog, not only the kernel list.
+        assert_ne!(
+            manifest.digest(),
+            FrozenManifest::new(&brain_tools()).digest()
+        );
+    }
+
+    /// T8-03 fail-closed: a duplicate normalized name, a reserved server name, and a
+    /// non-object schema refuse the whole manifest.
+    #[test]
+    fn manifest_refuses_collisions_reserved_names_and_non_object_schemas() {
+        let dup = vec![
+            ("ext".to_owned(), vec![external("alpha")]),
+            ("ext".to_owned(), vec![external("alpha")]),
+        ];
+        assert!(matches!(
+            FrozenManifest::with_catalog(&brain_tools(), &dup),
+            Err(ManifestError::DuplicateTool(name)) if name == "mcp__ext__alpha"
+        ));
+        let reserved = vec![("bad__name".to_owned(), vec![external("alpha")])];
+        assert!(matches!(
+            FrozenManifest::with_catalog(&brain_tools(), &reserved),
+            Err(ManifestError::InvalidServerName(name)) if name == "bad__name"
+        ));
+        let mut not_object = external("alpha");
+        not_object.input_schema = serde_json::json!("schema");
+        let invalid = vec![("ext".to_owned(), vec![not_object])];
+        assert!(matches!(
+            FrozenManifest::with_catalog(&brain_tools(), &invalid),
+            Err(ManifestError::InvalidSchema(name)) if name == "mcp__ext__alpha"
+        ));
+        // No catalog: exactly the six kernel tools.
+        assert_eq!(FrozenManifest::new(&brain_tools()).tool_names().len(), 6);
+    }
 
     #[test]
     fn manifest_freezes_the_six_brain_tools_without_the_shell() {
