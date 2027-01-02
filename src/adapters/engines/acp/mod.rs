@@ -1796,7 +1796,13 @@ fn bounded_git_command(raw_input: &str) -> bool {
         return false;
     }
     let segments: Vec<&str> = command.split("&&").map(str::trim).collect();
-    if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|segment| segment.is_empty() || segment.contains('&'))
+    {
+        // A single `&` left after the `&&` split would background a command or bind two
+        // tokens into one word; neither is a shape this grant admits.
         return false;
     }
     segments
@@ -3160,6 +3166,9 @@ mod tests {
             "git commit -m 'unterminated",
             "git commit -a -m t6",
             "git add -A &&",
+            "git add -A &",
+            "git add a&b",
+            "git commit -m x &",
             "",
             "git commit -m a && git commit -m b && git add -A && git push",
             "git -c core.sshCommand=evil commit -m t6",
