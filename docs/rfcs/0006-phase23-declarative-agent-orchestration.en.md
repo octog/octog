@@ -413,7 +413,7 @@ At `main@13dc113`, `examples/polly/config.yaml` carries top-level `async: true`,
   §2.7 (including §2.7.1) and the documented two-worker roster adaptation; `octog agents validate examples/polly` passes
   (3 YAML files + 3 `SKILL.md` files).
   - **T1b Tool-surface diff boundary (§2.7.1)**: the tool-surface diff touches only the references named in §2.7.1 (and the
-    removal of `async`, `cancellable`, `timers`, plus the `examples/polly/README.md` row); `octog agents validate examples/polly`
+    comment added above the kept `async`, `cancellable`, `timers` lines, plus the `examples/polly/README.md` row); `octog agents validate examples/polly`
     still passes; and zero `sys_os_shell` (or `sys_os_*`), `sys_terminal_launch`, or `sys_timer_set` references remain in the
     brain-facing text (and none in worker prompts).
 - **T2 Start-up and readiness**: `sys_session_get_info.configured_harnesses` returns the 2 agreed worker keys

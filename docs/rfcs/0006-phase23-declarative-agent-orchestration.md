@@ -351,8 +351,8 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 - **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7（含 §2.7.1）的键与
   已记录的双 worker 名册调整内；`octog agents validate examples/polly` 通过（3 个 YAML + 3 个 `SKILL.md`）。
-  - **T1b 工具面 diff 边界（§2.7.1）**：工具面 diff 仅触及 §2.7.1 列明的引用（以及删除 `async`、`cancellable`、`timers`
-    与更新 `examples/polly/README.md` 表行）；`octog agents validate examples/polly` 仍通过；且面向 brain 的文本（以及
+  - **T1b 工具面 diff 边界（§2.7.1）**：工具面 diff 仅触及 §2.7.1 列明的引用（以及在保留的 `async`、`cancellable`、`timers`
+    三行上方新增注释与更新 `examples/polly/README.md` 表行）；`octog agents validate examples/polly` 仍通过；且面向 brain 的文本（以及
     worker prompt）中不再残留任何 `sys_os_shell`（或 `sys_os_*`）、`sys_terminal_launch` 或 `sys_timer_set` 引用。
 - **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 2 个约定 worker 键
   （`claude-native`、`codex-native`），已装 claude-code/codex 只有在
