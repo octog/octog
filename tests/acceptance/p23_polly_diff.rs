@@ -1410,6 +1410,37 @@ fn run_red_controls(root: &Path) {
     }
 }
 
+// Decision (b) red control: the three keys are required by validation, so removing one from
+// the live copy must fail the T1b scan as "missing", and restore must pass.
+#[test]
+fn t10_07_removing_an_ignored_key_fails() {
+    assert!(
+        live_t1b_violations().is_empty(),
+        "T10-07 red controls need a clean examples/polly first"
+    );
+    let copy = isolated_copy();
+    let path = copy.join("config.yaml");
+    let original = fs::read(&path).unwrap();
+    let mutated: Vec<u8> = original
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.starts_with(b"timers:"))
+        .flat_map(|line| line.iter().copied().chain(std::iter::once(b'\n')))
+        .collect();
+    assert_ne!(mutated, original, "timers key must exist before the mutation");
+    fs::write(&path, &mutated).unwrap();
+    let violations = t1b_violations(&read_tree(&copy));
+    assert!(
+        violations.len() == 1
+            && violations[0].starts_with("config.yaml:")
+            && violations[0].contains("`timers`")
+            && violations[0].contains("missing"),
+        "expected one missing-key violation, got {violations:?}"
+    );
+    fs::write(&path, &original).unwrap();
+    assert!(t1b_violations(&read_tree(&copy)).is_empty(), "restore must pass");
+    fs::remove_dir_all(&copy).unwrap();
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [repo, binary] = args.as_slice() else {
