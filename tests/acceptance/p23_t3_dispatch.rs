@@ -2893,7 +2893,7 @@ mod brain_mount {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 6, "six brain tools, never sys_os_shell");
+        assert_eq!(names.len(), 7, "seven brain tools, never sys_os_shell");
         assert!(!names.contains(&"sys_os_shell"));
         assert_eq!(
             mounted.binding.lock().unwrap().state(),

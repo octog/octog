@@ -1525,7 +1525,7 @@ mod tests {
         }
     }
 
-    /// T8-03 (octog/octog#173): the relay manifest is exactly the six `sys_*` tools plus the
+    /// T8-03 (octog/octog#173): the relay manifest is exactly the seven `sys_*` tools plus the
     /// frozen external catalog, with the external schemas served and no other server.
     #[test]
     fn manifest_merges_the_frozen_external_catalog_after_the_kernel_tools() {
@@ -1544,13 +1544,14 @@ mod tests {
                 "sys_session_get_history",
                 "sys_session_get_info",
                 "sys_session_send",
+                "sys_request_review",
                 "mcp__ext__alpha",
                 "mcp__ext__beta",
                 "mcp__second__alpha",
             ]
         );
         let served = manifest.rmcp_tools();
-        assert_eq!(served.len(), 9);
+        assert_eq!(served.len(), 10);
         let alpha = served
             .iter()
             .find(|tool| tool.name == "mcp__ext__alpha")
@@ -1600,12 +1601,12 @@ mod tests {
             FrozenManifest::with_catalog(&brain_tools(), &invalid),
             Err(ManifestError::InvalidSchema(name)) if name == "mcp__ext__alpha"
         ));
-        // No catalog: exactly the six kernel tools.
-        assert_eq!(FrozenManifest::new(&brain_tools()).tool_names().len(), 6);
+        // No catalog: exactly the seven kernel tools.
+        assert_eq!(FrozenManifest::new(&brain_tools()).tool_names().len(), 7);
     }
 
     #[test]
-    fn manifest_freezes_the_six_brain_tools_without_the_shell() {
+    fn manifest_freezes_the_seven_brain_tools_without_the_shell() {
         let manifest = FrozenManifest::new(&brain_tools());
         let names: Vec<_> = manifest
             .tools
@@ -1621,10 +1622,21 @@ mod tests {
                 "sys_session_get_history",
                 "sys_session_get_info",
                 "sys_session_send",
+                "sys_request_review",
             ]
         );
         assert!(!names.contains(&"sys_os_shell"));
         assert!(!manifest.digest().is_empty());
+        let review = manifest.tool("sys_request_review").expect("review");
+        assert_eq!(
+            review.schema,
+            serde_json::json!({
+                "type": "object",
+                "properties": { "child_task_id": { "type": "string" } },
+                "required": ["child_task_id"],
+                "additionalProperties": false,
+            })
+        );
     }
 
     #[test]
