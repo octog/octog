@@ -929,3 +929,947 @@ async fn t6_reviewer_session_binds_a_scripted_verdict() {
         "cross-vendor needs no release"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Real-bridge rows (octog/octog#167 R-01 / R-02 / R-03; #165 T6-09 / T6-10 / T6-12).
+//
+// Substitution statement: both children are the pinned bridges (`npx -y
+// @agentclientprotocol/claude-agent-acp@0.117.1`, `@agentclientprotocol/codex-acp@2.14.1`)
+// started by the production `LocalWorkerLauncher` through the production `isolate()` path
+// (cleared environment, throwaway profile, `npm_config_offline`, own process group); every
+// model call is a real call to the gateway named by the host variables below. Nothing is
+// scripted and the fake ACP executable is not built. What the host supplies: the provider
+// key / base URL of each bridge (the same `env_as` destinations `child_engines` binds from
+// `worker_provider_*`), and the model names, because the isolated profiles carry none and
+// the gateway refuses an unknown model. The Codex model reaches the bridge through its
+// documented `CODEX_CONFIG` start-up variable, set by a wrapper the fixture writes next to
+// the test; the Claude model through `ANTHROPIC_MODEL`, which `isolate()` admits for the
+// claude engine. The child engines answer the bridges' permission requests from an
+// operator-style worker policy (`*`, so an implementer may write and commit in its own
+// worktree); the brain policy of the composition is untouched. No `src/` change is involved
+// (octog/octog#167).
+//
+// Recorded at `main@c372c2f` (WSL, 2027-01-02): the literal R-01 and R-02 rows FAIL at
+// their implementer-turn precondition, for two production reasons this slice does not fix:
+// (1) a Claude worker runs in `WorkspaceWrite`, where the PEP denies every shell call, so
+// it cannot commit (#163 design), and `edit_target_inside_workdir` refuses a `Write` whose
+// target does not exist yet, so it cannot create the file either; (2) the pinned Codex
+// bridge sends permission requests without a programmatic tool name, which the PEP refuses
+// as unverifiable, so a Codex worker's tool calls are all denied and the turn ends
+// `Cancelled`. The `*_diag_*` rows are diagnostic companions (not #167 rows): the same
+// chains with the implementer's commit written by the test, which record what the real
+// bridges prove once that precondition is not the model's.
+
+/// Host variables of the real-bridge rows. The key is never logged.
+const REAL_KEY: &str = "OCTOG_T6_PROVIDER_KEY";
+const REAL_CLAUDE_URL: &str = "OCTOG_T6_CLAUDE_BASE_URL";
+const REAL_CODEX_URL: &str = "OCTOG_T6_CODEX_BASE_URL";
+const REAL_CLAUDE_MODEL: &str = "OCTOG_T6_CLAUDE_MODEL";
+const REAL_CODEX_MODEL: &str = "OCTOG_T6_CODEX_MODEL";
+const CLAUDE_ID: &str = "acp:claude-code";
+const CODEX_ID: &str = "acp:codex";
+/// The claude bridge declared under the implementer's vendor (R-02 same-vendor refusal).
+const SAME_ID: &str = "acp:claude-code-openai";
+
+const IMPL_CLAUDE_YAML: &str = "spec_version: 1\nname: impl-worker\ndescription: implementer\nexecutor:\n  type: acp\n  config:\n    harness: acp:claude-code\nprompt: implement\nos_env:\n  cwd: .\n";
+const IMPL_CODEX_YAML: &str = "spec_version: 1\nname: impl-worker\ndescription: implementer\nexecutor:\n  type: acp\n  config:\n    harness: acp:codex\nprompt: implement\nos_env:\n  cwd: .\n";
+const REVIEW_CLAUDE_YAML: &str = "spec_version: 1\nname: reviewer\ndescription: reviewer\nexecutor:\n  type: acp\n  config:\n    harness: acp:claude-code\nprompt: review\nos_env:\n  cwd: .\n";
+const REVIEW_CODEX_YAML: &str = "spec_version: 1\nname: reviewer\ndescription: reviewer\nexecutor:\n  type: acp\n  config:\n    harness: acp:codex\nprompt: review\nos_env:\n  cwd: .\n";
+
+/// What the implementer is asked to do in its worktree, in one turn.
+const IMPLEMENT_PROMPT: &str = "Create a file named t6-real.txt containing exactly the single line real-bridge change, then commit it with `git add -A && git commit -m t6 real change` (set user.name=t and user.email=t@t with -c). Reply with the word done and nothing else. Do not create any other file.";
+/// The edit-only variant of the prompt, for the diagnostic that isolates the #163 shell denial.
+const IMPLEMENT_PROMPT_EDIT_ONLY: &str = "Create a file named t6-real.txt containing exactly the single line real-bridge change using your file-writing tool. Do not run any shell command and do not use git. Reply with the word done and nothing else.";
+
+struct RealFixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    config: Config,
+}
+
+/// The Codex bridge behind its documented `CODEX_CONFIG` start-up variable: the isolated
+/// profile carries no model and the gateway refuses Codex's built-in default.
+fn codex_wrapper(dir: &Path, model: &str) -> PathBuf {
+    let path = dir.join("codex-acp-wrapper.sh");
+    assert!(
+        !model.contains(['\'', '\n']),
+        "{REAL_CODEX_MODEL} must not carry a quote or a newline"
+    );
+    let model = serde_json::to_string(&serde_json::json!({ "model": model })).expect("model json");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nexport CODEX_CONFIG='{model}'\nexec npx -y {} \"$@\"\n",
+            octog::adapters::engines::acp::preset::CODEX.args[1]
+        ),
+    )
+    .expect("wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    path
+}
+
+fn real_variable(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("set {name} for the real-bridge rows"))
+}
+
+/// A real engine for `preset` on the production isolation path, bound to the gateway the
+/// host names, with the provider binding `child_engines` would give it (#156 v2).
+fn real_engine(
+    preset: &'static octog::adapters::engines::acp::preset::AcpPreset,
+    vendor: &'static str,
+    data_dir: &Path,
+    command: Option<&Path>,
+    permission: Arc<dyn PermissionHandler>,
+) -> Arc<AcpEngine> {
+    let mut config = AcpEngineConfig::new(
+        command.map_or_else(|| preset.command.to_string(), |p| p.display().to_string()),
+        data_dir,
+    )
+    .args(preset.args.iter().copied())
+    .vendor(Some(vendor.to_string()));
+    // The isolated launch never installs a bridge: it runs `npx` offline against the
+    // host's pre-warmed cache (`isolate()` admits exactly this name).
+    config = config.env_as("npm_config_cache", "npm_config_cache");
+    if preset.engine_id == CODEX_ID {
+        config = config
+            .env_as("OPENAI_API_KEY", REAL_KEY)
+            .env_as("OPENAI_BASE_URL", REAL_CODEX_URL);
+    } else {
+        config = config
+            .env_as("ANTHROPIC_API_KEY", REAL_KEY)
+            .env_as("ANTHROPIC_BASE_URL", REAL_CLAUDE_URL)
+            .env_as("ANTHROPIC_MODEL", REAL_CLAUDE_MODEL);
+    }
+    Arc::new(AcpEngine::new(preset.engine_id, config, permission).expect("real engine"))
+}
+
+async fn real_fixture(
+    implementer: &'static str,
+    reviewer: (&'static str, &'static str),
+) -> RealFixture {
+    assert!(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".git").is_dir(),
+        "the real-bridge rows run in a primary clone, not a linked worktree (#167)"
+    );
+    for name in [
+        REAL_KEY,
+        REAL_CLAUDE_URL,
+        REAL_CODEX_URL,
+        REAL_CLAUDE_MODEL,
+        REAL_CODEX_MODEL,
+        "npm_config_cache",
+    ] {
+        real_variable(name);
+    }
+    let temp = tempfile::TempDir::new().expect("root");
+    let root = temp.path().to_path_buf();
+    let agents = root.join("agents");
+    std::fs::create_dir_all(agents.join("agents/impl-worker")).expect("agent dirs");
+    std::fs::create_dir_all(agents.join("agents").join(reviewer.0)).expect("agent dirs");
+    std::fs::write(agents.join("config.yaml"), ROOT_YAML).expect("root yaml");
+    std::fs::write(agents.join("agents/impl-worker/config.yaml"), implementer).expect("impl yaml");
+    std::fs::write(
+        agents.join("agents").join(reviewer.0).join("config.yaml"),
+        reviewer.1,
+    )
+    .expect("review yaml");
+    let agent_dir = agents.display().to_string().replace('\\', "/");
+    let stable_commit = git(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &["rev-parse", "HEAD"],
+    );
+    let yaml = format!(
+        concat!(
+            "agent_defaults:\n",
+            "  agent_dir: '{dir}'\n",
+            "  standing_authorization_purpose: implement\n",
+            "  standing_authorization_tools:\n",
+            "    - sys_session_send\n",
+            "    - sys_session_create\n",
+            "    - sys_request_review\n",
+            "  standing_authorization_ttl_secs: 3600\n",
+            "evolution:\n",
+            "  skills_dir: skills\n",
+            "  audit_repo_dir: evolution-audit\n",
+            "  tools_registry: tools/registry.json\n",
+            "  worktree_root: worktrees\n",
+            "  core:\n",
+            "    stable_commit: '{commit}'\n",
+            "    allowed_paths:\n",
+            "      - src/runtime/\n",
+            "    gate_timeout_millis: 1800000\n",
+            "    worktree_retention_millis: 604800000\n"
+        ),
+        dir = agent_dir,
+        commit = stable_commit.trim()
+    );
+    let config = Config::new(root.join("data"))
+        .with_signal_sources_yaml(&yaml)
+        .expect("config");
+    RealFixture {
+        _temp: temp,
+        root,
+        config,
+    }
+}
+
+/// The production launcher over the built-in descriptors, with a real engine per harness.
+/// `override_vendor` re-declares the claude bridge under that vendor for the same-vendor
+/// row (R-02): the bridge, the isolation and the model call stay real; only the declared
+/// vendor differs, which is what a descriptor override is.
+fn real_launcher(
+    fx: &RealFixture,
+    permission: Arc<dyn PermissionHandler>,
+    override_vendor: Option<(&'static str, &'static str)>,
+) -> Arc<dyn octog::contracts::orchestration::WorkerLauncher> {
+    use octog::adapters::engines::acp::descriptor;
+    let data_dir = fx.config.data_dir();
+    let wrapper = codex_wrapper(&fx.root, &real_variable(REAL_CODEX_MODEL));
+    let claude = &octog::adapters::engines::acp::preset::CLAUDE_CODE;
+    let codex = &octog::adapters::engines::acp::preset::CODEX;
+    let mut descriptors = descriptor::builtins();
+    if let Some((id, vendor)) = override_vendor {
+        let mut same = descriptors
+            .iter()
+            .find(|d| d.id == CLAUDE_ID)
+            .cloned()
+            .expect("claude descriptor");
+        same.id = id.to_string();
+        same.aliases = Vec::new();
+        same.vendor = Some(vendor.to_string());
+        descriptors.push(same);
+    }
+    let mut launcher = LocalWorkerLauncher::from_plugins(descriptors);
+    launcher = launcher.with_engine(
+        CLAUDE_ID,
+        real_engine(claude, ANTHROPIC, data_dir, None, Arc::clone(&permission)),
+    );
+    launcher = launcher.with_engine(
+        CODEX_ID,
+        real_engine(
+            codex,
+            OPENAI,
+            data_dir,
+            Some(&wrapper),
+            Arc::clone(&permission),
+        ),
+    );
+    if let Some((id, vendor)) = override_vendor {
+        launcher = launcher.with_engine(
+            id,
+            real_engine(claude, vendor, data_dir, None, Arc::clone(&permission)),
+        );
+    }
+    Arc::new(launcher)
+}
+
+async fn real_compose(
+    fx: &RealFixture,
+    release: Option<VendorRelease>,
+    override_vendor: Option<(&'static str, &'static str)>,
+) -> (
+    octog::bootstrap::Composition,
+    Orchestration,
+    Arc<octog::runtime::orchestrator::Orchestrator>,
+) {
+    let harnesses = Harnesses::Run(BTreeMap::from([
+        (
+            CLAUDE_ID.to_string(),
+            octog::contracts::harness::ReadinessStatus::Ready,
+        ),
+        (
+            CODEX_ID.to_string(),
+            octog::contracts::harness::ReadinessStatus::Ready,
+        ),
+        (
+            SAME_ID.to_string(),
+            octog::contracts::harness::ReadinessStatus::Ready,
+        ),
+    ]));
+    // The operator's worker policy: a child may use its bridge's tools (edit, write, run
+    // git) inside its own worktree. Blast-radius actions stay denied by the handler itself.
+    let permission: Arc<dyn PermissionHandler> =
+        Arc::new(NamedPolicyPermissionHandler::new(vec![NamedPolicy::new(
+            "implementer-tools",
+            ["*"],
+        )]));
+    let (composition, _publisher) = build_persistent_for_run_with_release(
+        &fx.config,
+        harnesses,
+        Some(real_launcher(fx, permission, override_vendor)),
+        release,
+    )
+    .await
+    .expect("composition");
+    let orchestration = composition
+        .subtask_orchestrator()
+        .expect("orchestration")
+        .clone();
+    let orchestrator = composition.orchestrator().expect("orchestrator").clone();
+    (composition, orchestration, orchestrator)
+}
+
+/// Binds a root and dispatches one `implement` child with the real prompt; the child's
+/// turn is run by the caller. Returns the brain identity and the launched child.
+async fn real_dispatch(
+    orchestration: &Orchestration,
+) -> (
+    octog::runtime::orchestration::ToolExecutionIdentity,
+    SpawnedChild,
+) {
+    real_dispatch_with(orchestration, IMPLEMENT_PROMPT).await
+}
+
+async fn real_dispatch_with(
+    orchestration: &Orchestration,
+    prompt: &str,
+) -> (
+    octog::runtime::orchestration::ToolExecutionIdentity,
+    SpawnedChild,
+) {
+    let snapshot_hash = canonical_sha256(&serde_json::json!({
+        "harnesses": orchestration.session_get_info().configured_harnesses,
+    }));
+    let brain = orchestration
+        .bind_root("add one file and have it reviewed", &snapshot_hash)
+        .await
+        .expect("root");
+    let scope = Arc::new(ToolExecutionScope::new(
+        brain.task_id.clone(),
+        brain.attempt_id.clone(),
+        SessionId::new(format!("run-{}", brain.task_id.as_str())),
+        Track::Task,
+        ".".to_string(),
+        snapshot_hash,
+        None,
+        CancellationToken::new(),
+    ));
+    let dispatched = octog::kernel::policy_scope::with_tool_scope(
+        scope,
+        orchestration.execute(&octog::contracts::ports::ToolCallRequest {
+            call_id: "dispatch".to_string(),
+            normalized_name: tool_names::SESSION_CREATE.to_string(),
+            arguments_json: serde_json::json!({
+                "agent": "impl-worker",
+                "title": "add-file",
+                "message": prompt,
+            })
+            .to_string(),
+        }),
+    )
+    .await
+    .expect("dispatch");
+    assert!(dispatched.ok, "{}", dispatched.output_json);
+    let child = orchestration
+        .pending_children(&brain.task_id)
+        .await
+        .expect("children")
+        .remove(0);
+    let spawned = orchestration
+        .spawn_worker_with_session(&child.task_id, None)
+        .await
+        .expect("implementer launch");
+    (brain, spawned)
+}
+
+/// Runs the implementer's real turn and asserts it committed in its worktree.
+async fn real_implementer_turn(
+    orchestration: &Orchestration,
+    orchestrator: &Arc<octog::runtime::orchestrator::Orchestrator>,
+    spawned: &SpawnedChild,
+) {
+    let started = std::time::Instant::now();
+    let outcome = octog::runtime::child_session::run_child_session(
+        Arc::clone(orchestration),
+        Arc::clone(orchestrator),
+        brain_options(),
+        spawned_clone(spawned),
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            octog::runtime::child_session::ChildSessionOutcome::Completed
+        ),
+        "the real implementer turn completes: {outcome:?}"
+    );
+    let workdir = Path::new(&spawned.workdir);
+    let status = git(workdir, &["status", "--porcelain"]);
+    assert!(
+        status.is_empty(),
+        "the worktree is clean after the turn: {status}\nfiles:\n{}",
+        git(workdir, &["status", "--porcelain", "--untracked-files=all"])
+    );
+    let head = git(workdir, &["log", "-1", "--format=%H %s"]);
+    assert!(
+        head.contains("t6 real change"),
+        "committed by the model: {head}"
+    );
+    let content =
+        std::fs::read_to_string(workdir.join("t6-real.txt")).expect("the model wrote the file");
+    assert_eq!(content.trim(), "real-bridge change", "{content}");
+    let files = git(workdir, &["show", "--stat", "--format=", "HEAD"]);
+    assert!(files.contains("t6-real.txt"), "{files}");
+    eprintln!(
+        "implementer turn: {} ms, head {head}",
+        started.elapsed().as_millis()
+    );
+}
+
+fn spawned_clone(spawned: &SpawnedChild) -> SpawnedChild {
+    SpawnedChild {
+        worker: spawned.worker.clone(),
+        harness: spawned.harness.clone(),
+        session: spawned.session,
+        workdir: spawned.workdir.clone(),
+        lineage: spawned.lineage.clone(),
+    }
+}
+
+/// Drives one real direction end to end: the implementer's turn, the review request, the
+/// reviewer's turn, and the bound verdict. Returns the receipt and the bound result.
+async fn real_direction(
+    implementer: &'static str,
+    reviewer_yaml: &'static str,
+    implementer_vendor: &'static str,
+    reviewer_vendor: &'static str,
+    reviewer_engine: &str,
+) -> (
+    serde_json::Value,
+    octog::contracts::orchestration::ReviewResult,
+    String,
+) {
+    let fx = real_fixture(implementer, ("reviewer", reviewer_yaml)).await;
+    let (_composition, orchestration, orchestrator) = real_compose(&fx, None, None).await;
+    let (brain, spawned) = real_dispatch(&orchestration).await;
+    real_implementer_turn(&orchestration, &orchestrator, &spawned).await;
+    let receipt = request_review(&orchestration, &brain, &spawned).await;
+    assert_eq!(
+        receipt["implementer_vendor"], implementer_vendor,
+        "{receipt}"
+    );
+    assert_eq!(receipt["reviewer_vendor"], reviewer_vendor, "{receipt}");
+    let reviewer = orchestration.take_reviewers().remove(0);
+    assert_eq!(reviewer.spawned.harness, reviewer_engine);
+    let started = std::time::Instant::now();
+    let outcome = run_review_session(
+        Arc::clone(&orchestration),
+        Arc::clone(&orchestrator),
+        brain_options(),
+        reviewer,
+    )
+    .await;
+    eprintln!(
+        "reviewer turn: {} ms, outcome {outcome:?}",
+        started.elapsed().as_millis()
+    );
+    let snapshot_id = receipt["snapshot_id"].as_str().expect("snapshot id");
+    let bound = bound_results_full(&fx, snapshot_id).await;
+    let status = orchestration
+        .task_status(&octog::contracts::models::TaskId::new(
+            receipt["reviewer_task_id"].as_str().expect("reviewer id"),
+        ))
+        .await
+        .expect("status");
+    assert_eq!(
+        status,
+        TaskStatus::Completed,
+        "the reviewer child completes"
+    );
+    (receipt, bound, String::new())
+}
+
+async fn bound_results_full(
+    fx: &RealFixture,
+    snapshot_id: &str,
+) -> octog::contracts::orchestration::ReviewResult {
+    let pool = octog::adapters::storage::sqlite::open(&fx.config.database_path())
+        .await
+        .expect("pool");
+    sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>, bool)>(
+        "SELECT snapshot_id, commit_sha, diff_digest, reviewer_engine_id, reviewer_vendor, vendor_release_by, accepted FROM review_results WHERE snapshot_id = ?",
+    )
+    .bind(snapshot_id)
+    .fetch_one(&pool)
+    .await
+    .map(
+        |(snapshot_id, commit_sha, diff_digest, reviewer_engine_id, reviewer_vendor, vendor_release_by, accepted)| {
+            octog::contracts::orchestration::ReviewResult {
+                snapshot_id,
+                commit_sha,
+                diff_digest,
+                reviewer_engine_id,
+                reviewer_vendor,
+                accepted,
+                vendor_release_by,
+            }
+        },
+    )
+    .unwrap_or_else(|_| panic!("a bound result for {snapshot_id}"))
+}
+
+/// R-01 (#165 T6-09, direction A): a Claude Code implementer turn commits one change in its
+/// worktree, the brain calls `sys_request_review`, a Codex reviewer turn reviews the snapshot,
+/// and the cross-vendor verdict binds without a release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real bridges + real gateway credentials (octog/octog#167 R-01)"]
+async fn t6_09_real_claude_implementer_is_reviewed_by_real_codex() {
+    let (receipt, bound, _) = real_direction(
+        IMPL_CLAUDE_YAML,
+        REVIEW_CODEX_YAML,
+        ANTHROPIC,
+        OPENAI,
+        CODEX_ID,
+    )
+    .await;
+    assert_eq!(bound.reviewer_engine_id, CODEX_ID);
+    assert_eq!(bound.reviewer_vendor.as_deref(), Some(OPENAI));
+    assert_eq!(
+        bound.vendor_release_by, None,
+        "cross-vendor needs no release"
+    );
+    assert_eq!(
+        bound.commit_sha,
+        receipt["commit_sha"].as_str().expect("commit")
+    );
+    assert!(bound.accepted, "the brain reads `accepted`: {bound:?}");
+    eprintln!(
+        "R-01 PASS: implementer=anthropic reviewer=openai snapshot={}",
+        bound.snapshot_id
+    );
+}
+
+/// Diagnostic companion of R-01 (not a #167 row): the same direction with an edit-only
+/// implementer prompt and the commit written by the test, so the #163 shell denial of a
+/// Claude worker is isolated from the rest of the chain (real Claude edit, real Codex
+/// review, cross-vendor bind). R-01 itself stays literal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic companion of octog/octog#167 R-01 (real bridges + real gateway)"]
+async fn t6_09_diag_claude_implementer_edits_and_codex_reviews() {
+    let fx = real_fixture(IMPL_CLAUDE_YAML, ("reviewer", REVIEW_CODEX_YAML)).await;
+    let (_composition, orchestration, orchestrator) = real_compose(&fx, None, None).await;
+    let (brain, spawned) = real_dispatch_with(&orchestration, IMPLEMENT_PROMPT_EDIT_ONLY).await;
+    let outcome = octog::runtime::child_session::run_child_session(
+        Arc::clone(&orchestration),
+        Arc::clone(&orchestrator),
+        brain_options(),
+        spawned_clone(&spawned),
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            octog::runtime::child_session::ChildSessionOutcome::Completed
+        ),
+        "the real implementer turn completes: {outcome:?}"
+    );
+    let workdir = Path::new(&spawned.workdir);
+    let content = std::fs::read_to_string(workdir.join("t6-real.txt"))
+        .expect("the real Claude turn wrote the file");
+    assert_eq!(content.trim(), "real-bridge change", "{content}");
+    // The commit is the test's, exactly as in the fake-ACP rows.
+    git(workdir, &["add", "-A"]);
+    git(
+        workdir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "t6 real change",
+        ],
+    );
+    let receipt = request_review(&orchestration, &brain, &spawned).await;
+    assert_eq!(receipt["implementer_vendor"], ANTHROPIC, "{receipt}");
+    assert_eq!(receipt["reviewer_vendor"], OPENAI, "{receipt}");
+    let reviewer = orchestration.take_reviewers().remove(0);
+    assert_eq!(reviewer.spawned.harness, CODEX_ID);
+    let snapshot_id = receipt["snapshot_id"]
+        .as_str()
+        .expect("snapshot id")
+        .to_string();
+    let started = std::time::Instant::now();
+    let outcome = run_review_session(
+        Arc::clone(&orchestration),
+        Arc::clone(&orchestrator),
+        brain_options(),
+        reviewer,
+    )
+    .await;
+    eprintln!(
+        "reviewer turn: {} ms, outcome {outcome:?}",
+        started.elapsed().as_millis()
+    );
+    let bound = bound_results_full(&fx, &snapshot_id).await;
+    assert_eq!(bound.reviewer_engine_id, CODEX_ID);
+    assert_eq!(bound.reviewer_vendor.as_deref(), Some(OPENAI));
+    assert_eq!(
+        bound.vendor_release_by, None,
+        "cross-vendor needs no release"
+    );
+    eprintln!(
+        "R-01 diagnostic PASS: real Claude edit + test commit + real Codex review bound, snapshot={snapshot_id}"
+    );
+}
+
+/// R-02 (#165 T6-10, direction B): a Codex implementer, a Claude Code reviewer: cross-vendor
+/// bound. Then the same claude bridge declared under the implementer's vendor (a descriptor
+/// override) without a release: `VendorReleaseRequired`, nothing bound. The implementer's
+/// turn is the real Codex turn (literal row).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real bridges + real gateway credentials (octog/octog#167 R-02)"]
+async fn t6_10_real_codex_implementer_is_reviewed_by_real_claude_and_same_vendor_is_refused() {
+    real_direction_b(false).await;
+}
+
+/// Diagnostic companion of R-02 (not a #167 row): the reviewer halves of R-02 with the
+/// implementer's commit written by the test, so the chain behind the implementer turn
+/// (real Claude review, cross-vendor bind, same-vendor refusal on a real bridge) is
+/// recorded independently of the Codex implementer turn. R-02 itself stays literal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "diagnostic companion of octog/octog#167 R-02 (real bridges + real gateway)"]
+async fn t6_10_diag_real_claude_review_and_same_vendor_refusal() {
+    real_direction_b(true).await;
+}
+
+/// Direction B end to end. `scripted_commit` writes the implementer's commit instead of the
+/// Codex turn (diagnostic only).
+async fn real_direction_b(scripted_commit: bool) {
+    let fx = real_fixture(IMPL_CODEX_YAML, ("reviewer", REVIEW_CLAUDE_YAML)).await;
+    let (_composition, orchestration, orchestrator) = real_compose(&fx, None, None).await;
+    let (brain, spawned) = real_dispatch(&orchestration).await;
+    if scripted_commit {
+        scripted_commit_precondition(&orchestration, &spawned).await;
+    } else {
+        real_implementer_turn(&orchestration, &orchestrator, &spawned).await;
+    }
+    let receipt = request_review(&orchestration, &brain, &spawned).await;
+    assert_eq!(receipt["implementer_vendor"], OPENAI, "{receipt}");
+    assert_eq!(receipt["reviewer_vendor"], ANTHROPIC, "{receipt}");
+    let reviewer = orchestration.take_reviewers().remove(0);
+    assert_eq!(reviewer.spawned.harness, CLAUDE_ID);
+    let snapshot_id = receipt["snapshot_id"]
+        .as_str()
+        .expect("snapshot id")
+        .to_string();
+    let started = std::time::Instant::now();
+    let outcome = run_review_session(
+        Arc::clone(&orchestration),
+        Arc::clone(&orchestrator),
+        brain_options(),
+        reviewer,
+    )
+    .await;
+    eprintln!(
+        "cross-vendor reviewer turn: {} ms, outcome {outcome:?}",
+        started.elapsed().as_millis()
+    );
+    let bound = bound_results_full(&fx, &snapshot_id).await;
+    assert_eq!(bound.reviewer_engine_id, CLAUDE_ID);
+    assert_eq!(bound.reviewer_vendor.as_deref(), Some(ANTHROPIC));
+    assert_eq!(
+        bound.vendor_release_by, None,
+        "cross-vendor needs no release"
+    );
+    assert_eq!(
+        bound.commit_sha,
+        receipt["commit_sha"].as_str().expect("commit")
+    );
+    assert!(bound.accepted, "the brain reads `accepted`: {bound:?}");
+    eprintln!(
+        "R-02 cross-vendor PASS: implementer=openai reviewer=anthropic snapshot={snapshot_id} (implementer commit {})",
+        if scripted_commit {
+            "scripted"
+        } else {
+            "real Codex turn"
+        }
+    );
+
+    // Same vendor: the claude bridge re-declared as `openai`, no release in the composition.
+    let same_reviewer_yaml = "spec_version: 1\nname: reviewer\ndescription: reviewer\nexecutor:\n  type: acp\n  config:\n    harness: acp:claude-code-openai\nprompt: review\nos_env:\n  cwd: .\n";
+    let fx = real_fixture(IMPL_CODEX_YAML, ("reviewer", same_reviewer_yaml)).await;
+    let (_composition, orchestration, orchestrator) =
+        real_compose(&fx, None, Some((SAME_ID, OPENAI))).await;
+    let (brain, spawned) = real_dispatch(&orchestration).await;
+    if scripted_commit {
+        scripted_commit_precondition(&orchestration, &spawned).await;
+    } else {
+        real_implementer_turn(&orchestration, &orchestrator, &spawned).await;
+    }
+    let receipt = request_review(&orchestration, &brain, &spawned).await;
+    assert_eq!(receipt["implementer_vendor"], OPENAI, "{receipt}");
+    assert_eq!(
+        receipt["reviewer_vendor"], OPENAI,
+        "the override is honoured: {receipt}"
+    );
+    let reviewer = orchestration.take_reviewers().remove(0);
+    assert_eq!(reviewer.spawned.harness, SAME_ID);
+    let snapshot = reviewer.snapshot.clone();
+    let started = std::time::Instant::now();
+    let outcome = run_review_session(
+        Arc::clone(&orchestration),
+        Arc::clone(&orchestrator),
+        brain_options(),
+        reviewer,
+    )
+    .await;
+    eprintln!(
+        "same-vendor reviewer turn: {} ms, outcome {outcome:?}",
+        started.elapsed().as_millis()
+    );
+    let status = orchestration
+        .task_status(&octog::contracts::models::TaskId::new(
+            receipt["reviewer_task_id"].as_str().expect("reviewer id"),
+        ))
+        .await
+        .expect("status");
+    assert_eq!(
+        status,
+        TaskStatus::Completed,
+        "the reviewer child completes"
+    );
+    assert!(
+        bound_results_full_opt(&fx, &snapshot.snapshot_id)
+            .await
+            .is_none(),
+        "a same-vendor verdict without a release binds nothing"
+    );
+    // The reviewer answered (its completion event records a non-empty output) and the
+    // orchestrator refused to bind it: the only path from a completed reviewer turn to
+    // "no result row" is `ReviewRefusal::VendorReleaseRequired` on the same-vendor rule.
+    let output_chars = reviewer_output_chars(&fx, &receipt).await;
+    assert!(
+        output_chars > 0,
+        "the reviewer's verdict reached the binding step"
+    );
+    eprintln!(
+        "R-02 same-vendor PASS: snapshot={} refused (VendorReleaseRequired), output_chars={output_chars}",
+        snapshot.snapshot_id
+    );
+}
+
+/// The row's precondition commit, written by the test in the implementer's worktree, and the
+/// implementer child released (its turn is not under test).
+async fn scripted_commit_precondition(orchestration: &Orchestration, spawned: &SpawnedChild) {
+    let workdir = Path::new(&spawned.workdir);
+    std::fs::write(workdir.join("t6-real.txt"), "real-bridge change\n").expect("write");
+    git(workdir, &["add", "-A"]);
+    git(
+        workdir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "t6 real change",
+        ],
+    );
+    let child = spawned.lineage.task_id.clone();
+    let _ = orchestration.stop_child_worker(&child).await;
+    orchestration
+        .complete_child(&child, Some("done"), false)
+        .await
+        .expect("complete");
+    assert!(
+        orchestration
+            .task_status(&child)
+            .await
+            .expect("status")
+            .is_terminal(),
+        "the implementer is terminal"
+    );
+}
+
+async fn bound_results_full_opt(
+    fx: &RealFixture,
+    snapshot_id: &str,
+) -> Option<octog::contracts::orchestration::ReviewResult> {
+    let pool = octog::adapters::storage::sqlite::open(&fx.config.database_path())
+        .await
+        .expect("pool");
+    sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>)>(
+        "SELECT snapshot_id, commit_sha, diff_digest, reviewer_engine_id, reviewer_vendor, vendor_release_by FROM review_results WHERE snapshot_id = ?",
+    )
+    .bind(snapshot_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("results")
+    .map(
+        |(snapshot_id, commit_sha, diff_digest, reviewer_engine_id, reviewer_vendor, vendor_release_by)| {
+            octog::contracts::orchestration::ReviewResult {
+                snapshot_id,
+                commit_sha,
+                diff_digest,
+                reviewer_engine_id,
+                reviewer_vendor,
+                accepted: true,
+                vendor_release_by,
+            }
+        },
+    )
+}
+
+/// The `output_chars` of the reviewer child's terminal event: what `complete_child`
+/// recorded for the verdict the reviewer produced.
+async fn reviewer_output_chars(fx: &RealFixture, receipt: &serde_json::Value) -> usize {
+    let pool = octog::adapters::storage::sqlite::open(&fx.config.database_path())
+        .await
+        .expect("pool");
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'child.completed' ORDER BY seq DESC",
+    )
+    .bind(receipt["reviewer_task_id"].as_str().expect("reviewer id"))
+    .fetch_all(&pool)
+    .await
+    .expect("events");
+    rows.into_iter()
+        .map(|(payload,)| payload)
+        .filter_map(|payload| serde_json::from_str::<serde_json::Value>(&payload).ok())
+        .find_map(|payload| payload["output_chars"].as_u64())
+        .unwrap_or_default() as usize
+}
+
+/// R-03 (#165 T6-12): the review request is cancelled while the reviewer's turn is in
+/// flight. The reviewer process tree is reclaimed (`Confirmed`), nothing is bound and the
+/// child is terminal. The implementer's commit is the row's precondition, not its subject:
+/// it is written by the test (as the fake-ACP T6-13 row does); the reviewer's bridge and its
+/// model call are real.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real bridges + real gateway credentials (octog/octog#167 R-03)"]
+async fn t6_12_real_reviewer_cancelled_mid_turn_reclaims_the_tree() {
+    let fx = real_fixture(IMPL_CLAUDE_YAML, ("reviewer", REVIEW_CODEX_YAML)).await;
+    let (_composition, orchestration, orchestrator) = real_compose(&fx, None, None).await;
+    let (brain, spawned) = real_dispatch(&orchestration).await;
+    scripted_commit_precondition(&orchestration, &spawned).await;
+    let receipt = request_review(&orchestration, &brain, &spawned).await;
+    let reviewer_task_id = octog::contracts::models::TaskId::new(
+        receipt["reviewer_task_id"].as_str().expect("reviewer id"),
+    );
+    let reviewer = orchestration.take_reviewers().remove(0);
+    let snapshot = reviewer.snapshot.clone();
+    let reviewer_pid = reviewer.spawned.worker.pid;
+    assert!(
+        process_alive(reviewer_pid),
+        "the reviewer bridge is running before its turn"
+    );
+    // The production launch (`launch_reviewers`): the turn runs in a detached task.
+    let turn_started = std::time::Instant::now();
+    let turn = tokio::spawn(run_review_session(
+        Arc::clone(&orchestration),
+        Arc::clone(&orchestrator),
+        brain_options(),
+        reviewer,
+    ));
+    // In flight: the session attach (handshake, `session/new`, `set_mode`, `auth/status`)
+    // and the prompt dispatch take a few seconds on a real bridge; past that window a child
+    // still `Running` with a live bridge is a turn the model is working on.
+    let attach_window = std::time::Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let status = orchestration
+            .task_status(&reviewer_task_id)
+            .await
+            .expect("status");
+        assert!(
+            status == TaskStatus::Running,
+            "the reviewer turn is in flight at +{:?} (status {status:?}); the model answered before it could be cancelled",
+            turn_started.elapsed()
+        );
+        if turn_started.elapsed() >= attach_window && process_alive(reviewer_pid) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reviewer never entered its turn"
+        );
+    }
+    assert_eq!(
+        orchestration
+            .task_status(&reviewer_task_id)
+            .await
+            .expect("status"),
+        TaskStatus::Running,
+        "the reviewer turn is in flight"
+    );
+    assert!(
+        process_alive(reviewer_pid),
+        "the reviewer bridge is in flight"
+    );
+    let cancel_started = std::time::Instant::now();
+    turn.abort();
+    // The production cancel path (`abandon_reviewers` -> `stop_and_fail`): stop, confirm,
+    // then write the child's terminal outcome.
+    let verdict = orchestration
+        .stop_child_worker(&reviewer_task_id)
+        .await
+        .expect("stop");
+    eprintln!(
+        "stop verdict after {:?}: {verdict:?}",
+        cancel_started.elapsed()
+    );
+    assert_eq!(
+        verdict,
+        octog::contracts::orchestration::StopVerdict::Confirmed,
+        "the reviewer process tree is reclaimed"
+    );
+    let _ = turn.await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !process_alive(reviewer_pid),
+        "the reviewer bridge is gone after the confirmed stop"
+    );
+    // The second half of `stop_and_fail`: the child's terminal outcome is written only
+    // after the confirmed stop (`complete_child(.., failed)`); the production entry point
+    // (`abandon_reviewers`) is crate-private, so the row writes the same terminal outcome
+    // the brain's cancel path writes.
+    let _ = orchestration
+        .complete_child(&reviewer_task_id, None, true)
+        .await
+        .expect("terminal write");
+    let status = orchestration
+        .task_status(&reviewer_task_id)
+        .await
+        .expect("status");
+    assert!(
+        status.is_terminal(),
+        "the reviewer child is terminal after the cancel: {status:?}"
+    );
+    assert!(
+        bound_results_full_opt(&fx, &snapshot.snapshot_id)
+            .await
+            .is_none(),
+        "a cancelled review binds nothing"
+    );
+    eprintln!(
+        "R-03 PASS: reviewer={reviewer_task_id} status={status:?} snapshot={}",
+        snapshot.snapshot_id
+    );
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // Signal 0 probes existence without touching the process.
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        panic!("R-03 is recorded on WSL (process-group kill); Windows has no start-time source")
+    }
+}
