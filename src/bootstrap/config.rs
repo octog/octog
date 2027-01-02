@@ -111,6 +111,107 @@ struct SettingsFile {
     evolution: Option<EvolutionFile>,
     #[serde(default)]
     agent_defaults: Option<AgentDefaultsFile>,
+    #[serde(default)]
+    mcp: Option<McpFile>,
+}
+
+/// The `mcp` mapping: external stdio MCP servers octog may enumerate and proxy (RFC 0006 §2.5,
+/// octog/octog#173). A server is never mounted on a bridge; its tools are served through the
+/// brain relay and executed through the governed proxy.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpFile {
+    #[serde(default)]
+    servers: Vec<McpServerFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpServerFile {
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+/// Plain settings of one `mcp.servers` entry; the proxy adapter is built only by the
+/// composition root (octog/octog#173).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerSettings {
+    pub(crate) name: String,
+    pub(crate) command: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: BTreeMap<String, String>,
+}
+
+impl McpServerSettings {
+    /// Declared server name (validated: non-empty, not reserved, unique).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Declared executable.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// Declared arguments.
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// Declared environment entries (the process environment is otherwise cleared).
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+}
+
+/// Server names the relay or the normalizer reserve; an external server may not shadow them.
+const RESERVED_MCP_SERVER_NAMES: [&str; 3] = ["brain", "octog", "sys"];
+
+fn mcp_server_error(field: &'static str, reason: &'static str) -> ConfigError {
+    ConfigError::InvalidMcpServer { field, reason }
+}
+
+fn mcp_servers_from_settings(mcp: Option<McpFile>) -> Result<Vec<McpServerSettings>, ConfigError> {
+    let Some(mcp) = mcp else {
+        return Ok(Vec::new());
+    };
+    let mut settings: Vec<McpServerSettings> = Vec::with_capacity(mcp.servers.len());
+    for server in mcp.servers {
+        if server.name.trim().is_empty() {
+            return Err(mcp_server_error("mcp.servers.name", "must not be empty"));
+        }
+        if server.command.trim().is_empty() {
+            return Err(mcp_server_error("mcp.servers.command", "must not be empty"));
+        }
+        if RESERVED_MCP_SERVER_NAMES.contains(&server.name.as_str()) {
+            return Err(mcp_server_error("mcp.servers.name", "reserved server name"));
+        }
+        if settings
+            .iter()
+            .any(|existing: &McpServerSettings| existing.name == server.name)
+        {
+            return Err(mcp_server_error(
+                "mcp.servers.name",
+                "duplicate server name",
+            ));
+        }
+        settings.push(McpServerSettings {
+            name: server.name,
+            command: server.command,
+            args: server.args,
+            env: server.env,
+        });
+    }
+    Ok(settings)
+}
+
+/// Parses the strict `mcp.servers` sequence (octog/octog#173 D2).
+pub(super) fn mcp_servers_from_yaml(input: &str) -> Result<Vec<McpServerSettings>, ConfigError> {
+    mcp_servers_from_settings(parse_settings(input)?.mcp)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -861,6 +962,7 @@ pub struct Config {
     agent_dir: Option<PathBuf>,
     standing_authorization: Option<ValidatedStandingAuthorization>,
     child_provider_bindings: Vec<ChildProviderBinding>,
+    mcp_servers: Vec<McpServerSettings>,
 }
 
 /// Plain settings of one `signal_sources` sequence entry; concrete adapters are built only by the
@@ -1013,6 +1115,7 @@ impl Config {
             agent_dir: None,
             standing_authorization: None,
             child_provider_bindings: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -1049,6 +1152,7 @@ impl Config {
         self.standing_authorization =
             standing_authorization_from_settings(parse_settings(input)?.agent_defaults)?;
         self.child_provider_bindings = child_provider_bindings_from_yaml(input, host_variable)?;
+        self.mcp_servers = mcp_servers_from_yaml(input)?;
         self.signal_sources = signal_sources_from_yaml(input)?;
         self.notification_policy = notification_policy_from_yaml(input)?;
         self.resolve_evolution_paths()?;
@@ -1137,6 +1241,7 @@ impl Config {
         let signal_sources = loaded.signal_sources;
         let notification_policy = loaded.notification_policy;
         let child_provider_bindings = loaded.child_provider_bindings;
+        let mcp_servers = loaded.mcp_servers;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
         let task = std::env::var(ENV_ENGINE_TASK).ok();
         let fallback_chat = std::env::var(ENV_ENGINE_FALLBACK_CHAT).ok();
@@ -1213,6 +1318,7 @@ impl Config {
             agent_dir,
             standing_authorization,
             child_provider_bindings,
+            mcp_servers,
         };
         config.resolve_evolution_paths()?;
         Ok(config)
@@ -1249,6 +1355,17 @@ impl Config {
     /// provider credential, exactly as before.
     pub fn child_provider_bindings(&self) -> &[ChildProviderBinding] {
         &self.child_provider_bindings
+    }
+
+    /// The declared external MCP servers (octog/octog#173), in file order.
+    pub fn mcp_servers(&self) -> &[McpServerSettings] {
+        &self.mcp_servers
+    }
+
+    /// Replaces the declared external MCP servers from the strict YAML surface.
+    pub fn with_mcp_servers_yaml(mut self, input: &str) -> Result<Self, ConfigError> {
+        self.mcp_servers = mcp_servers_from_yaml(input)?;
+        Ok(self)
     }
 
     /// Declares child provider bindings from the strict settings document, resolving every
@@ -1623,6 +1740,7 @@ struct LoadedSettingsFile {
     agent_dir: Option<PathBuf>,
     standing_authorization: Option<ValidatedStandingAuthorization>,
     child_provider_bindings: Vec<ChildProviderBinding>,
+    mcp_servers: Vec<McpServerSettings>,
 }
 
 /// Resolves a host variable for the production settings loader.
@@ -1640,6 +1758,7 @@ fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, Config
             agent_dir: None,
             standing_authorization: None,
             child_provider_bindings: Vec::new(),
+            mcp_servers: Vec::new(),
         });
     };
     let bytes = std::fs::read(path).map_err(|_| ConfigError::InvalidSignalSourceFile {
@@ -1663,6 +1782,7 @@ fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, Config
     let child_provider_bindings =
         child_provider_bindings_from_settings(settings.agent_defaults, host_variable)?;
     let notification_policy = notification_policy_settings(settings.notification_policy)?;
+    let mcp_servers = mcp_servers_from_settings(settings.mcp)?;
     Ok(LoadedSettingsFile {
         signal_sources: sources,
         notification_policy,
@@ -1671,6 +1791,7 @@ fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, Config
         agent_dir,
         standing_authorization,
         child_provider_bindings,
+        mcp_servers,
     })
 }
 
@@ -1918,6 +2039,14 @@ pub enum ConfigError {
         /// Non-sensitive failure category.
         reason: &'static str,
     },
+    /// An `mcp.servers` entry is invalid and must stop startup before any process starts.
+    #[error("invalid mcp server configuration: {field}: {reason}")]
+    InvalidMcpServer {
+        /// Field or table defect.
+        field: &'static str,
+        /// Non-sensitive validation reason.
+        reason: &'static str,
+    },
     /// The `agent_defaults` mapping violates RFC 0006 §2.6 item 3 and must stop startup.
     #[error("invalid agent defaults configuration: {field}: {reason}")]
     InvalidAgentDefaults {
@@ -2029,6 +2158,77 @@ fn apply_llm_defaults(
 #[cfg(test)]
 mod yaml_config_tests {
     use super::*;
+
+    const MCP_YAML: &str = "mcp:\n  servers:\n    - name: docs\n      command: node\n      args:\n        - docs.mjs\n      env:\n        DOCS_ROOT: /docs\n    - name: lint\n      command: lint-mcp\n";
+
+    /// T8-01 (octog/octog#173): `mcp.servers` parses into plain settings in file order;
+    /// the default is empty; TOML notation and unknown fields are refused.
+    #[test]
+    fn parses_mcp_servers_and_defaults_to_empty() {
+        let servers = mcp_servers_from_yaml(MCP_YAML).expect("servers");
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].name(), "docs");
+        assert_eq!(servers[0].command(), "node");
+        assert_eq!(servers[0].args(), ["docs.mjs"]);
+        assert_eq!(servers[0].env()["DOCS_ROOT"], "/docs");
+        assert_eq!(servers[1].args(), Vec::<String>::new());
+        assert!(mcp_servers_from_yaml("").expect("empty").is_empty());
+        assert!(
+            mcp_servers_from_yaml("mcp:\n  servers: []\n")
+                .expect("empty list")
+                .is_empty()
+        );
+        for invalid in [
+            "[[mcp.servers]]\nname = \"docs\"\ncommand = \"node\"\n",
+            "mcp:\n  servers:\n    - name: docs\n      command: node\n      unexpected: true\n",
+            "mcp:\n  unknown: true\n",
+        ] {
+            assert!(mcp_servers_from_yaml(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    /// T8-01: empty names / commands, reserved names and duplicates are refused at parse time,
+    /// before any process starts.
+    #[test]
+    fn refuses_empty_reserved_and_duplicate_mcp_servers() {
+        for (yaml, field) in [
+            (
+                "mcp:\n  servers:\n    - name: \"\"\n      command: node\n",
+                "mcp.servers.name",
+            ),
+            (
+                "mcp:\n  servers:\n    - name: docs\n      command: \"   \"\n",
+                "mcp.servers.command",
+            ),
+            (
+                "mcp:\n  servers:\n    - name: brain\n      command: node\n",
+                "mcp.servers.name",
+            ),
+            (
+                "mcp:\n  servers:\n    - name: octog\n      command: node\n",
+                "mcp.servers.name",
+            ),
+            (
+                "mcp:\n  servers:\n    - name: sys\n      command: node\n",
+                "mcp.servers.name",
+            ),
+        ] {
+            match mcp_servers_from_yaml(yaml) {
+                Err(ConfigError::InvalidMcpServer { field: actual, .. }) => {
+                    assert_eq!(actual, field)
+                }
+                other => panic!("expected InvalidMcpServer for {yaml:?}, got {other:?}"),
+            }
+        }
+        let duplicate = "mcp:\n  servers:\n    - name: docs\n      command: a\n    - name: docs\n      command: b\n";
+        assert!(matches!(
+            mcp_servers_from_yaml(duplicate),
+            Err(ConfigError::InvalidMcpServer {
+                field: "mcp.servers.name",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn parses_the_unified_yaml_surfaces() {

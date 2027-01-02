@@ -190,8 +190,27 @@ impl SessionOptions {
         }
         self.validate_brain_tool_mount()
             .map_err(AgentError::Permission)?;
-        self.validate_direct_mcp_mounts()
-            .map_err(AgentError::Permission)
+        self.refuse_direct_mounts().map_err(AgentError::Permission)
+    }
+
+    /// Phase 23-D mount policy (octog/octog#173 decision D3(c)): no external server qualifies
+    /// for a direct mount, so **every** `mcp_servers` entry — including
+    /// [`DirectMcpAccess::ReadOnlyLocal`] — is refused before any Session is created. The
+    /// read-only exception stays in the spec but is deferred until a proof mechanism exists;
+    /// `readOnlyHint` and other server annotations are self-reported and prove nothing.
+    /// [`Self::validate_direct_mcp_mounts`] keeps the library-level class semantics.
+    pub fn refuse_direct_mounts(&self) -> Result<(), PermissionError> {
+        self.validate_direct_mcp_mounts()?;
+        if let Some(server) = self.mcp_servers.first() {
+            return Err(PermissionError::Denied {
+                tool: format!("mcp__{}__*", server.name),
+                reason: format!(
+                    "direct mount of MCP server `{}` is refused in Phase 23-D: read-only direct mounting is deferred until a proof mechanism exists (octog/octog#173)",
+                    server.name
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Admits the brain tool mount only on a brain session, with a valid MCP identifier and a
@@ -1721,4 +1740,55 @@ pub trait RuntimeMonitoring: Send + Sync {
 pub trait ServiceHealth: Send + Sync {
     /// Returns readiness of the assembled runtime.
     async fn ready(&self) -> Result<(), StorageError>;
+}
+
+#[cfg(test)]
+mod direct_mount_gate_tests {
+    use super::*;
+
+    fn options(access: DirectMcpAccess) -> SessionOptions {
+        SessionOptions {
+            mcp_servers: vec![DirectMcpServer {
+                name: "docs".to_string(),
+                command: "node".to_string(),
+                args: vec!["docs.mjs".to_string()],
+                access,
+            }],
+            ..SessionOptions::default()
+        }
+    }
+
+    fn refusal(options: &SessionOptions) -> String {
+        match options.validate() {
+            Err(AgentError::Permission(PermissionError::Denied { reason, .. })) => reason,
+            other => panic!("expected a permission denial, got {other:?}"),
+        }
+    }
+
+    /// T8-11 / T8-12 / T8-13 (octog/octog#173 D3(c)): the production session boundary
+    /// refuses a direct mount of every class, including `ReadOnlyLocal`, before any Session
+    /// is created; the library class check keeps admitting the read-only declaration.
+    #[test]
+    fn session_validation_refuses_every_direct_mount_class() {
+        assert!(
+            refusal(&options(DirectMcpAccess::SideEffecting))
+                .contains("only statically proven read-only local servers")
+        );
+        assert!(
+            refusal(&options(DirectMcpAccess::Unproven))
+                .contains("only statically proven read-only local servers")
+        );
+        let read_only_reason = refusal(&options(DirectMcpAccess::ReadOnlyLocal));
+        assert!(
+            read_only_reason.contains("read-only direct mounting is deferred")
+                && read_only_reason.contains("octog/octog#173"),
+            "{read_only_reason}"
+        );
+        assert!(
+            options(DirectMcpAccess::ReadOnlyLocal)
+                .validate_direct_mcp_mounts()
+                .is_ok()
+        );
+        assert!(SessionOptions::default().validate().is_ok());
+    }
 }

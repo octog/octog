@@ -373,6 +373,9 @@ mod tests {
     fn run_requests_only_encode_admitted_modes_and_isolate_settings() {
         use super::super::preset::{CLAUDE_CODE, CODEX};
         let mut options = options();
+        // Mode ids do not depend on mounts, and Phase 23-D refuses every direct mount at
+        // `validate()` (octog/octog#173 D3(c)); the mount is pinned by the m01 row above.
+        options.mcp_servers.clear();
         for (mode, expected) in [
             (PermissionMode::Default, "default"),
             (PermissionMode::ReadOnly, "read-only"),
@@ -538,7 +541,10 @@ mod tests {
             args: vec!["mcp".to_string(), "serve".to_string()],
         });
         mounted
-            .validate()
+            // Phase 23-D refuses every direct mount at `validate()` (octog/octog#173 D3(c));
+            // this row pins the serialization order only, so the brain-mount half is
+            // validated on its own.
+            .validate_brain_tool_mount()
             .expect("brain mount is admitted on a brain session");
         let request = new_session_request(&mounted, &capabilities(None));
         let json = serde_json::to_value(&request).expect("serialize");

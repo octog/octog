@@ -1494,6 +1494,24 @@ fn handle_notification(state: &DriverState, update: &SessionUpdate) {
     }
 }
 
+/// Whether `tool` is a brain-tool relay call for the mount named `mount`.
+///
+/// Two bridge-visible shapes are admitted (octog/octog#173 T8-04, decision B): the raw relay
+/// tool name (`sys_session_send`, `mcp__ext__alpha`) and the bridge-namespaced form a codex
+/// bridge exposes (`mcp__<mount>__<tool>`). A raw `mcp__<other>__<tool>` is admitted by shape
+/// only: the brain has no MCP server besides the relay (D3(c)), and the relay refuses an
+/// unlisted name as `UNKNOWN_TOOL`. Native tool names never match.
+fn relay_tool_name(mount: &str, tool: &str) -> bool {
+    if let Some(namespaced) = tool
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .filter(|(server, _)| *server == mount)
+    {
+        return !namespaced.1.is_empty();
+    }
+    tool.starts_with("sys_") || tool.starts_with("mcp__")
+}
+
 /// Records a name for later permission requests, keeping the map bounded.
 fn remember_name(
     names: &Mutex<HashMap<String, NormalizedTool>>,
@@ -1635,7 +1653,17 @@ async fn handle_permission_request(
         );
         return reject_response(&request);
     }
-    let handler: &dyn PermissionHandler = if brain {
+    // A brain bridge exposes the brain-tool relay as one MCP server, so a relay call reaches
+    // this point under the relay's bridge-visible namespace (`mcp__<mount name>__<tool>` on
+    // the codex bridge, the raw relay name on the claude bridge). Admitting that ACP request
+    // releases nothing: the call then enters the relay, and the relay's governed executor is
+    // the sole authority (octog/octog#107 v1.2 §3). Any other brain request - a native bridge
+    // tool - stays denied (octog/octog#173 T8-05 / T8-10 real-bridge rows).
+    let relay_request = brain
+        && state.options.brain_tools.as_ref().is_some_and(|mount| {
+            relay_tool_name(&mount.name, &decision_request.normalized_tool_name)
+        });
+    let handler: &dyn PermissionHandler = if brain && !relay_request {
         &DenyAllTools
     } else {
         state.permission.as_ref()
@@ -2563,6 +2591,126 @@ mod tests {
             answer("yes".into())
         );
         assert!(audit.lock().unwrap().is_empty());
+    }
+
+    /// Decision B of the #173 cross-debate (2027-01-02, GPT + Kimi): a brain bridge's ACP
+    /// permission request is admitted **only** when it names a tool in the brain-tool relay's
+    /// namespace (raw relay name or the bridge-namespaced `mcp__<mount>__<tool>`). That
+    /// admission releases nothing - the call enters the relay, whose governed executor is the
+    /// sole authority. Native tools and nameless requests stay denied (`UnverifiableTool`),
+    /// because a remembered announcement cannot prove what the bridge asks to execute.
+    #[tokio::test]
+    async fn brain_admits_named_relay_tool_requests_and_keeps_the_rest_denied() {
+        use crate::contracts::ports::PermissionMode;
+        struct Allow(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait]
+        impl PermissionHandler for Allow {
+            async fn decide(
+                &self,
+                _: &PermissionRequest,
+            ) -> Result<PermissionDecision, crate::contracts::errors::PermissionError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(PermissionDecision::AllowOnce)
+            }
+        }
+        let refusals = Arc::new(Refusals::default());
+        let handler_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = DriverState {
+            engine_id: preset::CLAUDE_CODE.engine_id,
+            config: AcpEngineConfig::new("unused", "."),
+            workdir: ".".into(),
+            track: Track::Chat,
+            options: SessionOptions {
+                role: SessionRole::Brain,
+                permission_mode: PermissionMode::Default,
+                brain_tools: Some(crate::adapters::mcp::sys_tools::relay_mount(
+                    std::path::Path::new("unbound"),
+                    std::path::Path::new("/unbound"),
+                )),
+                ..SessionOptions::default()
+            },
+            session_id: Arc::new(Mutex::new(Some("session-1".into()))),
+            events: Arc::new(Mutex::new(None)),
+            lost_tool_event: AtomicBool::new(false),
+            text: Arc::new(Mutex::new(String::new())),
+            names: Arc::new(Mutex::new(HashMap::new())),
+            permission: Arc::new(Allow(handler_calls.clone())),
+            brain_mount: None,
+            mounted_brain: Arc::new(Mutex::new(None)),
+            launch_options: Mutex::new(None),
+            turn_scope: None,
+            handshake_only: false,
+            audit: DenialAudit {
+                ledger: Some(refusals.clone()),
+                observer: None,
+            },
+        };
+        let call = |name: Option<&str>| {
+            request(
+                name,
+                vec![
+                    option("yes", PermissionOptionKind::AllowOnce),
+                    option("no", PermissionOptionKind::RejectOnce),
+                ],
+            )
+        };
+        let answer = |id| serde_json::to_value(allow_response(id)).unwrap();
+
+        // Raw relay names (claude bridge) and the bridge-namespaced form (codex bridge).
+        for name in [
+            "sys_session_send",
+            "mcp__ext__alpha",
+            "mcp__octog_brain_tools__sys_session_send",
+            "mcp__octog_brain_tools__mcp__ext__alpha",
+        ] {
+            let response = handle_permission_request(&state, call(Some(name))).await;
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                answer("yes".into()),
+                "{name}"
+            );
+        }
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 4);
+        assert!(refusals.0.lock().unwrap().is_empty());
+
+        // A native tool and a nameless relay call stay denied without consulting the policy
+        // handler. (An `mcp__<other>__<tool>` shape is admitted by shape only: D3(c) leaves
+        // the brain no other MCP server, and the relay refuses it as `UNKNOWN_TOOL`.)
+        for name in ["Write", "Bash", "unknown_tool"] {
+            let response = handle_permission_request(&state, call(Some(name))).await;
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                answer("no".into()),
+                "{name}"
+            );
+        }
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 4);
+        state.names.lock().unwrap().insert(
+            "call-1".into(),
+            crate::kernel::tool_name::NormalizedTool {
+                name: "mcp__ext__alpha".into(),
+                mcp_server: None,
+            },
+        );
+        let mut nameless = call(None);
+        nameless.tool_call.tool_call_id = "call-1".into();
+        let response = handle_permission_request(&state, nameless).await;
+        assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 4);
+        let exits: Vec<_> = refusals
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| row.exit)
+            .collect();
+        assert_eq!(exits.len(), 4);
+        assert!(
+            exits[..3]
+                .iter()
+                .all(|exit| *exit == DenialExit::DeniedByPep)
+        );
+        assert_eq!(exits[3], DenialExit::UnverifiableTool);
     }
 
     #[tokio::test]

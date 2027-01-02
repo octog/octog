@@ -136,6 +136,44 @@ agent_defaults:
   #156 之前的行为，不是启动错误。
 - **授权独立**：提供方可解析不等于授予派发授权。派发子会话仍需要 `purpose: implement` 的常设授权。
 
+### `mcp.servers`
+
+`mcp.servers` 声明 brain 可以调用的外部 stdio MCP 服务器（D-T8，
+[octog/octog#173](https://github.com/octog/octog/issues/173)；RFC 0006 §2.5）。列表默认为空，现有部署不受影响。
+拉起一个可执行文件属于部署信任决策，因此该配置只存在于设置文件，永远不会出现在 agent 声明中。
+
+```yaml
+mcp:
+  servers:
+    - name: docs
+      command: node
+      args:
+        - /opt/docs-mcp/server.mjs
+      env:
+        DOCS_ROOT: /srv/docs
+```
+
+| 字段 | 语义 |
+| --- | --- |
+| `name` | 必填、唯一、合法的 MCP 标识符；`brain`、`octog`、`sys` 为保留名 |
+| `command` | 必填可执行文件；由宿主按工具调用同样的方式解析 |
+| `args` | 可选参数列表 |
+| `env` | 可选显式环境变量；其余变量一律清空，仅保留宿主允许列表 |
+
+- **发现（D1）**：组装时 octog 对每个服务器枚举一次（`initialize` + `tools/list`，在时间、分页数、
+  工具数、schema 大小和描述大小上都有界），校验每个工具名与 schema，并在进程生命周期内冻结目录。
+  brain relay 的 `tools/list` 随后提供六个 `sys_*` 工具加上 `mcp__<server>__<tool>` 条目；两个固定版本的
+  bridge 均按需惰性发现。无法枚举的服务器（不可达、停滞、超限、格式错误）会让启动以指明该服务器的
+  配置错误失败；不会在后台重试。
+- **执行**：每次 `mcp__*` 调用仍然经过唯一的受治理边界（授权 → `Executing` → 上游 → 终态回写）。
+  上游服务器按调用拉起，使用与枚举相同的清空环境，调用结束后停止。
+- **直接挂载已关闭（D3）**：Phase 23-D 中没有任何外部服务器有资格直接挂载。任何
+  `SessionOptions.mcp_servers` 条目（包括 `ReadOnlyLocal`）都会在 `session/new` 之前被拒绝，原因指明
+  该延后决定；`readOnlyHint` 等服务器注解只是自述，不能证明任何事。只读直接挂载在有证明机制之前
+  保持延后。
+- **不可信文本**：上游的名称、描述和 schema 都是不可信输入。描述只作为工具描述传给 brain，绝不会当作
+  指令执行；schema 原样提供，仅由上游服务器解释。
+- **无动态刷新**：目录按进程冻结；不处理 `tools/list_changed`。
 ## Supervisor 配置
 
 `run` 和 `anchor` 共用同一份配置文件。生产示例与逐字段说明见

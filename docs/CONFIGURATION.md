@@ -155,6 +155,49 @@ Each value is the **name** of a host environment variable, never the key or the 
 - **Authorization is separate**: a resolvable provider does not grant dispatch authorization. A standing
   authorization with `purpose: implement` is still required for child dispatch.
 
+### `mcp.servers`
+
+`mcp.servers` declares the external stdio MCP servers a brain may call (D-T8,
+[octog/octog#173](https://github.com/octog/octog/issues/173); RFC 0006 §2.5). The list is empty by
+default; nothing changes for an existing deployment. Spawning an executable is a deployment-trust
+decision, which is why this lives in the settings file and never in an agent declaration.
+
+```yaml
+mcp:
+  servers:
+    - name: docs
+      command: node
+      args:
+        - /opt/docs-mcp/server.mjs
+      env:
+        DOCS_ROOT: /srv/docs
+```
+
+| Field | Semantics |
+| --- | --- |
+| `name` | Required, unique, valid MCP identifier; `brain`, `octog` and `sys` are reserved |
+| `command` | Required executable; resolved by the host exactly as for a tool call |
+| `args` | Optional argument list |
+| `env` | Optional explicit environment entries; everything else is cleared except the host allowlist |
+
+- **Discovery (D1)**: at composition octog enumerates each server once (`initialize` + `tools/list`,
+  bounded in time, pages, tool count, schema size and description size), validates every tool name
+  and schema, and freezes the catalog for the process lifetime. The brain relay's `tools/list` then
+  serves the six `sys_*` tools plus `mcp__<server>__<tool>` entries; both pinned bridges discover them
+  lazily. A server that cannot be enumerated (unreachable, stalled, oversized, malformed) fails startup
+  with a configuration error naming the server; nothing is retried in the background.
+- **Execution**: every `mcp__*` call still goes through the one governed boundary (authorization →
+  `Executing` → upstream → terminal write-back). The upstream server is spawned per call with the
+  same cleared environment as the enumeration and is stopped afterwards.
+- **Direct mounts are closed (D3)**: no external server qualifies for a direct mount in Phase 23-D.
+  Every `SessionOptions.mcp_servers` entry, including a `ReadOnlyLocal` one, is refused before
+  `session/new` with a reason naming the deferral; server annotations such as `readOnlyHint` are
+  self-reported and prove nothing. Read-only direct mounting stays deferred until a proof mechanism
+  exists.
+- **Untrusted text**: upstream names, descriptions and schemas are untrusted input. Descriptions are
+  passed to the brain only as tool descriptions, never executed as instructions; schemas are served
+  verbatim and interpreted only by the upstream server.
+- **No dynamic refresh**: the catalog is frozen per process; `tools/list_changed` is not handled.
 ## Supervisor configuration
 
 `run` and `anchor` share the same configuration file. See [DEPLOYMENT.md](DEPLOYMENT.md) "Process
