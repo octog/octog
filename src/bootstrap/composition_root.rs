@@ -870,6 +870,8 @@ pub struct Composition {
     /// Phase 23-C review coordinator over immutable snapshots (C-13 / C-15); present only
     /// inside a build-time workspace checkout, which is where snapshots can be taken.
     review: Option<ReviewCoordinatorHandle>,
+    /// Whether `OrchestrationPorts::worktrees` was wired (Core preflight or `--repo`).
+    child_worktrees: bool,
     /// The production `SubTaskOrchestrator` behind the `sys_*` tools, so the `octog run`
     /// success path can bind its root Task through the same governed component.
     subtask_orchestrator: Option<SubTaskOrchestratorHandle>,
@@ -1273,6 +1275,12 @@ impl Composition {
     > {
         self.subtask_orchestrator.as_ref().map(|handle| &handle.0)
     }
+
+    /// Whether a `ChildWorktrees` allocator was wired into the orchestrator: the Core
+    /// preflight (`[evolution]`) or `octog run --repo` supplied a checkout (octog/octog#186).
+    pub fn has_child_worktrees(&self) -> bool {
+        self.child_worktrees
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -1318,6 +1326,7 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         tool_permission: None,
         tool_executor: None,
         review: None,
+        child_worktrees: false,
         subtask_orchestrator: None,
         brain_mount: None,
     }
@@ -1353,7 +1362,8 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None, None, None, None, None).await
+    build_persistent_with_registry(config, None, governance, None, None, None, None, None, None)
+        .await
 }
 
 /// Supplies a trusted per-request authorization and evidence policy for operation review only.
@@ -1365,8 +1375,18 @@ pub async fn build_persistent_with_review_host(
     governance: ToolGovernance,
     host: Arc<dyn ReviewHost>,
 ) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
-    build_persistent_with_registry(config, None, governance, None, Some(host), None, None, None)
-        .await
+    build_persistent_with_registry(
+        config,
+        None,
+        governance,
+        None,
+        Some(host),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -1388,6 +1408,7 @@ pub async fn build_persistent_with_core_source(
         None,
         ToolGovernance::default(),
         core_source_override,
+        None,
         None,
         None,
         None,
@@ -1418,12 +1439,16 @@ pub async fn build_persistent_for_run(
 
 /// [`build_persistent_for_run`] with the operator's release of one same-vendor review
 /// result (octog/octog#165 D4). `None` releases nothing: a same-vendor review is refused.
+/// `run_repo` is the validated `--repo` input (octog/octog#186): when given, children get a
+/// worktree under `<data_dir>/worktrees` and `sys_request_review` has a snapshot backend;
+/// `None` composes exactly the pre-#186 run path (this is [`build_persistent_for_run_with_release`]).
 #[allow(clippy::too_many_arguments)]
-pub async fn build_persistent_for_run_with_release(
+pub async fn build_persistent_for_run_with_repo(
     config: &Config,
     harnesses: crate::runtime::orchestration::Harnesses,
     launcher: Option<Arc<dyn WorkerLauncher>>,
     release: Option<crate::runtime::review::VendorRelease>,
+    run_repo: Option<&RunRepo>,
 ) -> Result<
     (
         Composition,
@@ -1451,8 +1476,25 @@ pub async fn build_persistent_for_run_with_release(
         Some(harnesses),
         launcher,
         release,
+        run_repo,
     )
     .await
+}
+
+/// [`build_persistent_for_run_with_repo`] without a `--repo` input: the pre-#186 composition.
+pub async fn build_persistent_for_run_with_release(
+    config: &Config,
+    harnesses: crate::runtime::orchestration::Harnesses,
+    launcher: Option<Arc<dyn WorkerLauncher>>,
+    release: Option<crate::runtime::review::VendorRelease>,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    build_persistent_for_run_with_repo(config, harnesses, launcher, release, None).await
 }
 
 /// Outcome of one `octog run` success path.
@@ -1967,6 +2009,14 @@ struct CoreInputs {
     worktree_root: PathBuf,
 }
 
+/// The repository a child worktree branches from and the root its worktrees live under.
+/// Produced by the Core preflight (`[evolution]`) or by `octog run --repo` (octog/octog#186);
+/// the evolution Core pipeline reads only [`CoreInputs`].
+struct RepoInputs {
+    source: PathBuf,
+    worktree_root: PathBuf,
+}
+
 /// Validates the Core configuration and source checkout before anything persistent happens.
 ///
 /// Enforcement point: an invalid policy, a missing checkout or a checkout whose `.git` is
@@ -2092,6 +2142,65 @@ fn record_value(output: &str) -> &str {
     }
 }
 
+/// The `octog run --repo <path>` input, validated before preflight (octog/octog#186 T12-05).
+///
+/// Unlike the `[evolution]` preflight, a linked worktree is accepted (F10): the run path has
+/// no main-checkout constraint, and `HEAD` of whatever octog was pointed at is what children
+/// branch from. Only the canonical checkout path is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRepo {
+    source: PathBuf,
+}
+
+impl RunRepo {
+    /// The canonical repository path children branch from.
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+}
+
+/// Validates `--repo <path>`: the path must resolve, contain a `.git` file or directory,
+/// and Git must resolve a `HEAD` inside it. Runs with the adapter's isolated Git command; the
+/// error text names neither the absolute path nor Git's stderr.
+pub fn validate_run_repo(path: &Path) -> Result<RunRepo, String> {
+    validate_run_repo_with(path, crate::adapters::worktree::git::git_output_classified)
+}
+
+fn validate_run_repo_with(
+    path: &Path,
+    git_query: fn(
+        &Path,
+        &[&str],
+    ) -> Result<String, crate::adapters::worktree::git::GitCommandError>,
+) -> Result<RunRepo, String> {
+    let source = std::fs::canonicalize(path)
+        .map_err(|_| "the path does not exist or cannot be resolved".to_string())?;
+    let git_path = source.join(".git");
+    if !git_path.is_file() && !git_path.is_dir() {
+        return Err("not a Git repository (.git is missing)".to_string());
+    }
+    match git_query(&source, &["rev-parse", "HEAD"]) {
+        Ok(_) => Ok(RunRepo { source }),
+        Err(crate::adapters::worktree::git::GitCommandError::NotRunnable(_)) => {
+            Err("git cannot be run; Git must be installed and executable".to_string())
+        }
+        Err(crate::adapters::worktree::git::GitCommandError::Exited { .. }) => {
+            Err("git does not resolve a HEAD in this repository".to_string())
+        }
+    }
+}
+
+/// The run-path worktree root: `<data_dir>/worktrees` (octog/octog#186, operator-owned).
+fn run_worktree_root(config: &Config) -> Result<PathBuf, StorageError> {
+    std::env::current_dir()
+        .map(|cwd| cwd.join(config.data_dir()).join("worktrees"))
+        .map_err(|_| StorageError::PreconditionFailed {
+            reason: "--repo cannot resolve the data directory: the working directory is not \
+                     available"
+                .to_string(),
+        })
+}
+
 /// Classifies one failed `rev-parse`: Git that cannot run is an environment failure (exit code
 /// 1); Git that ran and rejected the directory says the configured source is not a checkout
 /// (exit code 2).
@@ -2162,6 +2271,7 @@ async fn build_persistent_with_registry(
     run_admission: Option<crate::runtime::orchestration::Harnesses>,
     launcher: Option<Arc<dyn WorkerLauncher>>,
     vendor_release: Option<crate::runtime::review::VendorRelease>,
+    run_repo: Option<&RunRepo>,
 ) -> Result<
     (
         Composition,
@@ -2202,6 +2312,23 @@ async fn build_persistent_with_registry(
     // must fail startup before migration or reconciliation changes any persisted Task or
     // approval (reconciliation prunes approvals of Tasks it suspends).
     let core_inputs = preflight_core(config, core_source_override)?;
+    // `octog run --repo <path>` (octog/octog#186): a second, independent source of child
+    // worktrees and review snapshots. It never runs the Core preflight and needs no
+    // `[evolution]`; it must resolve before the ledger is opened, like the Core preflight.
+    let run_inputs = match run_repo {
+        Some(repo) => Some(RepoInputs {
+            source: repo.source().to_path_buf(),
+            worktree_root: run_worktree_root(config)?,
+        }),
+        None => None,
+    };
+    let repo_inputs = core_inputs
+        .as_ref()
+        .map(|inputs| RepoInputs {
+            source: inputs.source.clone(),
+            worktree_root: inputs.worktree_root.clone(),
+        })
+        .or(run_inputs);
     let bindings = governance.resolve_verifiers()?;
     let directory = config
         .agent_dir()
@@ -2248,7 +2375,7 @@ async fn build_persistent_with_registry(
     let mut orchestration = build_orchestration(
         config,
         &pool,
-        core_inputs.as_ref(),
+        repo_inputs.as_ref(),
         directory,
         launch.clone(),
         launcher,
@@ -2600,7 +2727,8 @@ async fn build_persistent_with_registry(
     composition.tool_executor = Some(ToolExecutorHandle(governed_executor));
     composition.subtask_orchestrator = Some(SubTaskOrchestratorHandle(orchestration));
     composition.brain_mount = Some(brain_mount);
-    if let Some(inputs) = core_inputs.as_ref() {
+    composition.child_worktrees = repo_inputs.is_some();
+    if let Some(inputs) = repo_inputs.as_ref() {
         composition.review = Some(ReviewCoordinatorHandle(Arc::new(ReviewCoordinator::new(
             Arc::new(GitReviewSnapshots::new(
                 inputs.source.clone(),
@@ -2648,7 +2776,7 @@ fn agent_wait_timeouts(seconds: Option<u64>) -> Result<AgentWaitTimeouts, Storag
 fn build_orchestration(
     config: &Config,
     pool: &crate::adapters::storage::sqlite::Pool,
-    core_inputs: Option<&CoreInputs>,
+    repo_inputs: Option<&RepoInputs>,
     directory: Option<AgentDirectory>,
     launch: HarnessLaunch,
     launcher_override: Option<Arc<dyn WorkerLauncher>>,
@@ -2679,10 +2807,11 @@ fn build_orchestration(
                 LocalProcessProbe::boxed(),
             )),
             auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
-            // A child gets a worktree only when octog runs inside a build-time workspace:
-            // linked worktrees and a missing checkout are refused by the Core preflight, and
-            // without a source checkout no child can be given one.
-            worktrees: core_inputs.map(|inputs| {
+            // A child gets a worktree only when a source checkout is wired: the Core
+            // preflight (which refuses linked worktrees) or `octog run --repo` (which accepts
+            // them, F10). Without either no child can be given one, and an admitted
+            // `implement` dispatch is refused rather than run in `workdir = ""`.
+            worktrees: repo_inputs.map(|inputs| {
                 Arc::new(GitChildWorktrees::new(
                     GitWorktreeAdapter::new(inputs.source.clone(), inputs.worktree_root.clone()),
                     Arc::new(SqliteWorktreeRecordStore::new(pool.clone())),
@@ -2721,7 +2850,7 @@ fn build_orchestration(
     // Mechanised review (octog/octog#165): only inside a checkout, where a snapshot can be
     // taken. The release credential is scoped to the run by `bind_review_verdict`, which
     // compares its `run_id` with the root Task id of the tree.
-    if let Some(inputs) = core_inputs {
+    if let Some(inputs) = repo_inputs {
         orchestrator = orchestrator.with_review(crate::runtime::orchestration::ReviewPort {
             snapshots: Arc::new(GitReviewSnapshots::new(
                 inputs.source.clone(),
@@ -3489,6 +3618,7 @@ mod tests {
             &config,
             Some(registry),
             ToolGovernance::default(),
+            None,
             None,
             None,
             None,

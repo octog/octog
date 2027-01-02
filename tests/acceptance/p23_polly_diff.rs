@@ -649,9 +649,12 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
   test / lint / typecheck gates, or query GitHub yourself — gate runs and PR
   metadata belong in the implementer's task and come back in its result, and
   non-code authoring (docs / Markdown / text files, authoring a skill) is
-  delegated the same way when it needs a repository write. Never write or edit
-  source code or tests, run a deep code investigation for your own answer, or
-  merge a PR — those go to sub-agents."#,
+  delegated the same way when it needs a repository write. If an `implement`
+  dispatch is refused (the operator has not granted `implement`, or octog was
+  started without a target repository), report that to the human and stop the
+  run — never downgrade the request to another purpose and never retry it
+  unboundedly. Never write or edit source code or tests, run a deep code
+  investigation for your own answer, or merge a PR — those go to sub-agents."#,
             ),
             (
                 196,
@@ -1062,9 +1065,12 @@ fn conflicting_upstream_lines_are_rejected() {
 }
 
 // RFC 0006 §2.7.1: exactly one README "Changes against upstream" row records the tool-surface
-// adaptation, naming the three kept-but-ignored keys and the unmounted tools.
+// adaptation, naming the three kept-but-ignored keys and the unmounted tools. D-T12 (#186) adds
+// one further row for the refused-`implement` dispatch sentence; it is pinned separately below.
 const README_ROW: &str =
     "| Root prompt tool surface, top-level `async` / `cancellable` / `timers` | RFC 0006 §2.7.1: references to `sys_os_shell` / `sys_os_*`, `sys_terminal_launch`, `sys_timer_set` and direct brain-side shell actions (worktree management, `.polly/registry.json` writes, shell diff snapshots, shell gate runs, `gh` via shell) reworded to octog mechanisms (`sys_session_send` auto worktree for `implement`, `sys_request_review` auto snapshot); the three keys are kept because the root validator requires them, and annotated as ignored by octog at runtime |";
+const README_REFUSED_ROW: &str =
+    "| Root prompt, refused `implement` dispatch | D-T12 (#186): the brain reports a refused `implement` dispatch (no operator grant, or no `--repo`) to the human and stops; it never downgrades the purpose |";
 
 fn readme_rows(readme: &str) -> usize {
     readme
@@ -1083,12 +1089,26 @@ fn check_readme_row(readme: &str) {
         1,
         "README.md must record the §2.7.1 adaptation in exactly one table row"
     );
+    assert!(
+        readme.lines().any(|line| line == README_REFUSED_ROW),
+        "README.md must carry exactly this \"Changes against upstream\" row:\n{README_REFUSED_ROW}"
+    );
+    assert_eq!(
+        readme.lines().filter(|line| line.contains("D-T12")).count(),
+        1,
+        "README.md must record the refused-implement sentence in exactly one table row"
+    );
 }
 
 #[test]
 fn readme_records_the_tool_surface_adoption_once() {
     let readme = fs::read_to_string(Path::new(POLLY).join("README.md")).unwrap();
     check_readme_row(&readme);
+    assert_eq!(
+        readme.replace(README_REFUSED_ROW, "").contains("D-T12"),
+        false,
+        "the D-T12 row must be the only D-T12 mention"
+    );
     assert!(
         references_pin(&readme),
         "adding the §2.7.1 row must not disturb the pinned upstream link"

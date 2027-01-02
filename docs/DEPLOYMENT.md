@@ -48,6 +48,36 @@ expose an unprotected metrics endpoint directly to the public internet. Even whe
 snapshot is DLP-sanitized, metric names, labels, and runtime status can still leak system
 information.
 
+## `octog run`
+
+`octog run <agent-dir> <goal>` runs one governed brain session over an agent bundle (for
+example `examples/polly`). It accepts one optional flag:
+
+```powershell
+.\target\release\octog.exe run examples/polly "ship the fix" --repo D:\src\my-service
+```
+
+- `--repo <path>`: the Git repository whose `HEAD` child worktrees branch from. The path is
+  canonicalized and must be a Git repository that `git rev-parse HEAD` succeeds in; a linked
+  worktree is accepted (the run path has no main-checkout constraint) and its own `HEAD` is
+  what children branch from. Children are created under `<data_dir>/worktrees`. Without
+  `--repo` the run starts normally, but every brain-initiated `implement` dispatch is refused;
+  there is no silent fallback to the agent bundle's parent repository.
+- `agent_defaults.standing_authorization_purpose: implement` (settings file, declared together
+  with `standing_authorization_tools` and `standing_authorization_ttl_secs`): the operator grant
+  that admits brain-initiated `implement` dispatches. An `implement` grant is the widest
+  category, so it also covers every read-only purpose (`review`, `explore`, `search`); without
+  it an `implement` dispatch is refused even when `--repo` is given. Both conditions are
+  required: grant and `--repo`. A refusal is reported to the brain before any child Task, quota
+  charge, worktree or `Executing` row is created, and the brain is instructed to report it to
+  the human and stop.
+
+With both in place, the run path allocates a child worktree per `implement` dispatch from
+`--repo` at its `HEAD` (branch `octog/child/<component>`), runs the worker in it, and gives
+`sys_request_review{child_task_id}` a snapshot backend (snapshots are written under
+`<data_dir>/worktrees/reviews`, the same relative layout as the `[evolution]` Core pipeline).
+Evidence for this path is fake-ACP only; no real bridge has been verified.
+
 ## Main service routes (wired in Phases 18–20)
 
 The main service has only one assembly entry point, `bootstrap::build_persistent`; the status in the

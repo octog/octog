@@ -8,33 +8,60 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use super::composition_root::{
-    RunFailure, RunOutcome, RunReport, ValidationReport, build_persistent_for_run_with_release,
-    run_preflight, run_root, validate_agent_directory,
+    RunFailure, RunOutcome, RunRepo, RunReport, ValidationReport,
+    build_persistent_for_run_with_repo, run_preflight, run_root, validate_agent_directory,
+    validate_run_repo,
 };
 use super::{Config, ConfigError};
 
-const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal> [--release-vendor-review run:<vendor>:<snapshot_id>:<verdict_digest>]\n       octog mcp serve --bridge-dir <dir>";
+const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal> [--repo <path>] [--release-vendor-review run:<vendor>:<snapshot_id>:<verdict_digest>]\n       octog mcp serve --bridge-dir <dir>";
 const EXIT_USAGE: u8 = 2;
 
-/// Parses `--release-vendor-review <credential>` after the goal; any other trailing
-/// argument is a usage error. `Ok(None)` when the flag is absent.
-fn parse_release(
-    mut args: impl Iterator<Item = OsString>,
-) -> Result<Option<crate::runtime::review::VendorRelease>, String> {
-    let Some(flag) = args.next() else {
-        return Ok(None);
-    };
-    if flag != "--release-vendor-review" {
-        return Err("unknown trailing argument".to_string());
+/// The optional trailing flags of `octog run`: `--repo <path>` (octog/octog#186) and
+/// `--release-vendor-review <credential>`. Each may appear at most once, in either order,
+/// after `<dir> <goal>`; anything else is a usage error.
+#[derive(Debug, Default)]
+struct RunFlags {
+    repo: Option<PathBuf>,
+    release: Option<crate::runtime::review::VendorRelease>,
+}
+
+fn parse_run_flags(mut args: impl Iterator<Item = OsString>) -> Result<RunFlags, String> {
+    let mut flags = RunFlags::default();
+    let mut repo_seen = false;
+    let mut release_seen = false;
+    while let Some(flag) = args.next() {
+        let missing = match flag.to_str() {
+            Some("--repo") => {
+                if repo_seen {
+                    return Err("--repo given twice".to_string());
+                }
+                repo_seen = true;
+                let path = args
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
+                    })
+                    .ok_or_else(|| "--repo requires a path".to_string())?;
+                flags.repo = Some(PathBuf::from(path));
+                continue;
+            }
+            Some("--release-vendor-review") => {
+                if release_seen {
+                    return Err("--release-vendor-review given twice".to_string());
+                }
+                release_seen = true;
+                "missing credential"
+            }
+            _ => return Err("unknown trailing argument".to_string()),
+        };
+        let raw = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .ok_or_else(|| missing.to_string())?;
+        flags.release = Some(crate::runtime::review::parse_vendor_release(&raw)?);
     }
-    let raw = args
-        .next()
-        .and_then(|value| value.into_string().ok())
-        .ok_or_else(|| "missing credential".to_string())?;
-    if args.next().is_some() {
-        return Err("unknown trailing argument".to_string());
-    }
-    crate::runtime::review::parse_vendor_release(&raw).map(Some)
+    Ok(flags)
 }
 
 struct Validate {
@@ -87,6 +114,7 @@ where
         RunReport,
         Config,
         Option<crate::runtime::review::VendorRelease>,
+        Option<&RunRepo>,
     ) -> ExitCode,
 {
     let mut args = args.peekable();
@@ -96,7 +124,7 @@ where
     }
     if args.peek().is_some_and(|arg| arg == "run") {
         args.next();
-        let (Some(root), Some(goal), release) = (args.next(), args.next(), parse_release(args))
+        let (Some(root), Some(goal), Ok(flags)) = (args.next(), args.next(), parse_run_flags(args))
         else {
             eprintln!("{USAGE}");
             return ExitCode::from(EXIT_USAGE);
@@ -108,15 +136,17 @@ where
             eprintln!("{USAGE}");
             return ExitCode::from(EXIT_USAGE);
         }
-        // The release credential is validated before preflight: a malformed credential is a
-        // usage error and must not start a bridge probe (#165 T6-07).
-        let release = match release {
-            Ok(release) => release,
-            Err(reason) => {
-                eprintln!("Run refused: --release-vendor-review: {reason}");
+        // `--repo` is validated before configuration and preflight: an unusable repository is
+        // refused before any bridge process starts and before any Task is bound (#186 T12-05).
+        let repo = match flags.repo.as_deref().map(validate_run_repo) {
+            Some(Ok(repo)) => Some(repo),
+            Some(Err(reason)) => {
+                eprintln!("Run refused: --repo: {reason}");
                 return ExitCode::from(EXIT_USAGE);
             }
+            None => None,
         };
+        let release = flags.release;
         // Never pass a user goal into an unverified session.
         let root = PathBuf::from(root);
         // Configuration is loaded exactly once and before preflight: preflight starts the brain
@@ -151,7 +181,7 @@ where
                 Some(RunFailure::NoWorker) => eprintln!("Run refused: no selectable worker"),
                 None => {
                     let goal = goal.to_str().unwrap_or_default().trim().to_string();
-                    return admit(&root, &goal, report, config, release);
+                    return admit(&root, &goal, report, config, release, repo.as_ref());
                 }
             }
         } else {
@@ -222,6 +252,7 @@ fn run_admitted(
     report: RunReport,
     config: Config,
     release: Option<crate::runtime::review::VendorRelease>,
+    repo: Option<&RunRepo>,
 ) -> ExitCode {
     let (Some(harnesses), Some(brain)) = (report.harnesses, report.brain) else {
         eprintln!("Run refused: governed brain turn unavailable");
@@ -246,7 +277,7 @@ fn run_admitted(
     };
     let result = runtime.block_on(async move {
         let (composition, _publisher) =
-            build_persistent_for_run_with_release(&config, harnesses, None, release).await?;
+            build_persistent_for_run_with_repo(&config, harnesses, None, release, repo).await?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         run_root(&composition, brain, goal, cancellation).await
     });
@@ -342,13 +373,13 @@ mod tests {
     }
 
     #[test]
-    fn a_release_credential_must_be_the_last_argument() {
+    fn a_release_credential_may_appear_only_once() {
         let digest = "a".repeat(64);
         let credential = format!("run:openai:review-x:{digest}");
         let ok = ["--release-vendor-review", credential.as_str()]
             .into_iter()
             .map(OsString::from);
-        assert!(parse_release(ok).expect("parses").is_some());
+        assert!(parse_run_flags(ok).expect("parses").release.is_some());
 
         let trailing = [
             "--release-vendor-review",
@@ -359,8 +390,104 @@ mod tests {
         .into_iter()
         .map(OsString::from);
         assert_eq!(
-            parse_release(trailing).expect_err("a second flag is refused"),
+            parse_run_flags(trailing).expect_err("a second flag is refused"),
+            "--release-vendor-review given twice"
+        );
+    }
+
+    #[test]
+    fn repo_flag_is_parsed_after_the_goal_in_either_order() {
+        // T12-05: `--repo <path>` is a trailing flag exactly like the release credential.
+        let flags = parse_run_flags(["--repo", "/tmp/repo"].map(OsString::from).into_iter())
+            .expect("parses");
+        assert_eq!(
+            flags.repo.as_deref(),
+            Some(std::path::Path::new("/tmp/repo"))
+        );
+        assert!(flags.release.is_none());
+
+        let digest = "a".repeat(64);
+        let credential = format!("run:openai:review-x:{digest}");
+        let both = [
+            "--repo",
+            "/tmp/repo",
+            "--release-vendor-review",
+            &credential,
+        ]
+        .map(OsString::from)
+        .into_iter();
+        let flags = parse_run_flags(both).expect("both flags parse in this order");
+        assert!(flags.repo.is_some() && flags.release.is_some());
+
+        // `--repo` before the goal is a usage error: `<dir> <goal>` are positional.
+        let code = run_with(
+            ["run", "--repo", "/tmp/repo", "goal"]
+                .map(OsString::from)
+                .into_iter(),
+            || panic!("configuration must not load on a usage error"),
+            |_, _| panic!("preflight must not run on a usage error"),
+            |_, _, _, _, _, _| panic!("admission must not run on a usage error"),
+        );
+        assert_eq!(code, ExitCode::from(EXIT_USAGE));
+    }
+
+    #[test]
+    fn repo_flag_without_a_value_or_unknown_flags_are_usage_errors() {
+        assert_eq!(
+            parse_run_flags(["--repo"].map(OsString::from).into_iter()).expect_err("missing value"),
+            "--repo requires a path"
+        );
+        assert_eq!(
+            parse_run_flags(
+                ["--repo", "--release-vendor-review"]
+                    .map(OsString::from)
+                    .into_iter()
+            )
+            .expect_err("a flag is not a path"),
+            "--repo requires a path"
+        );
+        assert_eq!(
+            parse_run_flags(["--unknown"].map(OsString::from).into_iter())
+                .expect_err("unknown flag"),
             "unknown trailing argument"
+        );
+        assert_eq!(
+            parse_run_flags(
+                ["--repo", "a", "--repo", "b"]
+                    .map(OsString::from)
+                    .into_iter()
+            )
+            .expect_err("twice"),
+            "--repo given twice"
+        );
+    }
+
+    #[test]
+    fn an_unusable_repo_is_refused_before_configuration_and_preflight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let loads = Cell::new(0);
+        let code = run_with(
+            [
+                "run",
+                "agents",
+                "goal",
+                "--repo",
+                dir.path().to_str().unwrap(),
+            ]
+            .map(OsString::from)
+            .into_iter(),
+            || {
+                loads.set(loads.get() + 1);
+                Ok(Config::new("unused"))
+            },
+            |_, _| panic!("preflight must not run for an unusable --repo"),
+            |_, _, _, _, _, _| panic!("admission must not run"),
+        );
+        assert_eq!(code, ExitCode::from(EXIT_USAGE));
+        assert_eq!(
+            loads.get(),
+            0,
+            "configuration loads after --repo validation"
         );
     }
 
@@ -390,7 +517,7 @@ mod tests {
                     preflight_calls.set(preflight_calls.get() + 1);
                     None
                 },
-                |_, _, _, _, _| ExitCode::FAILURE,
+                |_, _, _, _, _, _| ExitCode::FAILURE,
             );
 
             assert_eq!(code, ExitCode::from(EXIT_USAGE));
@@ -416,7 +543,7 @@ mod tests {
                 order.borrow_mut().push("preflight");
                 None
             },
-            |_, _, _, _, _| ExitCode::FAILURE,
+            |_, _, _, _, _, _| ExitCode::FAILURE,
         );
 
         assert_eq!(code, ExitCode::FAILURE);
@@ -458,10 +585,10 @@ mod tests {
                     brain: Some(SessionOptions::default()),
                 })
             },
-            |root, goal, report, config, release| {
+            |root, goal, report, config, release, repo| {
                 admit_calls.set(admit_calls.get() + 1);
                 order.borrow_mut().push("admit");
-                run_admitted(root, goal, report, config, release)
+                run_admitted(root, goal, report, config, release, repo)
             },
         );
 

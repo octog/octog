@@ -43,6 +43,30 @@ $env:OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 `GET /metrics` 已按同一边界交付：部署默认应将其限制在可信监控网络，或通过反向代理实施访问控制；
 不得将未受保护的指标端点直接暴露于公网。即使指标快照经过 DLP 脱敏，指标名称、标签与运行状态仍可能泄露系统信息。
 
+## `octog run`
+
+`octog run <agent-dir> <goal>` 在一个 agent bundle（例如 `examples/polly`）上运行一个受治理的 brain
+会话。它只接受一个可选参数：
+
+```powershell
+.\target\release\octog.exe run examples/polly "ship the fix" --repo D:\src\my-service
+```
+
+- `--repo <path>`：子 worktree 从其 `HEAD` 分叉的 Git 仓库。路径会被规范化，必须是 `git rev-parse HEAD`
+  能成功的 Git 仓库；允许 linked worktree（run 路径没有主检出约束），子 worktree 从它自身的 `HEAD`
+  分叉。子 worktree 创建在 `<data_dir>/worktrees` 下。不带 `--repo` 时 run 正常启动，但 brain 发起的每个
+  `implement` 派发都会被拒绝；不会静默回退到 agent bundle 的父仓库。
+- `agent_defaults.standing_authorization_purpose: implement`（settings 文件，须与 `standing_authorization_tools`、
+  `standing_authorization_ttl_secs` 一起声明）：准入 brain 发起的 `implement` 派发的操作员授权。`implement`
+  授权是最宽的类别，因此也覆盖所有只读用途（`review`、`explore`、`search`）；没有它，即使给了 `--repo`，
+  `implement` 派发也会被拒绝。两个条件缺一不可：授权加 `--repo`。拒绝发生在创建任何子 Task、配额扣减、
+  worktree 或 `Executing` 行之前，并指示 brain 向人类报告后停止。
+
+两者都就位后，run 路径为每个 `implement` 派发从 `--repo` 的 `HEAD` 分配一个子 worktree（分支
+`octog/child/<component>`），worker 在其中运行，并让 `sys_request_review{child_task_id}` 有快照后端
+（快照写入 `<data_dir>/worktrees/reviews`，与 `[evolution]` Core 流水线的相对布局相同）。
+该路径的证据仅来自 fake-ACP；尚未用真实 bridge 验证。
+
 ## 主服务路由（Phase 18～20 装配）
 
 主服务只有 `bootstrap::build_persistent` 一个装配入口；下表的状态以该入口实际合并的路由为准，

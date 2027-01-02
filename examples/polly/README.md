@@ -23,6 +23,7 @@ workers.
 | Root `spawn` comment | Reworded: `config_path` custom sub-agents are rejected by octog |
 | Skills and root prompt | Updated to reference only `claude_code` and `codex` |
 | Root prompt tool surface, top-level `async` / `cancellable` / `timers` | RFC 0006 §2.7.1: references to `sys_os_shell` / `sys_os_*`, `sys_terminal_launch`, `sys_timer_set` and direct brain-side shell actions (worktree management, `.polly/registry.json` writes, shell diff snapshots, shell gate runs, `gh` via shell) reworded to octog mechanisms (`sys_session_send` auto worktree for `implement`, `sys_request_review` auto snapshot); the three keys are kept because the root validator requires them, and annotated as ignored by octog at runtime |
+| Root prompt, refused `implement` dispatch | D-T12 (#186): the brain reports a refused `implement` dispatch (no operator grant, or no `--repo`) to the human and stops; it never downgrades the purpose |
 
 ## What this is not
 

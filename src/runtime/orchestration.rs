@@ -864,10 +864,11 @@ pub enum SendRefusal {
         /// The rejected purpose string.
         purpose: String,
     },
-    /// An `implement` dispatch was requested. Write dispatches are not admitted in
-    /// this slice; the refusal happens before any reservation is made.
-    #[error("implement dispatches are not admitted in this slice")]
-    ImplementNotAdmitted,
+    /// An `implement` dispatch was admitted by the operator grant but no worktree
+    /// allocator is wired on this path (`octog run` without `--repo`); refused before
+    /// any reservation so the child never starts with an empty `workdir` (D-T12, #186).
+    #[error("implement dispatches need a worktree allocator; start octog with `run --repo <path>`")]
+    ImplementWithoutWorktree,
     /// The operator grant does not cover the requested purpose (fail-closed).
     #[error("dispatch purpose `{purpose}` is not covered by the operator authorization")]
     PurposeNotCovered {
@@ -991,13 +992,14 @@ where
             }
             .into());
         }
-        // Purpose admission happens before the grant is touched: an unknown purpose or an
-        // `implement` request is refused with no quota charge, no child Task and no
-        // `Executing` row (T3 boundary).
+        // Purpose admission is the operator grant for every purpose including `implement`
+        // (D-T12, #186); an unknown purpose is refused before the grant is touched, and
+        // an explicitly requested `implement` additionally requires a worktree allocator
+        // (an inherited purpose is unchanged: the caller's own authorization decides).
+        // Every refusal leaves no quota charge, no child Task and no `Executing` row.
         let requested = match request.purpose.as_deref() {
             None => None,
             Some(raw) => match Purpose::parse(raw) {
-                Some(Purpose::Implement) => return Err(SendRefusal::ImplementNotAdmitted),
                 Some(purpose) => Some(purpose),
                 None => {
                     return Err(SendRefusal::InvalidPurpose {
@@ -1015,6 +1017,9 @@ where
                     SendRefusal::PurposeNotCovered { purpose }
                 }
             })?;
+        if requested == Some(Purpose::Implement) && self.worktrees.is_none() {
+            return Err(SendRefusal::ImplementWithoutWorktree);
+        }
         let lineage = SubTaskLineage {
             task_id: self.child_task_id(&parent.task_id, &title).await?,
             parent_task_id: parent.task_id.clone(),
@@ -2168,11 +2173,11 @@ where
     /// authorization (RFC §2.3, C-11 / C-19 / C-23).
     ///
     /// The dispatch tool must be inside the caller's grant, and the child runs under the
-    /// requested purpose when the grant covers it. A read-only grant therefore denies a
-    /// dispatch that would run an `implement` child (the explicit request is refused even
-    /// earlier, in `session_send`), and a read-only child can never widen itself through a
-    /// child of its own. Without a grant the caller's own lineage purpose is inherited, so the
-    /// boundary stays closed for a Task that was never authorized to dispatch.
+    /// requested purpose when the grant covers it. A read-only or absent grant therefore
+    /// refuses a dispatch that would run an `implement` child, naming the requested purpose
+    /// (D-T12, #186), and a read-only child can never widen itself through a child of its
+    /// own. Without a grant the caller's own lineage purpose is inherited, so the boundary
+    /// stays closed for a Task that was never authorized to dispatch.
     async fn authorized_purpose(
         &self,
         parent: &ToolExecutionIdentity,
@@ -2248,16 +2253,23 @@ where
                     }
                 }
             }
-            AuthorizationDecision::Denied { .. } => {
-                let _ = agent;
-                Err(AuthorizedPurposeError::Storage(
-                    crate::contracts::errors::StorageError::PreconditionFailed {
-                        reason: format!(
-                            "{tool} denied: no standing authorization covers it for this Attempt"
-                        ),
-                    },
-                ))
-            }
+            AuthorizationDecision::Denied { .. } => match requested {
+                // An explicit request names its purpose in the refusal; the bundle or agent
+                // declaration never widens the grant (AGENTS.md invariant 9, D-T12 T12-02).
+                Some(purpose) => Err(AuthorizedPurposeError::PurposeNotCovered {
+                    purpose: purpose.as_str().to_string(),
+                }),
+                None => {
+                    let _ = agent;
+                    Err(AuthorizedPurposeError::Storage(
+                        crate::contracts::errors::StorageError::PreconditionFailed {
+                            reason: format!(
+                                "{tool} denied: no standing authorization covers it for this Attempt"
+                            ),
+                        },
+                    ))
+                }
+            },
         }
     }
 
@@ -3440,7 +3452,7 @@ where
                     }),
                     Err(
                         refusal @ (SendRefusal::InvalidPurpose { .. }
-                        | SendRefusal::ImplementNotAdmitted
+                        | SendRefusal::ImplementWithoutWorktree
                         | SendRefusal::PurposeNotCovered { .. }),
                     ) => purpose_denial(self, request, refusal).await,
                     Err(SendRefusal::Storage(error))

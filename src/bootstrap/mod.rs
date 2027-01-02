@@ -18,8 +18,9 @@ pub use boot_identity::{
     BUILD_COMMIT, BUILD_COMMIT_UNKNOWN, BootIdentityError, ENV_BOOT_ID, boot_id,
 };
 pub use composition_root::{
-    Composition, build, build_persistent, build_persistent_for_run,
-    build_persistent_for_run_with_release, build_persistent_with_core_source,
+    Composition, RunRepo, build, build_persistent, build_persistent_for_run,
+    build_persistent_for_run_with_release, build_persistent_for_run_with_repo,
+    build_persistent_with_core_source, validate_run_repo,
 };
 pub use config::{
     CHILD_PROVIDER_HOST_PREFIX, ChildProviderBinding, Config, ConfigError, ENV_DATA_DIR,
