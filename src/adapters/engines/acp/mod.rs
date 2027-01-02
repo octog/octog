@@ -311,7 +311,13 @@ impl AcpEngine {
                     .map_err(|_| ReadinessReason::AcpInitFailed)
             }
             Err(AgentError::Engine(EngineError::Admission(reason))) => Err(reason),
-            Err(_) => Err(ReadinessReason::AcpInitFailed),
+            Err(error) => {
+                // The row vocabulary has one value for "resolved but did not come up"
+                // (#168 D2); the original error is logged so the operator can tell a
+                // bridge that does not speak ACP from a spawn or profile failure.
+                warn!(engine = self.id, %error, "harness plugin initialize probe failed");
+                Err(ReadinessReason::AcpInitFailed)
+            }
         }
     }
 

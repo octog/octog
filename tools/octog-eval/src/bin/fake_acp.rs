@@ -170,6 +170,15 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
             .open(control.join("env.txt"))
         {
             for (name, value) in names {
+                // Never record a credential value: a provider-family variable is written
+                // by name only, so the dump can be read as evidence without redaction.
+                let lower = name.to_ascii_lowercase();
+                let secret = ["anthropic_", "openai_", "codex_", "claude_code_"]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+                    || lower.contains("api_key")
+                    || lower.contains("token");
+                let value = if secret { "[redacted]" } else { &value };
                 let _ = writeln!(file, "{name}={value}");
             }
             let _ = writeln!(file, "--");
