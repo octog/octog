@@ -10,6 +10,8 @@ description: "提案：让 RFC 0006 §2.6 的强制 set_mode、配置隔离与 b
 - RFC PR: [octog/octog#57](https://github.com/octog/octog/pull/57)
 - Tracking Issue: [octog/octog#12](https://github.com/octog/octog/issues/12)（P23-D，合同 v3）
 - 修订：[RFC 0006](0006-phase23-declarative-agent-orchestration.md) §1.4、§2.6 第 4 条、§2.8 T2
+- 修正案：2027-01-01（claude worker 模式映射，octog/octog#162）；2027-01-02（仅开发态的 brain 准入，
+  无需清单应答，D-T9）
 
 # 摘要
 
@@ -23,6 +25,11 @@ shell）。在 P23-C head 上 adapter 三件都没做：`SessionOptions` 没有�
 *octog 权限执行点（PEP）的拒绝*，因为 ACP 没有移除工具的请求；(4) brain 就绪以真实桥行为探针为条件，
 证明变更类动作在任何副作用之前都经过 `session/request_permission`。本 RFC 同时记录 #12 v3 辩论的两项
 决定：PEP 是以 brain 角色为键的权威执行点；失败按角色 fail-closed。
+
+参考级说明之后有两条按日期编号的修正案。2027-01-01 修正案修正 claude worker 模式映射。2027-01-02 修正案
+新增一条仅开发态的 brain 准入路径（`cfg(debug_assertions)` + `OCTOG_DEV_UNATTESTED_BRAIN=1`），只跳过
+对桥 `_meta.octog` 应答的消费，报告 `brain_readiness = "unattested-dev"`，且永不计为验收证据；release
+二进制行为不变。
 
 # 动机
 
@@ -348,6 +355,54 @@ turn 内的能力面变化。若 bridge 会在会话中动态发现或增减能�
   `OCTOG_TEST_ISOLATION_RUN_ID`，读取端只接受 `run_id` 等于该变量的行。因此本轮跳过的桥
   （`OCTOG_TEST_BRIDGE`）在本轮没有证据，文件中早先轮次留下的行也永远不会被读取。
 
+### 修正案（2027-01-02）：仅开发态的 brain 准入，无需清单应答
+
+本修正案新增一条显式、默认关闭的开发态 brain 准入路径。它不改变 worker 会话、release 二进制或任何生产
+组合：在 `cfg(debug_assertions)` 关闭的地方，上述每一条合同逐字节继续成立。
+
+**动机。** 两个 pinned 桥都不应答 `_meta.octog` 清单契约，而记录的探针证据只能由 `#[ignore]` 验收测试在
+`OCTOG_TEST_EVIDENCE_DIR` 下生成，pin 从 preset 自身的启动参数读取。因此本地打补丁的桥没有"正常"准入路径：
+其 artifact 过不了精确的 pin 与 digest 校验，而记录写入器只在测试中存在。上游交付契约之前，`octog run`
+在 preflight 拒绝每一次运行，其后的端到端路径（根 Task 绑定、brain 工具中继、派发、子 worktree、评审
+快照、恢复）在开发机上完全无法演练。另一条路——等待——是合法的，但让全部本地端到端开发阻塞在第三方的
+发布节奏上。
+
+**决定（D-T9，2027-01-02 cross-debate 记录）。**
+
+1. *门禁。* 该路径只在 `cfg(debug_assertions)` 下存在，**并且**只当操作者为这一次运行设置
+   `OCTOG_DEV_UNATTESTED_BRAIN=1` 时生效。两个条件缺一不可（合取）。release 二进制没有该代码路径；它忽略
+   该变量，行为与此前完全一致。不存在配置文件键：配置键对 release 二进制可读，会把编译期门禁变成析取。
+2. *范围。* 仅 brain。worker 从不请求 attested artifact，不受影响。
+3. *跳过什么，保留什么。* 跳过的子检查恰是对桥在 `session/set_mode` 上 `_meta.octog` 应答的消费
+   （`attested_surface` 比对与 `launch_digest` 回显——不应答任何东西的桥在物理上无法回显）。octog 自行
+   验证的其他每一项都**保留**：pinned 桥版本、octog 从即将启动的 bundle 自算的 artifact 身份、对照记录
+   探针核验的隔离声明（`verify_isolation_claims`）、以及 octog 自己 spawn 了进程并持有其管道这一事实。
+   brain 仍运行在 `DenyAllTools` 上，brain 工具挂载仍为强制，每一次 `sys_*` 调用仍经过受治理执行器与 PEP。
+4. *如实的状态。* `sys_session_get_info.brain_readiness` 报告字符串 `"unattested-dev"` 而不是 `true`。
+   RFC 0006 §1.4 已言明布尔值只是兼容面、octog 返回结构化状态；本修正案为该状态扩展一个取值。任何
+   期望已证明 brain 的比较（`== true`）失败；`"unattested-dev"` 永不被强转为 `true`。运行开始前打印的
+   run report 携带同一取值，运行期间写入的每一条根 Task、Attempt 与 Operation Ledger 记录都标记
+   `admission = "unattested-dev"`。
+5. *证据边界。* 由此准入的运行**永不**是 Phase 23 验收证据。#12 中要求真实桥探针的行在该路径下保持
+   BLOCKED / NOT_RUN，与下文验收一节已允许的"已合并但探针未通过"完全一致。D-T9 辩论四方均将此列为底线。
+6. *非先例。* 这不是一个通用的"跳过某项检查"机制。未来每一次放宽都需要各自的按日期修正案，并采用
+   同样的门禁形状。
+
+**就绪表新增行。** 在门禁下，brain 的 `attestation-failed` 解析为 `brain_readiness = "unattested-dev"`，
+运行继续。无门禁时该行不变（`octog run` 失败）。
+
+| 类别 | 含义 | brain（门禁关） | brain（门禁开） | worker |
+| --- | --- | --- | --- | --- |
+| `unattested-dev` | 在 `cfg(debug_assertions)` + `OCTOG_DEV_UNATTESTED_BRAIN=1` 下、无清单应答而接纳 brain | 不适用 | 运行继续，打标，不作验收证据 | 不适用 |
+
+**失效。** 若任一 pinned 桥在 2027-02-01 之前于 `session/set_mode` 应答 `_meta.octog` 版本 `"1"`，本修正案
+即告过时：在 bump pin 的同一个 PR 中移除该开关，并把本节标记为已被取代。失效由 #12 的真实桥验收行观测，
+不靠提醒。
+
+**被否决的替代方案。** (a) *不加开关，本地补丁桥*：今天没有准入路径（见动机），且需要同等规模的 octog
+工作来接纳本地 artifact，这还会把"桥应答了"与"octog 替它应答"混为一谈。(b) *`[run] mode = "dev"` 配置键*：
+release 二进制可读；辩论以析因为由否决。(c) *保留 `launch_digest` 回显*：桥不应答时不可满足。
+
 ## 就绪类别
 
 `false` 映射到以下之一：
@@ -421,6 +476,8 @@ cross-debate 记录（三个独立立场：安全优先、最小范围、ACP 现
 - claude 禁用 hooks 的确切 `_meta` 路径（RFC 只要求"禁用 hooks"）。D-T2b 实现必须 pin 桥版本并记录所用字段。
 - 已由 2027-01-01 修正案解决：`PermissionMode::ReadOnly` 对 `Worker` 角色是合法的（review worker 是自然场景）；
   它在 claude 桥的 `"default"` 模式下被接纳，并由 octog 的 PEP 限定，在 deny-ALL 规则下为零 PEP 授权。
+- 已由 2027-01-02 修正案解决：RFC 0006 §1.4 的就绪状态在开发门禁下再接纳一个仅 brain 的取值
+  `"unattested-dev"`；该列表不是封闭的。
 
 # 未来可能性
 

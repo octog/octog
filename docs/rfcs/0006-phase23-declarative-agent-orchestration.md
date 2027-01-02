@@ -152,6 +152,8 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
   （`"binary-missing"` / `"needs-auth"` / `"version-too-low"`，RFC 0057 扩展 `"mode-unsupported"` /
   `"isolation-unsupported"` / `"attestation-failed"`）。就绪探测失败只使对应 harness 不可选，
   不使 `AgentSpec` 静态校验失败。brain 自身的 harness 不在这 2 个键里；brain 不就绪时 `octog run` 直接失败。
+  brain 自身的就绪是同一种结构化状态：`true`、`false`，或（RFC 0057 修正案 2027-01-02，仅开发构建）
+  `"unattested-dev"`——它接纳运行，且永不作为验收证据。
 - 单个坏 plugin 被隔离拒绝（记录 load error、跳过），不影响其他 harness。
 - 引擎能力按引擎声明：`systemPrompt` 的 `override`（claude）与 `append`（codex）分别进能力声明，不假定公共模式。
 
