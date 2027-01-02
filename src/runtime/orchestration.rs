@@ -1484,6 +1484,10 @@ pub struct SpawnedReviewer {
 /// The fence language of the verdict block a reviewer must end its turn with.
 pub const VERDICT_FENCE: &str = "octog-review";
 
+/// How many reviewer children one snapshot may have under one parent (the first attempt
+/// plus retries after a reviewer ended without a bound result).
+const REVIEW_RETRY_LIMIT: u32 = 8;
+
 /// The prompt a reviewer child receives: the snapshot identity it must echo, never a path
 /// outside the snapshot (#165 T6-03).
 fn review_prompt(snapshot: &ReviewSnapshot) -> String {
@@ -1652,29 +1656,24 @@ where
             });
         }
         // The snapshot id names the commit, so a bound result under it means this commit was
-        // already reviewed; a pending request for it means a reviewer is already running.
+        // already reviewed; a pending request for it means a reviewer is already running. A
+        // pending snapshot whose reviewer child is terminal (its launch or session failed
+        // before anything was bound) is not a running review: the same commit may be sent
+        // again, and the earlier child's own terminal record keeps the retry distinguishable.
         if review
             .results
             .result_of(&snapshot.snapshot_id)
             .await
             .map_err(ReviewRequestRefusal::Storage)?
             .is_some()
-            || review
-                .results
-                .get(&snapshot.snapshot_id)
-                .await
-                .map_err(ReviewRequestRefusal::Storage)?
-                .is_some()
+            || self
+                .reviewer_running(&parent.task_id, &snapshot.snapshot_id)
+                .await?
         {
             return Err(ReviewRequestRefusal::AlreadyReviewed {
                 snapshot_id: snapshot.snapshot_id,
             });
         }
-        review
-            .results
-            .create(snapshot.clone())
-            .await
-            .map_err(ReviewRequestRefusal::Storage)?;
         let reviewer = self
             .agents
             .list()
@@ -1690,7 +1689,6 @@ where
             .ok_or(ReviewRequestRefusal::NoReviewer {
                 implementer: implementer_vendor.clone(),
             })?;
-        let title = format!("review-{}", snapshot.snapshot_id);
         let purpose = self
             .authorized_purpose(
                 parent,
@@ -1705,8 +1703,8 @@ where
                     ReviewRequestRefusal::Unavailable
                 }
             })?;
-        let reviewer_child = self
-            .child_task_id(&parent.task_id, &title)
+        let (title, reviewer_child) = self
+            .fresh_reviewer_slot(&parent.task_id, &snapshot.snapshot_id)
             .await
             .map_err(ReviewRequestRefusal::Storage)?;
         let outcome = self
@@ -1733,13 +1731,29 @@ where
                 snapshot_id: snapshot.snapshot_id.clone(),
             });
         }
-        let spawned = self
+        let spawned = match self
             .spawn_inner(
                 &reviewer_child,
                 SpawnSite::Snapshot(&snapshot.worktree_path),
                 Some(true),
             )
-            .await?;
+            .await
+        {
+            Ok(spawned) => spawned,
+            Err(refusal) => {
+                // The never-started reviewer must not stay pending: its child is closed as
+                // failed so a retry of the same commit is admitted.
+                if let Err(error) = self.fail_child(&reviewer_child, &refusal.to_string()).await {
+                    tracing::error!(child = %reviewer_child, %error, "failed reviewer could not be closed");
+                }
+                return Err(ReviewRequestRefusal::Launch(refusal));
+            }
+        };
+        review
+            .results
+            .create(snapshot.clone())
+            .await
+            .map_err(ReviewRequestRefusal::Storage)?;
         let reviewer_vendor = launcher
             .command_of(&spawned.harness)
             .and_then(|command| command.vendor)
@@ -1749,6 +1763,50 @@ where
             snapshot,
             implementer_workdir,
             reviewer_vendor,
+        })
+    }
+
+    /// Whether the reviewer child of `snapshot_id` created by `parent` is still non-terminal.
+    ///
+    /// A retry of a commit whose earlier reviewer ended without a bound result is named
+    /// `review-<snapshot_id>-2`, `-3`, ...; any such child still non-terminal means a
+    /// reviewer is running. `false` when no reviewer child exists or all are terminal.
+    async fn reviewer_running(
+        &self,
+        parent: &TaskId,
+        snapshot_id: &str,
+    ) -> Result<bool, StorageError> {
+        for attempt in 1..=REVIEW_RETRY_LIMIT {
+            let title = Self::reviewer_title(snapshot_id, attempt);
+            let reviewer = self.child_task_id(parent, &title).await?;
+            match self.tasks.get(&reviewer).await {
+                Ok(task) if !task.status.is_terminal() => return Ok(true),
+                Err(StorageError::NotFound { .. }) => break,
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// The first reviewer title for `snapshot_id` under `parent` whose Task does not exist
+    /// yet, and the id that title resolves to. `reviewer_title` names the attempt.
+    async fn fresh_reviewer_slot(
+        &self,
+        parent: &TaskId,
+        snapshot_id: &str,
+    ) -> Result<(String, TaskId), StorageError> {
+        for attempt in 1..=REVIEW_RETRY_LIMIT {
+            let title = Self::reviewer_title(snapshot_id, attempt);
+            let reviewer = self.child_task_id(parent, &title).await?;
+            match self.tasks.get(&reviewer).await {
+                Err(StorageError::NotFound { .. }) => return Ok((title, reviewer)),
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            }
+        }
+        Err(StorageError::Conflict {
+            resource: format!("review of {snapshot_id} was retried too often"),
         })
     }
 
@@ -1765,6 +1823,15 @@ where
             .lock()
             .map(|mut pending| std::mem::take(&mut *pending))
             .unwrap_or_default()
+    }
+
+    /// The title of the `attempt`-th reviewer of `snapshot_id`: `review-<id>`, then `-2`, `-3`, ...
+    fn reviewer_title(snapshot_id: &str, attempt: u32) -> String {
+        if attempt == 1 {
+            format!("review-{snapshot_id}")
+        } else {
+            format!("review-{snapshot_id}-{attempt}")
+        }
     }
 
     /// Binds the reviewer's verdict to its snapshot and applies it (octog/octog#165 D3/D4).
