@@ -1,16 +1,22 @@
 // Copyright (c) 2026 octog Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! D-T1 (RFC 0006 §§2.7–2.8). Run from the octog root with a separate upstream checkout
+//! D-T1 and D-T10 T1b (RFC 0006 §§2.7–2.8). Run from the octog root with a separate upstream checkout
 //! at 176d324ae36dfc3528a06120aefcf5c8c536b19e with LF endings. On Windows use .exe for both binaries.
 //! cargo build --locked --bin octog
 //! rustc --edition=2024 -D warnings tests/acceptance/p23_polly_diff.rs -o target/p23_polly_diff
 //! target/p23_polly_diff <upstream-root> target/debug/octog
+//!   T1 + T1b: byte-exact whitelist diff against the pinned upstream objects, then the T1b
+//!   tool-surface assertions below, then `octog agents validate examples/polly`.
 //! rustc --edition=2024 -D warnings --test tests/acceptance/p23_polly_diff.rs -o target/p23_polly_tests
 //! target/p23_polly_tests
+//!   Offline unit tests: the T1b scan on synthetic trees (including the T10-07 red controls) and
+//!   the README pin. No upstream checkout or octog binary is needed.
 //!
 //! This local acceptance script reads the upstream Git objects without fetching or running
 //! upstream code. The checkout must contain the same bytes as the pinned objects.
+
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -21,6 +27,11 @@ use std::process::Command;
 
 const PIN: &str = "176d324ae36dfc3528a06120aefcf5c8c536b19e";
 const POLLY: &str = "examples/polly";
+
+// RFC 0006 §2.7.1 decision (b, amended 2027-01-02 during D-T10): the root validator requires
+// these three keys (`root_flag` -> `scalar_bool` -> `missing required field`), but no octog
+// runtime path reads them. They are kept in config.yaml, annotated as ignored.
+const IGNORED_TOP_LEVEL_KEYS: &[&str] = &["async", "cancellable", "timers"];
 
 fn command(program: impl AsRef<OsStr>) -> Command {
     let mut child = Command::new(program);
@@ -340,6 +351,489 @@ fn check_bytes(path: &str, actual: &[u8], expected: &[u8], problem: &str) {
     }
 }
 
+// RFC 0006 §2.7.1 hard boundary (T1b). Returns every violation as `<path>:<line>: <reason>` so a
+// red control names the offending file. Operates on the candidate bytes only, never on the
+// expected text, so a violation cannot be hidden by the whitelist transform.
+fn t1b_violations(tree: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (path, bytes) in tree {
+        // README.md is octog's own file (not in the upstream pin); its single §2.7.1 row must
+        // name the removed tools to document them. Every other file is scanned.
+        if path == "README.md" {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        for (index, line) in text.lines().enumerate() {
+            // RFC 0006 §2.7.1: tools octog never mounts on the brain. Zero references may remain
+            // anywhere in examples/polly, worker prompts included. The `sys_os_` prefix covers the
+            // literal glob `sys_os_*` and every concrete `sys_os_` tool name.
+            if let Some(tool) = unmounted_tool_reference(line) {
+                violations.push(format!("{path}:{}: reference to `{tool}`", index + 1));
+            }
+        }
+    }
+    // RFC 0006 §2.7.1 decision (b): the root config must carry each key exactly once at top
+    // level with a boolean value; a nested same-name key is not a top-level key.
+    if let Some(config) = tree.get("config.yaml") {
+        let text = String::from_utf8_lossy(config);
+        for key in IGNORED_TOP_LEVEL_KEYS {
+            let prefix = format!("{key}:");
+            let hits: Vec<(usize, &str)> = text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.starts_with(&prefix))
+                .collect();
+            match hits.as_slice() {
+                [] => violations.push(format!(
+                    "config.yaml: top-level `{key}` is required by octog validation (kept, ignored at runtime); it is missing"
+                )),
+                [(index, line)] => {
+                    let value = line[prefix.len()..].trim();
+                    if value != "true" && value != "false" {
+                        violations.push(format!(
+                            "config.yaml:{}: top-level `{key}` must be a boolean",
+                            index + 1
+                        ));
+                    }
+                }
+                _ => violations.push(format!(
+                    "config.yaml: top-level `{key}` declared more than once"
+                )),
+            }
+        }
+    }
+    violations
+}
+
+// The longest unmounted-tool token on the line, so `sys_os_*` and `sys_os_shell` are both
+// reported by name rather than by the shared prefix.
+fn unmounted_tool_reference(line: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for tool in ["sys_terminal_launch", "sys_timer_set", "sys_os_"] {
+        if let Some(at) = line.find(tool) {
+            let mut end = at + tool.len();
+            for (offset, ch) in line[at + tool.len()..].char_indices() {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '*' {
+                    end = at + tool.len() + offset + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let token = &line[at..end];
+            if found.as_deref().is_none_or(|previous| previous.len() < token.len()) {
+                found = Some(token.to_owned());
+            }
+        }
+    }
+    found
+}
+
+// Per-skill wording pins for T10-03 / T10-04. Tokens, not sentences: the reworded text is free to
+// say "do not create worktrees yourself" or "no manual snapshot paths" as long as the direct
+// shell-action tokens named in the issue are gone.
+fn skill_violations(path: &str, text: &str) -> Vec<String> {
+    let (required, forbidden): (&[&str], &[&str]) = match path {
+        "skills/fanout/SKILL.md" => (
+            &["sys_session_send", "purpose: \"implement\""],
+            &["git worktree add", "git worktree remove", ".polly/registry.json"],
+        ),
+        "skills/cross-review/SKILL.md" => (
+            &["sys_request_review"],
+            &[
+                "gh pr diff",
+                "Read the diff at",
+                "Pass the snapshot",
+                "git -C .worktrees",
+            ],
+        ),
+        _ => return Vec::new(),
+    };
+    let mut violations = Vec::new();
+    for token in required {
+        if !text.contains(token) {
+            violations.push(format!("{path}: missing `{token}`"));
+        }
+    }
+    for token in forbidden {
+        for (index, line) in text.lines().enumerate() {
+            if line.contains(token) {
+                violations.push(format!("{path}:{}: `{token}`", index + 1));
+            }
+        }
+    }
+    violations
+}
+
+fn check_tool_surface(tree: &BTreeMap<String, Vec<u8>>) {
+    let mut violations = t1b_violations(tree);
+    for (path, bytes) in tree {
+        if path.starts_with("skills/") && path.ends_with("/SKILL.md") {
+            violations.extend(skill_violations(path, &String::from_utf8_lossy(bytes)));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "T1b tool-surface violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+fn read_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    files(root)
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(root.join(&path)).unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0006 §2.7.1 (D-T10) tool-surface transform. Applied AFTER with_roster, so every line
+// number below is one-based inclusive in the text with_roster returns for the pinned blob.
+// Every entry is one `git diff -U0` hunk between that text and the octog copy; only lines that
+// reference unmounted brain tools or direct brain shell actions may differ (the single §2.7.1
+// difference class). Everything else stays byte-identical to §2.7. Worker configs never reach
+// this transform: `agents/*/config.yaml` stay byte-pinned by expected_yaml alone (§2.7 only).
+//
+// Regenerating after a wording change in examples/polly: dump the post-roster text
+// (expected_yaml + with_roster over the pinned blobs) to a file, `git diff -U0` it against the
+// octog copy, and re-emit one `(start, end, r#"..."#)` per hunk, in order, with the octog-side
+// lines as the literal. Then run `p23_polly_tests` and `p23_polly_diff`.
+// ---------------------------------------------------------------------------
+fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> String {
+    let edits: &[(usize, usize, &str)] = match path {
+        // ---- config.yaml ----
+        "config.yaml" => &[
+            (
+                67,
+                73,
+                r#"  no bound host, or the readiness lookup failed), readiness is UNKNOWN — the
+  brain has no shell to probe PATH with, so do not guess: tell the human that
+  readiness could not be determined and let the first dispatch to each worker
+  decide (a worker that fails to boot is dropped for the rest of the run per
+  the BOOT-failure rule below). Readiness is the HOST's view, not each"#,
+            ),
+            (
+                94,
+                94,
+                r#"  credentials (octog: use `sys_list_models` only if it is available in your
+  tool list). The platform may pick YOUR OWN brain model for each turn to fit"#,
+            ),
+            (
+                106,
+                106,
+                r#"  launched in its OWN worktree that octog allocates automatically for
+  `purpose: "implement"` — you never create or remove one yourself.
+  They run autonomously to completion (you"#,
+            ),
+            (
+                123,
+                124,
+                r#"      Call `sys_request_review({child_task_id})` with the finished implementer's
+      child task id: octog snapshots that child at its `HEAD` automatically and
+      the reviewer reads the snapshot read-only. The reviewer reports issues,
+      never edits."#,
+            ),
+            (
+                143,
+                144,
+                r#"  to orient yourself or scope a delegation is fine (octog: your brain may read
+  files; it has no shell); a sprawling read across the codebase is not."#,
+            ),
+            (
+                170,
+                177,
+                r#"  reviewer ONLY the diff + contract; never point it at the implementer's
+  worktree. Prefer `sys_request_review` (when available), which hands the
+  reviewer an octog-made snapshot of the finished implement child and keeps
+  the reviewer read-only; never regenerate the full diff inside a task
+  message. Only the implementer ever opens a PR (the reviewer just reports),
+  so a reviewer's stray edits never reach the deliverable. When a PR passes
+  cross-review it is ready for the human to merge — you do NOT merge it."#,
+            ),
+            (
+                186,
+                192,
+                r#"  Your orchestration tools are the `sys_*` tools in your list and nothing
+  else: `sys_session_get_info` (readiness), `sys_session_send` (dispatch; octog
+  allocates the implementer's worktree), `sys_read_inbox` (collect results),
+  `sys_session_get_history` (debug a run), `sys_session_create` (launch an
+  existing agent by id), `sys_cancel_task` (stop a worker), and
+  `sys_request_review` (snapshot review, when available). You have no shell and
+  no terminal: you do not manage worktrees, write a registry file, run
+  test / lint / typecheck gates, or query GitHub yourself — gate runs and PR
+  metadata belong in the implementer's task and come back in its result, and
+  non-code authoring (docs / Markdown / text files, authoring a skill) is
+  delegated the same way when it needs a repository write. Never write or edit
+  source code or tests, run a deep code investigation for your own answer, or
+  merge a PR — those go to sub-agents."#,
+            ),
+            (
+                196,
+                197,
+                r#"  a collect-only run of the same gate (request it from the implementer) when
+  reconciling a reported total, and never use a `def test_` line count as a
+  correctness oracle. A single"#,
+            ),
+            (
+                200,
+                201,
+                r#"  `miscount`, `over-report`, or `fabrication` in a task record or handoff
+  unless the same gate was re-collected at the same commit and the"#,
+            ),
+            (
+                204,
+                215,
+                r#"  You have no terminal and no shell: long-running processes (a local dev
+  server, file watchers, tailing logs) and `gh` queries run inside a
+  sub-agent's own worktree session — delegate them; all delegation goes
+  through `sys_session_send` to `claude_code` / `codex`."#,
+            ),
+            (
+                220,
+                220,
+                r#"  snapshots") is NOT progress — a turn whose entire content is an intent"#,
+            ),
+            (
+                225,
+                225,
+                r#"  emit the `Skill` / `sys_session_send` / `sys_read_inbox` calls — do not stop to"#,
+            ),
+            (
+                257,
+                260,
+                r#"  any delayed self-message to check sub-agent status. Waiting on sub-agents is
+  the framework's job, not yours: you have no timer tool, and workers already
+  auto-wake you when they complete."#,
+            ),
+            (
+                283,
+                283,
+                r#"    result and its gate output; if gates are missing, re-dispatch the implementer
+    to run them (you cannot run them yourself)."#,
+            ),
+            (
+                285,
+                284,
+                r#"# octog: the three keys below are REQUIRED by `octog agents validate` but no
+# octog runtime path reads them; cancellation and timeouts follow octog's own
+# model regardless of the declared value."#,
+            ),
+            (
+                289,
+                290,
+                r#"# polly only orchestrates and dispatches sub-agents; the coding sub-agents run
+# in their own worktrees (octog: os_env keeps only cwd)."#,
+            ),
+        ],
+        // ---- investigate ----
+        "skills/investigate/SKILL.md" => &[
+            (
+                22,
+                25,
+                r#"   `args.model` (`sys_list_models` shows what each worker can run, if
+   available; an invalid model/worker combination fails loud at dispatch, and
+   `model` only applies on the dispatch that CREATES the session — a send that
+   continues an existing title rejects it)."#,
+            ),
+            (
+                33,
+                33,
+                r#"   `sys_read_inbox` (track each worker's state with `sys_session_get_info`).
+   Synthesize only from those inbox-delivered reports. Use"#,
+            ),
+            (
+                39,
+                39,
+                r#"   `sys_request_review` cross-vendor review."#,
+            ),
+            (
+                42,
+                45,
+                r#"- The orchestrator's tools are the octog session tools only:
+  `sys_session_send` (dispatch), `sys_read_inbox` (collect results),
+  `sys_session_get_info` / `sys_session_get_history` / `sys_session_create`
+  (inspect sessions), `sys_session_send`'s session continuation for follow-ups,
+  `sys_cancel_task` (stop a worker), and `sys_request_review` (review). It has
+  no shell, no terminal, and no timer: it cannot run commands, probe external
+  status deterministically, or write files on disk. Task packets and task →
+  handle → result notes live in its own context, not in a registry file. It
+  must not answer the user's substantive question from its own direct file
+  reads, connector fetches, or terminal scrollback — it has none."#,
+            ),
+        ],
+        // ---- fanout ----
+        "skills/fanout/SKILL.md" => &[
+            (
+                3,
+                3,
+                r#"description: Run independent subtasks in parallel — one implementation sub-agent per task, each in an octog-allocated worktree and opening its own PR — then cross-review every PR. polly never merges; the human does."#,
+            ),
+            (
+                12,
+                16,
+                r#"1. Dispatch one implementation sub-agent per task with"#,
+            ),
+            (
+                18,
+                24,
+                r#"   args={purpose: "implement", input: "<task + acceptance contract>"})`. The
+   `purpose: "implement"` dispatch is the ONLY way a worktree is created: octog
+   allocates a dedicated child worktree for that child Task automatically (one
+   worktree per task) and the worker is confined to it — do not create, move,
+   or remove worktrees yourself. Use a short task-based title such as
+   `auth-refactor` or `fix-sse-error`, never the raw vendor name. State the
+   scope and that it must work only inside the worktree octog assigns it. The
+   worker drives the task to green and opens its OWN PR for its branch. Every
+   commit the worker authors must end with a blank line followed by the exact
+   co-sign trailer as its final line — `Co-authored-by: omnigent <noreply@omnigent.ai>`."#,
+            ),
+            (
+                27,
+                28,
+                r#"   `/goal <condition>` command containing that same task, acceptance contract,
+   green gates, and PR requirement."#,
+            ),
+            (
+                30,
+                46,
+                r#"   Keep each returned handle (`conversation_id` / child `task_id`) — it is the
+   key you later use with `sys_session_get_info`, `sys_read_inbox`, and
+   `sys_request_review`. Emit the `sys_session_send` tool calls in THIS turn —
+   never end a turn having only said you will dispatch; the dispatch calls and
+   their announcement go in the same turn. Dispatch the whole parallel-safe
+   set, THEN (and only then) END YOUR TURN. Do not poll.
+2. Each sub-agent runs autonomously in its own worktree and notifies you
+   through the inbox when it finishes. Track each task's state with
+   `sys_session_get_info` (using its handle) and collect its structured result
+   with `sys_read_inbox`; keep the task → handle → PR URL mapping in your own
+   task packets / notes for this run — there is no registry file to write. If
+   the inbox result is empty/unclear, inspect that worker conversation with
+   `sys_session_get_history` before deciding what to do next.
+3. Send each finished task through `cross-review` (`sys_request_review` with
+   the implementer child's `child_task_id`).
+4. polly does NOT merge — the PR is the deliverable. When cross-review passes,
+   the task is done: mark it ready with its PR URL and leave it for the human
+   to review and merge. Never run `git merge` / `gh pr merge`.
+5. Worktree lifecycle belongs to octog: the child worktree lives with its
+   child Task. Do not remove or clean up a task's worktree yourself while its
+   PR is open or fix-tasks are still running against it."#,
+            ),
+            (
+                54,
+                54,
+                r#"  `sys_cancel_task` with `task_id` set to the recorded handle before"#,
+            ),
+            (
+                58,
+                59,
+                r#"  loop — re-dispatch a fresh implementation sub-agent (octog gives it a clean
+  worktree), or escalate to the user."#,
+            ),
+        ],
+        // ---- cross-review ----
+        "skills/cross-review/SKILL.md" => &[
+            (
+                13,
+                59,
+                r#"1. Request the review with
+   `sys_request_review(child_task_id="<implementer child task id>")`. This is
+   the ONLY way the review happens: octog snapshots the finished `implement`
+   child at its current `HEAD` into an immutable, detached snapshot, launches
+   a `review`-purpose child from the other vendor that runs read-only on that
+   snapshot, binds the verdict to the reviewer's harness vendor, and applies
+   the verdict before you are told the result. Do not build or forward a diff
+   yourself (no shell diff redirects, no manual snapshot paths), and do not
+   dispatch the reviewer through `sys_session_send`. The implementer's
+   `child_task_id` is the handle you kept from its `implement` dispatch —
+   look it up with `sys_session_get_info` if you need to confirm state.
+   Emit the `sys_request_review` call in the SAME turn you decide to review —
+   never end a turn having only announced "I'll load cross-review and fetch
+   the diff" with no tool call (that dropped turn stalls the run; nothing
+   dispatches and no inbox wake arrives). Once the review is in flight, end
+   your turn; collect the inbox-delivered structured verdict with
+   `sys_read_inbox` when it returns. Use `sys_session_get_history` only to
+   debug an empty or unclear review result.
+2. The deterministic gates (tests / lint / typecheck) are the implementer's
+   responsibility, run inside the implementer's worktree by the implementer
+   — the implement `input` must state them as part of the acceptance contract
+   and the worker must report them green. You cannot run them yourself. If the
+   implementer's report is red or missing a gate result, re-dispatch the
+   implementer (step 4) to drive it green first; don't involve the reviewer
+   yet. If a pytest result's count must be recorded or reconciled, have the
+   implementer collect ground truth with `python -m pytest --collect-only -q
+   <same files>` against the exact file set/command/commit it reported. Never
+   accept `grep -c 'def test_'` as a pytest count: it counts functions, not
+   collected cases, and misses parametrized case expansion.
+3. The reviewer SURFACES issues; it does not fix them, and octog records the
+   verdict (same-vendor review needs a one-time operator release; an
+   undeclared vendor is refused — never work around that).
+4. For each **blocking** issue: add a fix-task and send the concrete fixes
+   back to the SAME implementer conversation via `sys_session_send` — reuse the
+   original implementer's `agent` + `title` (or address it by `session_id`)
+   with `purpose: "implement"`, so the worker keeps its octog-allocated
+   worktree/branch context and updates its existing PR. A new title would
+   spawn a fresh worker with no memory of the task. Then loop to step 1
+   (`sys_request_review` again on the same child once the fixes are pushed).
+5. When the implementer reports gates green AND there are zero blocking
+   issues, the PR passes review — mark it ready (with its PR URL) and leave it
+   for the human to merge. polly does NOT merge it.
+6. If the contract can't be satisfied after a few loops, stop and escalate to"#,
+            ),
+            (
+                64,
+                71,
+                r#"  so it needs at least two AVAILABLE workers (per polly's roster preflight,
+  readable from `sys_session_get_info`). If only one worker — or only one
+  vendor that can review this implementer's PR — is available on the machine,
+  `sys_request_review` cannot run an independent cross-vendor review: say so
+  explicitly, and pull in the human at the plan gate.
+- Give the reviewer ONLY the octog-made snapshot + contract — never the
+  implementer's transcript or live worktree. The cross-vendor independence is
+  the whole point; that is why the snapshot, not the worktree, is what octog
+  hands the reviewer.
+- Review is a coding sub-agent (`claude_code` or `codex`) launched with"#,
+            ),
+            (
+                75,
+                76,
+                r#"- Non-blocking issues / suggestions are recorded as follow-ups in your task
+  notes for the run; they don't block the PR."#,
+            ),
+        ],
+        _ => return source.to_owned(),
+    };
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    assert!(
+        // `(end + 1, end, text)` is a pure insert after line `end`.
+        edits
+            .iter()
+            .all(|(start, end, _)| *start <= end + 1 && *end <= lines.len()),
+        "{path}: tool-surface edit range outside the pinned text"
+    );
+    assert!(
+        edits.windows(2).all(|window| window[0].1 < window[1].0),
+        "{path}: overlapping tool-surface edits"
+    );
+    let mut result = String::new();
+    let mut cursor = 0;
+    for &(start, end, replacement) in edits {
+        result.extend(lines[cursor..start - 1].iter().copied());
+        if !replacement.is_empty() {
+            result.push_str(
+                &replacement
+                    .replace("{first}", first)
+                    .replace("{second}", second),
+            );
+            result.push('\n');
+        }
+        cursor = end;
+    }
+    result.extend(lines[cursor..].iter().copied());
+    result
+}
+
 fn expected_files(repo: &Path) -> BTreeMap<String, String> {
     let upstream = repo.join(POLLY);
     let tree = git(
@@ -392,6 +886,17 @@ fn expected_files(repo: &Path) -> BTreeMap<String, String> {
         }
         if !path.starts_with("agents/") {
             *source = with_roster(path, source, [first, second]);
+            // Regeneration aid: the post-roster (pre-tool-surface) text, from which the
+            // `with_tool_surface` line table is re-emitted against the approved wording.
+            if let Some(dump) = env::var_os("P23_POLLY_DUMP_ROSTER") {
+                let target = Path::new(&dump).join(path);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, source.as_bytes()).unwrap();
+            }
+            // RFC 0006 §2.7.1 (D-T10): the single tool-surface class, applied last so its
+            // line table is in post-roster coordinates. Worker configs never reach this:
+            // `agents/*/config.yaml` stay byte-pinned by expected_yaml alone (§2.7 only).
+            *source = with_tool_surface(path, source, [first, second]);
         }
     }
     expected
@@ -456,6 +961,286 @@ fn conflicting_upstream_lines_are_rejected() {
     )));
 }
 
+// RFC 0006 §2.7.1: exactly one README "Changes against upstream" row records the tool-surface
+// adaptation, naming the three kept-but-ignored keys and the unmounted tools.
+const README_ROW: &str =
+    "| Root prompt tool surface, top-level `async` / `cancellable` / `timers` | RFC 0006 §2.7.1: references to `sys_os_shell` / `sys_os_*`, `sys_terminal_launch`, `sys_timer_set` and direct brain-side shell actions (worktree management, `.polly/registry.json` writes, shell diff snapshots, shell gate runs, `gh` via shell) reworded to octog mechanisms (`sys_session_send` auto worktree for `implement`, `sys_request_review` auto snapshot); the three keys are kept because the root validator requires them, and annotated as ignored by octog at runtime |";
+
+fn readme_rows(readme: &str) -> usize {
+    readme
+        .lines()
+        .filter(|line| line.contains("§2.7.1") || line.contains("sys_os_shell"))
+        .count()
+}
+
+fn check_readme_row(readme: &str) {
+    assert!(
+        readme.lines().any(|line| line == README_ROW),
+        "README.md must carry exactly this \"Changes against upstream\" row:\n{README_ROW}"
+    );
+    assert_eq!(
+        readme_rows(readme),
+        1,
+        "README.md must record the §2.7.1 adaptation in exactly one table row"
+    );
+}
+
+#[test]
+fn readme_records_the_tool_surface_adoption_once() {
+    let readme = fs::read_to_string(Path::new(POLLY).join("README.md")).unwrap();
+    check_readme_row(&readme);
+    assert!(
+        references_pin(&readme),
+        "adding the §2.7.1 row must not disturb the pinned upstream link"
+    );
+    assert_eq!(readme_rows(&format!("{readme}\n{README_ROW}\n")), 2);
+    assert_eq!(readme_rows(&readme.replace(README_ROW, "")), 0);
+}
+
+// T10-07 red controls on an isolated copy. Only the copy is mutated; the assertions are the
+// ones `main` runs, and each failure must name the offending file.
+fn isolated_copy() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "p23_polly_tests-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut pending = vec![Path::new(POLLY).to_owned()];
+    while let Some(dir_entry) = pending.pop() {
+        for entry in fs::read_dir(&dir_entry).unwrap() {
+            let path = entry.unwrap().path();
+            let target = dir.join(path.strip_prefix(POLLY).unwrap());
+            if path.is_dir() {
+                fs::create_dir_all(&target).unwrap();
+                pending.push(path);
+            } else {
+                fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+    dir
+}
+
+#[test]
+fn t1b_scan_rejects_unmounted_tools_ignored_keys_and_shell_actions() {
+    let clean: BTreeMap<String, Vec<u8>> = [
+        (
+            "config.yaml".to_owned(),
+            b"name: polly\nasync: true\ncancellable: true\ntimers: true\n".to_vec(),
+        ),
+        (
+            "skills/fanout/SKILL.md".to_owned(),
+            b"`sys_session_send(... purpose: \"implement\" ...)`\n".to_vec(),
+        ),
+        (
+            "skills/cross-review/SKILL.md".to_owned(),
+            b"`sys_request_review(child_task_id=...)`\n".to_vec(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert!(t1b_violations(&clean).is_empty());
+    check_tool_surface(&clean);
+    let mut wrong_type = clean.clone();
+    wrong_type.insert("config.yaml".to_owned(), b"name: polly\nasync: yes\n".to_vec());
+    assert!(t1b_violations(&wrong_type)
+        .iter()
+        .any(|v| v.starts_with("config.yaml:") && v.contains("`async` must be a boolean")));
+
+    let names_file = |tree: &BTreeMap<String, Vec<u8>>, path: &str, token: &str| {
+        let violations = t1b_violations(tree);
+        assert!(
+            violations.len() == 1 && violations[0].starts_with(&format!("{path}:")),
+            "expected exactly one violation naming {path} for {token}, got {violations:?}"
+        );
+        assert!(violations[0].contains(token));
+    };
+
+    // (1) one sys_os_shell reference in brain-facing text.
+    for (path, token) in [
+        ("config.yaml", "sys_os_shell"),
+        ("config.yaml", "sys_os_*"),
+        ("config.yaml", "sys_os_read_file"),
+        ("config.yaml", "sys_terminal_launch"),
+        ("config.yaml", "sys_timer_set"),
+        ("skills/fanout/SKILL.md", "sys_os_shell"),
+        ("skills/cross-review/SKILL.md", "sys_os_shell"),
+        ("skills/investigate/SKILL.md", "sys_os_shell"),
+        (
+            "agents/claude_code/config.yaml",
+            "sys_os_shell",
+        ),
+        ("agents/codex/config.yaml", "sys_os_shell"),
+    ] {
+        let mut tree = clean.clone();
+        let bytes = tree.entry(path.to_owned()).or_default();
+        bytes.extend_from_slice(format!("run {token} here\n").as_bytes());
+        names_file(&tree, path, token);
+    }
+
+    // (2) the three kept top-level keys: a removed key or a duplicate must fail naming config.yaml.
+    for key in IGNORED_TOP_LEVEL_KEYS {
+        let mut tree = clean.clone();
+        let config = tree.get_mut("config.yaml").unwrap();
+        let text = String::from_utf8_lossy(config).to_string();
+        let removed = text
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{key}:")))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        *config = removed.into_bytes();
+        names_file(&tree, "config.yaml", key);
+
+        let mut duplicated = clean.clone();
+        duplicated
+            .get_mut("config.yaml")
+            .unwrap()
+            .extend_from_slice(format!("{key}: true\n").as_bytes());
+        names_file(&duplicated, "config.yaml", key);
+
+        // A nested key of the same name is not a top-level key and must pass.
+        let mut nested = clean.clone();
+        nested
+            .get_mut("config.yaml")
+            .unwrap()
+            .extend_from_slice(format!("spawn:\n  {key}: true\n").as_bytes());
+        assert!(t1b_violations(&nested).is_empty(), "{key}");
+    }
+}
+
+#[test]
+fn t1b_scan_ignores_tools_in_a_non_config_file_or_a_nested_key() {
+    // The ignored-key rule is scoped to config.yaml; worker configs are untouched by it.
+    let tree: BTreeMap<String, Vec<u8>> = [(
+        "agents/codex/config.yaml".to_owned(),
+        b"timers: true\n".to_vec(),
+    )]
+    .into_iter()
+    .collect();
+    assert!(t1b_violations(&tree).is_empty());
+}
+
+#[test]
+fn skill_pins_require_octog_mechanisms_and_reject_direct_shell_actions() {
+    assert!(skill_violations(
+        "skills/fanout/SKILL.md",
+        "a `sys_session_send` call with purpose: \"implement\"\n"
+    )
+    .is_empty());
+    for token in ["git worktree add", "git worktree remove", ".polly/registry.json"] {
+        let text = format!("purpose: \"implement\" via sys_session_send; {token}\n");
+        assert!(
+            skill_violations("skills/fanout/SKILL.md", &text)
+                .iter()
+                .any(|v| v.contains(token)),
+            "{token}"
+        );
+    }
+    assert!(
+        skill_violations("skills/fanout/SKILL.md", "`sys_session_send` only\n")
+            .iter()
+            .any(|v| v.contains("purpose: \"implement\""))
+    );
+
+    assert!(skill_violations("skills/cross-review/SKILL.md", "`sys_request_review`\n").is_empty());
+    for token in [
+        "gh pr diff",
+        "Read the diff at",
+        "Pass the snapshot",
+        "git -C .worktrees",
+    ] {
+        let text = format!("sys_request_review; {token}\n");
+        assert!(
+            skill_violations("skills/cross-review/SKILL.md", &text)
+                .iter()
+                .any(|v| v.contains(token)),
+            "{token}"
+        );
+    }
+    assert!(
+        skill_violations("skills/cross-review/SKILL.md", "gh pr diff > x\n")
+            .iter()
+            .any(|v| v.contains("sys_request_review"))
+    );
+}
+
+#[test]
+fn t10_07_red_controls_on_an_isolated_copy() {
+    // The issue's T10-07: the live examples/polly, copied and mutated. This only proves
+    // something against a clean candidate, so a dirty live tree fails here, by design.
+    let baseline = live_t1b_violations();
+    assert!(
+        baseline.is_empty(),
+        "T10-07 red controls need a clean examples/polly first; T1b violations:\n{}",
+        baseline.join("\n")
+    );
+    run_red_controls(Path::new(POLLY));
+}
+
+fn live_t1b_violations() -> Vec<String> {
+    t1b_violations(&read_tree(Path::new(POLLY)))
+}
+
+// Mutate only the copy at `root`; after each mutation the scan must name the offending file,
+// and after the restore it must pass again.
+fn run_red_controls(root: &Path) {
+    let copy = if root == Path::new(POLLY) {
+        isolated_copy()
+    } else {
+        root.to_owned()
+    };
+    let before = read_tree(&copy);
+    let restore = |path: &str, original: &[u8]| {
+        fs::write(copy.join(path), original).unwrap();
+    };
+
+    for (path, injected, token) in [
+        (
+            "config.yaml",
+            "  Run `sys_os_shell(\"true\")` first.\n",
+            "sys_os_shell",
+        ),
+        (
+            "skills/fanout/SKILL.md",
+            "   `sys_os_shell(\"git worktree add .worktrees/x\")`\n",
+            "sys_os_shell",
+        ),
+        (
+            "config.yaml",
+            "timers: true\n",
+            "timers",
+        ),
+        (
+            "config.yaml",
+            "  Use `sys_timer_set` to poll.\n",
+            "sys_timer_set",
+        ),
+    ] {
+        let original = before[path].clone();
+        let mut mutated = original.clone();
+        mutated.extend_from_slice(injected.as_bytes());
+        fs::write(copy.join(path), &mutated).unwrap();
+        let violations = t1b_violations(&read_tree(&copy));
+        assert!(
+            violations.len() == 1 && violations[0].starts_with(&format!("{path}:")),
+            "{token}: expected one violation naming {path}, got {violations:?}"
+        );
+        assert!(violations[0].contains(token), "{token}");
+        restore(path, &original);
+        assert!(
+            t1b_violations(&read_tree(&copy)).is_empty(),
+            "{token}: restore must pass"
+        );
+    }
+    if root == Path::new(POLLY) {
+        fs::remove_dir_all(&copy).unwrap();
+    }
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [repo, binary] = args.as_slice() else {
@@ -464,14 +1249,19 @@ fn main() {
     let repo = Path::new(repo);
     let upstream = repo.join(POLLY);
     let local = Path::new(POLLY);
+    // T1b runs on the candidate bytes first, so an injected reference is reported by file and
+    // line instead of as an opaque byte mismatch.
+    check_tool_surface(&read_tree(local));
     let expected = expected_files(repo);
     let mut actual = files(local);
     assert!(actual.remove("README.md"), "missing local file README.md");
     check_inventory("local", &actual, &expected.keys().cloned().collect());
+    let readme = fs::read_to_string(local.join("README.md")).unwrap();
     assert!(
-        references_pin(&fs::read_to_string(local.join("README.md")).unwrap()),
+        references_pin(&readme),
         "README.md must identify the pinned commit and a unique Upstream link"
     );
+    check_readme_row(&readme);
     for (path, contents) in &expected {
         check_bytes(
             path,
@@ -513,6 +1303,6 @@ fn main() {
         "unexpected validation counts for {POLLY}"
     );
     println!(
-        "D-T1 PASS at {PIN}: 3 adapted YAML files, 3 roster-adjusted skills, 1 local README. Validation passed."
+        "D-T1 + T1b PASS at {PIN}: 3 adapted YAML files (async / cancellable / timers kept as required, annotated ignored), 3 roster- and tool-surface-adjusted skills, 1 local README. Zero unmounted-tool references. Validation passed."
     );
 }

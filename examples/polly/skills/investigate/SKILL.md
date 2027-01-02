@@ -19,10 +19,10 @@ repository-specific technical question.
    `explore-ci-flake`, never the raw vendor name. Use `purpose: "search"` only
    when the task is primarily external/document search. Use the other vendor
    when a second lens or cross-vendor check is wanted. Any worker takes an optional
-   `args.model` (`sys_list_models` shows what each worker can run; an invalid
-   model/worker combination fails loud at dispatch, and `model` only applies on
-   the dispatch that CREATES the session — a send that continues an existing
-   title rejects it).
+   `args.model` (`sys_list_models` shows what each worker can run, if
+   available; an invalid model/worker combination fails loud at dispatch, and
+   `model` only applies on the dispatch that CREATES the session — a send that
+   continues an existing title rejects it).
    Tell the worker to edit nothing and return file,
    command, URL, or line evidence. Emit these `sys_session_send` calls in the
    SAME turn — do not end a turn having only said you will dispatch.
@@ -30,18 +30,25 @@ repository-specific technical question.
    Do not inspect files, logs, terminals, docs, or connector output yourself
    while the workers run.
 4. When workers finish, collect their completion results with
-   `sys_read_inbox`. Synthesize only from those inbox-delivered reports. Use
+   `sys_read_inbox` (track each worker's state with `sys_session_get_info`).
+   Synthesize only from those inbox-delivered reports. Use
    `sys_session_get_history` only to debug an empty or unclear worker result; if
    reports conflict or are incomplete, dispatch a follow-up `explore` task
    rather than resolving the conflict from your own direct inspection.
 5. If the investigation uncovers required code changes, switch to `fanout` /
    `cross-review`: dispatch an `implement` worker, then verify with the
-   opposite-vendor `review` worker.
+   `sys_request_review` cross-vendor review.
 
 ## Notes
-- The orchestrator may use its own tools only to create task packets, maintain
-  the registry, or check deterministic external status. It must not answer the
-  user's substantive question from its own direct file reads, shell output,
-  connector fetches, or terminal scrollback.
+- The orchestrator's tools are the octog session tools only:
+  `sys_session_send` (dispatch), `sys_read_inbox` (collect results),
+  `sys_session_get_info` / `sys_session_get_history` / `sys_session_create`
+  (inspect sessions), `sys_session_send`'s session continuation for follow-ups,
+  `sys_cancel_task` (stop a worker), and `sys_request_review` (review). It has
+  no shell, no terminal, and no timer: it cannot run commands, probe external
+  status deterministically, or write files on disk. Task packets and task →
+  handle → result notes live in its own context, not in a registry file. It
+  must not answer the user's substantive question from its own direct file
+  reads, connector fetches, or terminal scrollback — it has none.
 - Keep task scopes narrow enough that each worker can return a concise report
   with evidence. Broad investigations should be split into parallel subtasks.
