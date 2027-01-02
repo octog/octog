@@ -47,8 +47,10 @@ anyone needs to read through.
    original implementer's `agent` + `title` (or address it by `session_id`)
    with `purpose: "implement"`, so the worker keeps its octog-allocated
    worktree/branch context and updates its existing PR. A new title would
-   spawn a fresh worker with no memory of the task. Then loop to step 1
-   (`sys_request_review` again on the same child once the fixes are pushed).
+   spawn a fresh worker with no memory of the task. Before looping to step 1
+   (`sys_request_review` again on the same child), wait for that same
+   implementer to report this round's gates green as in step 2; a red or
+   missing gate report goes back to this step, not to the reviewer.
 5. When the implementer reports gates green AND there are zero blocking
    issues, the PR passes review — mark it ready (with its PR URL) and leave it
    for the human to merge. polly does NOT merge it.

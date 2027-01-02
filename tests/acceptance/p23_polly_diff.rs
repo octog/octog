@@ -362,14 +362,19 @@ fn t1b_violations(tree: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
         if path == "README.md" {
             continue;
         }
-        let text = String::from_utf8_lossy(bytes);
-        for (index, line) in text.lines().enumerate() {
-            // RFC 0006 §2.7.1: tools octog never mounts on the brain. Zero references may remain
-            // anywhere in examples/polly, worker prompts included. The `sys_os_` prefix covers the
-            // literal glob `sys_os_*` and every concrete `sys_os_` tool name.
-            if let Some(tool) = unmounted_tool_reference(line) {
-                violations.push(format!("{path}:{}: reference to `{tool}`", index + 1));
-            }
+        // RFC 0006 §2.7.1: tools octog never mounts on the brain. Zero references may remain
+        // anywhere in examples/polly, worker prompts included. The `sys_os_` prefix covers the
+        // literal glob `sys_os_*` and every concrete `sys_os_` tool name. The scan runs on the
+        // text with line breaks and their indentation folded, so a reference split across
+        // wrapped lines (`sys_` / `os_shell`) is still one token; the reported line is the line
+        // the token starts on.
+        let (folded, line_starts) = fold_lines(&String::from_utf8_lossy(bytes));
+        let mut search_from = 0;
+        while let Some((tool, at)) = unmounted_tool_reference(&folded[search_from..]) {
+            let at = search_from + at;
+            let line = line_starts.partition_point(|&start| start <= at);
+            violations.push(format!("{path}:{line}: reference to `{tool}`"));
+            search_from = at + tool.len();
         }
     }
     // RFC 0006 §2.7.1 decision (b): the root config must carry each key exactly once at top
@@ -405,27 +410,61 @@ fn t1b_violations(tree: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
     violations
 }
 
-// The longest unmounted-tool token on the line, so `sys_os_*` and `sys_os_shell` are both
-// reported by name rather than by the shared prefix.
-fn unmounted_tool_reference(line: &str) -> Option<String> {
+// Folds every `\n` (with any `\r` before it) and the next line's indentation into one space, or
+// into nothing when a tool-name character (`[A-Za-z0-9_*]`) sits on both sides, so a token
+// wrapped mid-name is whole again while ordinary prose keeps its word boundary. Returns the
+// folded text and the byte offset in it at which each original line (1-based) starts.
+fn fold_lines(text: &str) -> (String, Vec<usize>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut line_starts = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let line = line.trim_start_matches([' ', '\t']);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if index > 0 {
+            folded.push(' ');
+        }
+        line_starts.push(folded.len());
+        let joins_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'*';
+        if index > 0
+            && joins_name(folded.as_bytes()[folded.len() - 2])
+            && line.as_bytes().first().is_some_and(|&byte| joins_name(byte))
+        {
+            folded.pop();
+            *line_starts.last_mut().unwrap() -= 1;
+        }
+        folded.push_str(line);
+    }
+    (folded, line_starts)
+}
+
+// The first unmounted-tool token in `text` with its byte offset; among tokens starting at the
+// same offset the longest is reported, so `sys_os_*` and `sys_os_shell` are both reported by
+// name rather than by the shared prefix.
+fn unmounted_tool_reference(text: &str) -> Option<(String, usize)> {
     let mut found: Option<String> = None;
+    let mut found_at = text.len();
     for tool in ["sys_terminal_launch", "sys_timer_set", "sys_os_"] {
-        if let Some(at) = line.find(tool) {
+        if let Some(at) = text.find(tool) {
+            if at > found_at {
+                continue;
+            }
+            let replaced = at < found_at;
+            found_at = at;
             let mut end = at + tool.len();
-            for (offset, ch) in line[at + tool.len()..].char_indices() {
+            for (offset, ch) in text[at + tool.len()..].char_indices() {
                 if ch.is_ascii_alphanumeric() || ch == '_' || ch == '*' {
                     end = at + tool.len() + offset + ch.len_utf8();
                 } else {
                     break;
                 }
             }
-            let token = &line[at..end];
-            if found.as_deref().is_none_or(|previous| previous.len() < token.len()) {
+            let token = &text[at..end];
+            if replaced || found.as_deref().is_none_or(|previous| previous.len() < token.len()) {
                 found = Some(token.to_owned());
             }
         }
     }
-    found
+    found.map(|tool| (tool, found_at))
 }
 
 // Per-skill wording pins for T10-03 / T10-04. Tokens, not sentences: the reworded text is free to
@@ -506,6 +545,18 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
         // ---- config.yaml ----
         "config.yaml" => &[
             (
+                42,
+                48,
+                r#"  authoring: drafting documentation and other prose/text — Markdown, plain
+  text, and the like — and authoring skills (always into polly's own
+  `examples/polly/skills/`; see below). The line is by KIND, not size: source
+  code and tests always go to a sub-agent even for a one-line change, while a
+  docs/text edit is yours to draft even across several files (octog: you have
+  no file-write tool, so the drafted text goes into an `implement` dispatch
+  that writes it). The moment a "docs" task starts requiring code changes or
+  real code investigation, STOP and delegate that part."#,
+            ),
+            (
                 67,
                 73,
                 r#"  no bound host, or the readiness lookup failed), readiness is UNKNOWN — the
@@ -545,7 +596,7 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
                 170,
                 177,
                 r#"  reviewer ONLY the diff + contract; never point it at the implementer's
-  worktree. Prefer `sys_request_review` (when available), which hands the
+  worktree. Use `sys_request_review`, which hands the
   reviewer an octog-made snapshot of the finished implement child and keeps
   the reviewer read-only; never regenerate the full diff inside a task
   message. Only the implementer ever opens a PR (the reviewer just reports),
@@ -560,7 +611,7 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
   allocates the implementer's worktree), `sys_read_inbox` (collect results),
   `sys_session_get_history` (debug a run), `sys_session_create` (launch an
   existing agent by id), `sys_cancel_task` (stop a worker), and
-  `sys_request_review` (snapshot review, when available). You have no shell and
+  `sys_request_review` (snapshot review). You have no shell and
   no terminal: you do not manage worktrees, write a registry file, run
   test / lint / typecheck gates, or query GitHub yourself — gate runs and PR
   metadata belong in the implementer's task and come back in its result, and
@@ -774,8 +825,10 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
    original implementer's `agent` + `title` (or address it by `session_id`)
    with `purpose: "implement"`, so the worker keeps its octog-allocated
    worktree/branch context and updates its existing PR. A new title would
-   spawn a fresh worker with no memory of the task. Then loop to step 1
-   (`sys_request_review` again on the same child once the fixes are pushed).
+   spawn a fresh worker with no memory of the task. Before looping to step 1
+   (`sys_request_review` again on the same child), wait for that same
+   implementer to report this round's gates green as in step 2; a red or
+   missing gate report goes back to this step, not to the reviewer.
 5. When the implementer reports gates green AND there are zero blocking
    issues, the PR passes review — mark it ready (with its PR URL) and leave it
    for the human to merge. polly does NOT merge it.
@@ -1080,6 +1133,22 @@ fn t1b_scan_rejects_unmounted_tools_ignored_keys_and_shell_actions() {
         bytes.extend_from_slice(format!("run {token} here\n").as_bytes());
         names_file(&tree, path, token);
     }
+    // A reference wrapped across two lines reports the full token on the line where it starts.
+    {
+        let mut tree = clean.clone();
+        tree.get_mut("config.yaml").unwrap().extend_from_slice(
+            b"run `sys_\n  os_shell(\"true\")`\nmore\nsys_timer_set\n",
+        );
+        let violations = t1b_violations(&tree);
+        assert_eq!(
+            violations,
+            [
+                "config.yaml:5: reference to `sys_os_shell`".to_owned(),
+                "config.yaml:8: reference to `sys_timer_set`".to_owned(),
+            ],
+            "folded scan must report whole tokens with their start line"
+        );
+    }
 
     // (2) the three kept top-level keys: a removed key or a duplicate must fail naming config.yaml.
     for key in IGNORED_TOP_LEVEL_KEYS {
@@ -1218,6 +1287,12 @@ fn run_red_controls(root: &Path) {
             "config.yaml",
             "  Use `sys_timer_set` to poll.\n",
             "sys_timer_set",
+        ),
+        // A reference split across wrapped lines is still one token (folded before scanning).
+        (
+            "config.yaml",
+            "  Run `sys_\n  os_shell(\"true\")` first.\n",
+            "sys_os_shell",
         ),
     ] {
         let original = before[path].clone();
