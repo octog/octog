@@ -368,9 +368,9 @@ fn t1b_violations(tree: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
         // text with line breaks and their indentation folded, so a reference split across
         // wrapped lines (`sys_` / `os_shell`) is still one token; the reported line is the line
         // the token starts on.
-        let (folded, line_starts) = fold_lines(&String::from_utf8_lossy(bytes));
+        let (folded, line_starts, joins) = fold_lines(&String::from_utf8_lossy(bytes));
         let mut search_from = 0;
-        while let Some((tool, at)) = unmounted_tool_reference(&folded[search_from..]) {
+        while let Some((tool, at)) = unmounted_tool_reference(&folded[search_from..], &joins) {
             let at = search_from + at;
             let line = line_starts.partition_point(|&start| start <= at);
             violations.push(format!("{path}:{line}: reference to `{tool}`"));
@@ -413,34 +413,46 @@ fn t1b_violations(tree: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
 // Folds every `\n` (with any `\r` before it) and the next line's indentation into one space, or
 // into nothing when a tool-name character (`[A-Za-z0-9_*]`) sits on both sides, so a token
 // wrapped mid-name is whole again while ordinary prose keeps its word boundary. Returns the
-// folded text and the byte offset in it at which each original line (1-based) starts.
-fn fold_lines(text: &str) -> (String, Vec<usize>) {
+// folded text, the byte offset in it at which each original line (1-based) starts, and the
+// byte offsets in it at which two lines were joined with no separator.
+fn fold_lines(text: &str) -> (String, Vec<usize>, BTreeSet<usize>) {
     let mut folded = String::with_capacity(text.len());
     let mut line_starts = Vec::new();
+    let mut joins = BTreeSet::new();
+    // Whether the previous emitted line ends with a tool-name character; a leading blank line
+    // leaves `folded` empty, so this is tracked instead of indexing `folded.len() - 2`.
+    let mut previous_ends_name = false;
     for (index, line) in text.split('\n').enumerate() {
         let line = line.trim_start_matches([' ', '\t']);
         let line = line.strip_suffix('\r').unwrap_or(line);
+        let starts_name = line.as_bytes().first().is_some_and(|&byte| joins_name(byte));
         if index > 0 {
             folded.push(' ');
         }
         line_starts.push(folded.len());
-        let joins_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'*';
         if index > 0
-            && joins_name(folded.as_bytes()[folded.len() - 2])
-            && line.as_bytes().first().is_some_and(|&byte| joins_name(byte))
+            && previous_ends_name
+            && starts_name
         {
             folded.pop();
             *line_starts.last_mut().unwrap() -= 1;
+            joins.insert(folded.len());
         }
         folded.push_str(line);
+        previous_ends_name = line.as_bytes().last().is_some_and(|&byte| joins_name(byte));
     }
-    (folded, line_starts)
+    (folded, line_starts, joins)
+}
+
+fn joins_name(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'*'
 }
 
 // The first unmounted-tool token in `text` with its byte offset; among tokens starting at the
 // same offset the longest is reported, so `sys_os_*` and `sys_os_shell` are both reported by
-// name rather than by the shared prefix.
-fn unmounted_tool_reference(text: &str) -> Option<(String, usize)> {
+// name rather than by the shared prefix. A token ends at a line join, so two tokens that merely
+// sit on adjacent lines are not reported as one fabricated name.
+fn unmounted_tool_reference(text: &str, joins: &BTreeSet<usize>) -> Option<(String, usize)> {
     let mut found: Option<String> = None;
     let mut found_at = text.len();
     for tool in ["sys_terminal_launch", "sys_timer_set", "sys_os_"] {
@@ -452,6 +464,9 @@ fn unmounted_tool_reference(text: &str) -> Option<(String, usize)> {
             found_at = at;
             let mut end = at + tool.len();
             for (offset, ch) in text[at + tool.len()..].char_indices() {
+                if joins.contains(&(at + tool.len() + offset)) {
+                    break;
+                }
                 if ch.is_ascii_alphanumeric() || ch == '_' || ch == '*' {
                     end = at + tool.len() + offset + ch.len_utf8();
                 } else {
@@ -587,10 +602,24 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
       never edits."#,
             ),
             (
+                131,
+                132,
+                r#"  first non-whitespace token; put the full `IMPLEMENT` task, acceptance
+  contract, required green gates, and PR requirement inside the
+  condition (octog: never name a worktree path — the `implement` dispatch
+  gets its worktree from octog). Do not use child goal mode for `review`, `explore`, or `search`."#,
+            ),
+            (
                 143,
                 144,
                 r#"  to orient yourself or scope a delegation is fine (octog: your brain may read
   files; it has no shell); a sprawling read across the codebase is not."#,
+            ),
+            (
+                159,
+                159,
+                r#"  edit (no code) you draft yourself and hand to an `implement` dispatch per
+  the rule above. If the human says"#,
             ),
             (
                 170,
@@ -650,6 +679,13 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
                 225,
                 225,
                 r#"  emit the `Skill` / `sys_session_send` / `sys_read_inbox` calls — do not stop to"#,
+            ),
+            (
+                242,
+                243,
+                r#"  Authoring skills: skills are prose, not code, so you draft them yourself —
+  but on octog the file write still goes through an `implement` dispatch, like
+  any other repository write. A skill always belongs in polly's OWN skills"#,
             ),
             (
                 257,
@@ -788,7 +824,19 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
             (
                 13,
                 59,
-                r#"1. Request the review with
+                r#"1. Confirm the deterministic gates first. The gates (tests / lint / typecheck)
+   are the implementer's responsibility, run inside the implementer's worktree
+   by the implementer — the implement `input` must state them as part of the
+   acceptance contract and the worker must report them green. You cannot run
+   them yourself. Read the implementer's report for the commit it wants
+   reviewed: if any gate is red or missing, go to step 4 (gate-only path)
+   and do not request a review yet. If a pytest result's count must be
+   recorded or reconciled, have the implementer collect ground truth with
+   `python -m pytest --collect-only -q <same files>` against the exact file
+   set/command/commit it reported. Never accept `grep -c 'def test_'` as a
+   pytest count: it counts functions, not collected cases, and misses
+   parametrized case expansion.
+2. Request the review with
    `sys_request_review(child_task_id="<implementer child task id>")`. This is
    the ONLY way the review happens: octog snapshots the finished `implement`
    child at its current `HEAD` into an immutable, detached snapshot, launches
@@ -806,30 +854,23 @@ fn with_tool_surface(path: &str, source: &str, [first, second]: [&str; 2]) -> St
    your turn; collect the inbox-delivered structured verdict with
    `sys_read_inbox` when it returns. Use `sys_session_get_history` only to
    debug an empty or unclear review result.
-2. The deterministic gates (tests / lint / typecheck) are the implementer's
-   responsibility, run inside the implementer's worktree by the implementer
-   — the implement `input` must state them as part of the acceptance contract
-   and the worker must report them green. You cannot run them yourself. If the
-   implementer's report is red or missing a gate result, re-dispatch the
-   implementer (step 4) to drive it green first; don't involve the reviewer
-   yet. If a pytest result's count must be recorded or reconciled, have the
-   implementer collect ground truth with `python -m pytest --collect-only -q
-   <same files>` against the exact file set/command/commit it reported. Never
-   accept `grep -c 'def test_'` as a pytest count: it counts functions, not
-   collected cases, and misses parametrized case expansion.
 3. The reviewer SURFACES issues; it does not fix them, and octog records the
    verdict (same-vendor review needs a one-time operator release; an
    undeclared vendor is refused — never work around that).
-4. For each **blocking** issue: add a fix-task and send the concrete fixes
-   back to the SAME implementer conversation via `sys_session_send` — reuse the
-   original implementer's `agent` + `title` (or address it by `session_id`)
-   with `purpose: "implement"`, so the worker keeps its octog-allocated
+4. Send work back to the implementer through ONE path — the SAME implementer
+   conversation via `sys_session_send`, reusing the original implementer's
+   `agent` + `title` (or addressing it by `session_id`) with
+   `purpose: "implement"`, so the worker keeps its octog-allocated
    worktree/branch context and updates its existing PR. A new title would
-   spawn a fresh worker with no memory of the task. Before looping to step 1
-   (`sys_request_review` again on the same child), wait for that same
-   implementer to report this round's gates green as in step 2; a red or
-   missing gate report goes back to this step, not to the reviewer.
-5. When the implementer reports gates green AND there are zero blocking
+   spawn a fresh worker with no memory of the task. Two triggers, same path:
+   - gate-only: a gate is red or missing on the commit to be reviewed — ask
+     the implementer to drive it green (no reviewer involved yet);
+   - blocking issue: for each **blocking** issue in the verdict, add a
+     fix-task and send the concrete fixes.
+   Either way, wait for that implementer to report this round's gates green
+   for the new commit, then loop to step 2 (`sys_request_review` again on
+   the same child); a still-red or missing gate report stays in this step.
+5. When the implementer reports gates green for the reviewed commit AND there are zero blocking
    issues, the PR passes review — mark it ready (with its PR URL) and leave it
    for the human to merge. polly does NOT merge it.
 6. If the contract can't be satisfied after a few loops, stop and escalate to"#,
@@ -1147,6 +1188,24 @@ fn t1b_scan_rejects_unmounted_tools_ignored_keys_and_shell_actions() {
                 "config.yaml:8: reference to `sys_timer_set`".to_owned(),
             ],
             "folded scan must report whole tokens with their start line"
+        );
+    }
+    // A leading blank line leaves `folded` empty when the join is decided; no panic, and the
+    // token on line 2 is reported on line 2.
+    for (second, expected) in [
+        ("sys_os_shell", Some("config.yaml:2: reference to `sys_os_shell`")),
+        ("async: true", None),
+    ] {
+        let mut tree = clean.clone();
+        tree.insert(
+            "config.yaml".to_owned(),
+            format!("\n  {second}\nasync: true\ncancellable: true\ntimers: true\n").into_bytes(),
+        );
+        let violations = t1b_violations(&tree);
+        assert_eq!(
+            violations,
+            expected.map(str::to_owned).into_iter().collect::<Vec<_>>(),
+            "leading blank line before {second:?}"
         );
     }
 

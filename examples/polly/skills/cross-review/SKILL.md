@@ -10,7 +10,19 @@ review is a sub-agent that returns a structured report, not a transcript
 anyone needs to read through.
 
 ## Procedure
-1. Request the review with
+1. Confirm the deterministic gates first. The gates (tests / lint / typecheck)
+   are the implementer's responsibility, run inside the implementer's worktree
+   by the implementer — the implement `input` must state them as part of the
+   acceptance contract and the worker must report them green. You cannot run
+   them yourself. Read the implementer's report for the commit it wants
+   reviewed: if any gate is red or missing, go to step 4 (gate-only path)
+   and do not request a review yet. If a pytest result's count must be
+   recorded or reconciled, have the implementer collect ground truth with
+   `python -m pytest --collect-only -q <same files>` against the exact file
+   set/command/commit it reported. Never accept `grep -c 'def test_'` as a
+   pytest count: it counts functions, not collected cases, and misses
+   parametrized case expansion.
+2. Request the review with
    `sys_request_review(child_task_id="<implementer child task id>")`. This is
    the ONLY way the review happens: octog snapshots the finished `implement`
    child at its current `HEAD` into an immutable, detached snapshot, launches
@@ -28,30 +40,23 @@ anyone needs to read through.
    your turn; collect the inbox-delivered structured verdict with
    `sys_read_inbox` when it returns. Use `sys_session_get_history` only to
    debug an empty or unclear review result.
-2. The deterministic gates (tests / lint / typecheck) are the implementer's
-   responsibility, run inside the implementer's worktree by the implementer
-   — the implement `input` must state them as part of the acceptance contract
-   and the worker must report them green. You cannot run them yourself. If the
-   implementer's report is red or missing a gate result, re-dispatch the
-   implementer (step 4) to drive it green first; don't involve the reviewer
-   yet. If a pytest result's count must be recorded or reconciled, have the
-   implementer collect ground truth with `python -m pytest --collect-only -q
-   <same files>` against the exact file set/command/commit it reported. Never
-   accept `grep -c 'def test_'` as a pytest count: it counts functions, not
-   collected cases, and misses parametrized case expansion.
 3. The reviewer SURFACES issues; it does not fix them, and octog records the
    verdict (same-vendor review needs a one-time operator release; an
    undeclared vendor is refused — never work around that).
-4. For each **blocking** issue: add a fix-task and send the concrete fixes
-   back to the SAME implementer conversation via `sys_session_send` — reuse the
-   original implementer's `agent` + `title` (or address it by `session_id`)
-   with `purpose: "implement"`, so the worker keeps its octog-allocated
+4. Send work back to the implementer through ONE path — the SAME implementer
+   conversation via `sys_session_send`, reusing the original implementer's
+   `agent` + `title` (or addressing it by `session_id`) with
+   `purpose: "implement"`, so the worker keeps its octog-allocated
    worktree/branch context and updates its existing PR. A new title would
-   spawn a fresh worker with no memory of the task. Before looping to step 1
-   (`sys_request_review` again on the same child), wait for that same
-   implementer to report this round's gates green as in step 2; a red or
-   missing gate report goes back to this step, not to the reviewer.
-5. When the implementer reports gates green AND there are zero blocking
+   spawn a fresh worker with no memory of the task. Two triggers, same path:
+   - gate-only: a gate is red or missing on the commit to be reviewed — ask
+     the implementer to drive it green (no reviewer involved yet);
+   - blocking issue: for each **blocking** issue in the verdict, add a
+     fix-task and send the concrete fixes.
+   Either way, wait for that implementer to report this round's gates green
+   for the new commit, then loop to step 2 (`sys_request_review` again on
+   the same child); a still-red or missing gate report stays in this step.
+5. When the implementer reports gates green for the reviewed commit AND there are zero blocking
    issues, the PR passes review — mark it ready (with its PR URL) and leave it
    for the human to merge. polly does NOT merge it.
 6. If the contract can't be satisfied after a few loops, stop and escalate to
