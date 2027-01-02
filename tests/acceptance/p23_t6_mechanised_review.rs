@@ -208,15 +208,16 @@ async fn fixture(
     let root = temp.path().to_path_buf();
     // A per-fixture copy: tests run in parallel and one of them removes the executable.
     let fake = {
+        let built = fake_acp();
         std::fs::create_dir_all(root.join("bin")).expect("bin dir");
         let copy = root.join("bin").join(
-            fake_acp()
+            built
                 .file_name()
                 .expect("fake ACP file name")
                 .to_string_lossy()
                 .to_string(),
         );
-        std::fs::copy(&fake, &copy).expect("fake ACP copy");
+        std::fs::copy(&built, &copy).expect("fake ACP copy");
         copy
     };
     let control = root.join("control");
