@@ -833,7 +833,8 @@ async fn t6_a_failed_reviewer_launch_leaves_the_commit_retryable() {
     let (brain, spawned) = implementer_child(&orchestration, &fx.root).await;
     // The reviewer's harness executable is gone: `launch_for_session` fails before a
     // process exists.
-    let hidden = fx.root.join("fake-acp.hidden");
+    // Same directory as the executable: a rename never crosses a volume boundary.
+    let hidden = fx.fake.with_file_name("octog-e2e-fake-acp.hidden");
     std::fs::rename(&fx.fake, &hidden).expect("hide the fake ACP");
     let first = request_review_raw(&orchestration, &brain, &spawned, "review-fail").await;
     std::fs::rename(&hidden, &fx.fake).expect("restore the fake ACP");
