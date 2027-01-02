@@ -206,7 +206,19 @@ async fn fixture(
 ) -> Fixture {
     let temp = tempfile::TempDir::new().expect("root");
     let root = temp.path().to_path_buf();
-    let fake = fake_acp();
+    // A per-fixture copy: tests run in parallel and one of them removes the executable.
+    let fake = {
+        std::fs::create_dir_all(root.join("bin")).expect("bin dir");
+        let copy = root.join("bin").join(
+            fake_acp()
+                .file_name()
+                .expect("fake ACP file name")
+                .to_string_lossy()
+                .to_string(),
+        );
+        std::fs::copy(&fake, &copy).expect("fake ACP copy");
+        copy
+    };
     let control = root.join("control");
     std::fs::create_dir_all(&control).expect("control dir");
     // Every harness of the fixture answers every prompt (the `complete` scenario).
@@ -844,7 +856,9 @@ async fn t6_a_failed_reviewer_launch_leaves_the_commit_retryable() {
         first.output_json
     );
     assert!(
-        first.output_json.contains("reviewer could not be launched"),
+        first
+            .output_json
+            .contains("child launch could not be prepared"),
         "{}",
         first.output_json
     );
