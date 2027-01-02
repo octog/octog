@@ -875,13 +875,15 @@ async fn t6_a_failed_reviewer_launch_leaves_the_commit_retryable() {
         .await
         .expect("bind after retry");
     assert_eq!(bound.verdict, "accepted", "{bound:?}");
+    let status = orchestration
+        .task_status(&octog::contracts::models::TaskId::new(
+            receipt["reviewer_task_id"].as_str().expect("id"),
+        ))
+        .await
+        .expect("status");
     assert!(
-        receipt["reviewer_task_id"]
-            .as_str()
-            .expect("id")
-            .ends_with("-2"),
-        "the retry is a second reviewer child: {}",
-        receipt["reviewer_task_id"]
+        !status.is_terminal(),
+        "the retry launched a fresh reviewer child: {status:?}"
     );
 }
 
