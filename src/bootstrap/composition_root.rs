@@ -1395,10 +1395,15 @@ pub async fn run_root(
     // detached, like every other session child (octog/octog#165); they are already
     // `Running`, so the launch loop below must not touch them.
     let reviewing = launch_reviewers(&orchestration, &orchestrator, &options).await;
-    let dispatched = first
-        .tool_calls
-        .iter()
-        .any(|call| call.normalized_name == tool_names::SESSION_SEND);
+    // A reviewer counts as a dispatched descendant: its governed turn is detached and
+    // writes the verdict and the brain's inbox entry, so a turn that only launched
+    // reviewers must still go through the wait loop. Completing the root here would end
+    // `block_on` and drop the runtime under the running reviewer.
+    let dispatched = !reviewing.is_empty()
+        || first
+            .tool_calls
+            .iter()
+            .any(|call| call.normalized_name == tool_names::SESSION_SEND);
     if !dispatched {
         orchestration
             .complete_root(&root.task_id, &first_output)
@@ -1456,10 +1461,13 @@ pub async fn run_root(
     // A child that could not launch was cancelled and already delivered its failed inbox
     // entry to the still-`Running` root. With no live child left there is nothing to wait
     // for, so the run proceeds to the summary turn instead of parking until `ask_timeout`.
+    // A reviewer launched by the turn is `Running`, not pending, and is waited for like
+    // any other live descendant.
     if orchestration
         .pending_children(&root.task_id)
         .await?
         .is_empty()
+        && !orchestration.has_pending_descendants(&root.task_id).await?
     {
         let resumed = orchestration
             .open_root_attempt(&root.task_id, &snapshot_hash)
