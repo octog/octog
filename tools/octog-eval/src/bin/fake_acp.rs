@@ -11,6 +11,8 @@
 //! control directory:
 //!
 //! - `complete`: answers the handshake and every prompt, exits on stdin EOF;
+//! - `garbage`: answers every request with a non-JSON line (a transport that does not speak
+//!   JSON-RPC; octog/octog#168 T7-07);
 //! - `exit-on-start`: exits with status 7 before answering anything;
 //! - `hang`: never answers the handshake, exits on stdin EOF;
 //! - `hang-prompt`: answers the handshake, never answers a prompt, exits on stdin EOF;
@@ -185,6 +187,9 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
     let stdin = std::io::stdin();
     let hanging = scenario == "hang";
     let hang_prompt = scenario == "hang-prompt";
+    // `garbage` (octog/octog#168 T7-07): every request is answered with a line that is not
+    // JSON, so the client sees a transport that does not speak JSON-RPC.
+    let garbage = scenario == "garbage";
     let mut sessions = 0u32;
     // The launch digest octog binds the manifest to. It arrives on `session/new`; the
     // `session/set_mode` request of this SDK version carries no `_meta`, so the echo on the
@@ -200,6 +205,11 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
             let _ = writeln!(log, "{line}");
         }
         if hanging {
+            continue;
+        }
+        if garbage {
+            let _ = writeln!(stdout, "not json-rpc: {line}");
+            let _ = stdout.flush();
             continue;
         }
         let Ok(message) = serde_json::from_str::<Value>(&line) else {

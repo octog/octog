@@ -416,11 +416,11 @@ enum WorkerProbes {
 /// A harness key that is not a built-in is a plugin (octog/octog#168 D1 (b')): the row is
 /// keyed by the declared string (the same key `check_dispatch` uses) and is `Ready` only when
 /// the resolved launcher command exists and the plugin answers the ACP `initialize`
-/// handshake (#168 D2). A key no enabled plugin resolves to gets a `binary-missing` row, so
-/// `spawn_worker` refuses it with the truth instead of skipping it.
+/// handshake (#168 D2). A key no enabled plugin resolves to gets no row.
 async fn probe_workers(
     directory: &AgentDirectory,
     plugins: &[crate::contracts::harness::HarnessDescriptor],
+    data_dir: &Path,
     builtins: WorkerProbes,
     probe: impl AsyncFn(&RunSession) -> Result<bool, ProbeFailure>,
 ) -> (Harnesses, Vec<&'static str>) {
@@ -431,8 +431,13 @@ async fn probe_workers(
         let key = &peer.executor.config.harness;
         let Some(worker) = RunSession::compile(peer, SessionRole::Worker) else {
             if !rows.contains_key(key) && tested.insert(key.clone()) {
-                let status = probe_plugin(key, plugins).await;
-                rows.insert(key.clone(), status);
+                // Only a key an enabled plugin resolves to gets a row (octog/octog#168
+                // T7-05/06: a bad-manifest or unenabled plugin has no row); a key that
+                // resolves to nothing keeps no row and `check_dispatch` refuses it with
+                // `binary-missing` exactly as before this slice.
+                if let Some(status) = probe_plugin(key, plugins, data_dir).await {
+                    rows.insert(key.clone(), status);
+                }
             }
             continue;
         };
@@ -461,41 +466,48 @@ async fn probe_workers(
     (Harnesses::Run(rows), unavailable)
 }
 
-/// The readiness of a plugin harness key: `binary-missing` when no enabled plugin resolves
-/// to it or its command does not resolve, `acp-init-failed` when the handshake does not
+/// The readiness of a plugin harness key, or `None` when no enabled plugin resolves to it
+/// (no row: the key is unknown, unenabled or quarantined). `Some(binary-missing)` when the
+/// plugin's command does not resolve, `Some(acp-init-failed)` when the handshake does not
 /// complete within the engine's budget (#168 D2). The probe process runs under the same
 /// `env_clear` + allowlist and throwaway profile as a dispatched child, with no prompt.
 async fn probe_plugin(
     key: &str,
     plugins: &[crate::contracts::harness::HarnessDescriptor],
-) -> ReadinessStatus {
+    data_dir: &Path,
+) -> Option<ReadinessStatus> {
     use crate::adapters::engines::acp::descriptor::{self, Resolution};
     let Resolution::Resolved(found) = descriptor::resolve(key, plugins) else {
-        return ReadinessStatus::NotReady(ReadinessReason::BinaryMissing);
+        return None;
     };
     if !plugins.iter().any(|plugin| plugin.id == found.id) {
         // A built-in id or alias: its row comes from the preset path above, never here.
-        return ReadinessStatus::NotReady(ReadinessReason::BinaryMissing);
+        return None;
     }
-    let data_dir = std::env::temp_dir();
+    // The same data directory the run composition builds the plugin engine with
+    // (`child_engines`), so the row predicts what a dispatch of that plugin gets.
     let Ok(engine) = AcpEngine::from_plugin_descriptor(
         &found,
         data_dir,
         Arc::new(DenyAllTools) as Arc<dyn PermissionHandler>,
     ) else {
-        return ReadinessStatus::NotReady(ReadinessReason::IsolationUnsupported);
+        return Some(ReadinessStatus::NotReady(
+            ReadinessReason::IsolationUnsupported,
+        ));
     };
     let Ok(workdir) = RunDirectory::create() else {
-        return ReadinessStatus::NotReady(ReadinessReason::IsolationUnsupported);
+        return Some(ReadinessStatus::NotReady(
+            ReadinessReason::IsolationUnsupported,
+        ));
     };
     let probed = engine
         .handshake_only()
         .probe_handshake(workdir.path())
         .await;
-    match probed {
+    Some(match probed {
         Ok(()) => ReadinessStatus::Ready,
         Err(reason) => ReadinessStatus::NotReady(reason),
-    }
+    })
 }
 
 pub(super) enum RunFailure {
@@ -520,6 +532,7 @@ pub(super) struct RunReport {
 async fn check_run(
     directory: &AgentDirectory,
     plugins: &[crate::contracts::harness::HarnessDescriptor],
+    data_dir: &Path,
 ) -> Result<(Harnesses, Vec<&'static str>, RunSession), RunFailure> {
     let brain = RunSession::compile(&directory.spec, SessionRole::Brain).ok_or(
         RunFailure::Brain("unresolved", ReadinessReason::BinaryMissing),
@@ -532,8 +545,14 @@ async fn check_run(
     if !authenticated {
         return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
     }
-    let (harnesses, unavailable) =
-        probe_workers(directory, plugins, WorkerProbes::All, probe_session).await;
+    let (harnesses, unavailable) = probe_workers(
+        directory,
+        plugins,
+        data_dir,
+        WorkerProbes::All,
+        probe_session,
+    )
+    .await;
     Ok((harnesses, unavailable, brain))
 }
 
@@ -547,7 +566,7 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
         .build()
         .ok()?;
     let (harnesses, unavailable, failure, brain) =
-        match runtime.block_on(check_run(&directory, &plugins)) {
+        match runtime.block_on(check_run(&directory, &plugins, config.data_dir())) {
             Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
             Err(reason) => {
                 // A brain refusal still reports the worker rows truthfully (#168 T7-01):
@@ -556,6 +575,7 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
                 let (rows, unavailable) = runtime.block_on(probe_workers(
                     &directory,
                     &plugins,
+                    config.data_dir(),
                     WorkerProbes::PluginsOnly,
                     probe_session,
                 ));
@@ -4005,8 +4025,14 @@ mod preflight_tests {
         let directory =
             AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
                 .unwrap();
-        let (snapshot, unavailable) =
-            probe_workers(&directory, &[], WorkerProbes::All, probe_session).await;
+        let (snapshot, unavailable) = probe_workers(
+            &directory,
+            &[],
+            &std::env::temp_dir(),
+            WorkerProbes::All,
+            probe_session,
+        )
+        .await;
         assert!(unavailable.is_empty());
         let info = snapshot.session_info(&directory);
         assert!(info.declared_package_harnesses.is_empty());
@@ -4033,29 +4059,46 @@ mod preflight_tests {
             AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
                 .unwrap();
         for failed in [preset::CLAUDE_CODE, preset::CODEX] {
-            let (snapshot, errors) =
-                probe_workers(&directory, &[], WorkerProbes::All, async |worker| {
+            let (snapshot, errors) = probe_workers(
+                &directory,
+                &[],
+                &std::env::temp_dir(),
+                WorkerProbes::All,
+                async |worker| {
                     assert_eq!(worker.options.role, SessionRole::Worker);
                     if worker.preset.engine_id == failed.engine_id {
                         Err(ProbeFailure::Transport)
                     } else {
                         Ok(true)
                     }
-                })
-                .await;
+                },
+            )
+            .await;
             assert_eq!(errors, [failed.engine_id]);
             assert_eq!(snapshot.session_info(&directory).spawnable_agents.len(), 1);
         }
-        let (none, _) =
-            probe_workers(&directory, &[], WorkerProbes::All, async |_| Ok(false)).await;
+        let (none, _) = probe_workers(
+            &directory,
+            &[],
+            &std::env::temp_dir(),
+            WorkerProbes::All,
+            async |_| Ok(false),
+        )
+        .await;
         assert!(none.session_info(&directory).spawnable_agents.is_empty());
-        let (snapshot, _) = probe_workers(&directory, &[], WorkerProbes::All, async |worker| {
-            if worker.preset.engine_id == preset::CODEX.engine_id {
-                Err(ProbeFailure::Rejected(ReadinessReason::ModeUnsupported))
-            } else {
-                Ok(true)
-            }
-        })
+        let (snapshot, _) = probe_workers(
+            &directory,
+            &[],
+            &std::env::temp_dir(),
+            WorkerProbes::All,
+            async |worker| {
+                if worker.preset.engine_id == preset::CODEX.engine_id {
+                    Err(ProbeFailure::Rejected(ReadinessReason::ModeUnsupported))
+                } else {
+                    Ok(true)
+                }
+            },
+        )
         .await;
         let expected = snapshot.session_info(&directory);
         assert_eq!(expected.spawnable_agents, ["claude_code"]);

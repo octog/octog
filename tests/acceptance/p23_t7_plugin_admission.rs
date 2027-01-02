@@ -380,8 +380,10 @@ fn t7_05_bad_manifest_is_isolated() {
     fx.user_plugin("good", &fx.good_manifest());
     fx.user_plugin("bad", "id: acp:bad\ntransport: mcp\ncommand: x\n");
     // `acp:bad` never produces a descriptor, so no peer can declare it; the row table can
-    // only carry the good plugin. A peer naming an id nothing resolves gets `binary-missing`
-    // (covered by the preflight half below), and `agents validate` refuses it outright.
+    // only carry the good plugin. A peer naming an id no enabled plugin resolves to gets no
+    // row either (octog/octog#168 T7-05/06 "no row"); `check_dispatch` then refuses that
+    // agent with `binary-missing` (the T4-b rule for a key without a row), and `agents
+    // validate` refuses the peer outright.
     let agents = fx.agents(&[("plugin-worker", PLUGIN_WORKER_YAML)]);
     let info = fx.preflight(&agents);
     assert_eq!(row(&info, PLUGIN_ID), true, "{info}");
@@ -390,8 +392,27 @@ fn t7_05_bad_manifest_is_isolated() {
         "{info}"
     );
     let unknown = fx.agents(&[("other-worker", OTHER_WORKER_YAML)]);
+    fx.clear_wire();
     let info = fx.preflight(&unknown);
-    assert_eq!(row(&info, OTHER_ID), "binary-missing", "{info}");
+    let rows = info["configured_harnesses"].as_object().expect("rows");
+    assert_eq!(rows.len(), 2, "two built-ins only: {rows:?}");
+    assert!(
+        rows.get(OTHER_ID).is_none(),
+        "no row for an unresolved key: {info}"
+    );
+    // The agent is still refused: it is not spawnable, and a key with no row is
+    // `binary-missing` at dispatch (`Harnesses::check` on a missing key).
+    // A refused brain reports no spawnable agent at all; the unresolved one is never listed.
+    let spawnable = info["spawnable_agents"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !spawnable.iter().any(|v| v == "other-worker"),
+        "the unresolved agent is not spawnable: {spawnable:?}"
+    );
+    assert_eq!(ReadinessReason::BinaryMissing.as_str(), "binary-missing");
+    assert!(fx.wire().is_empty(), "an unresolved key is never probed");
     // `agents validate` reports the quarantine on a directory whose peers all resolve
     // (a peer naming an unknown harness is itself refused, which is the validate gate).
     let validate_dir = fx.agents(&[("plugin-worker", PLUGIN_WORKER_YAML)]);
@@ -432,7 +453,10 @@ fn t7_06_unenabled_workspace_plugin_is_not_loaded() {
     std::fs::create_dir_all(&dir).expect("workspace plugin dir");
     std::fs::write(dir.join("plugin.yaml"), fx.good_manifest()).expect("manifest");
     let info = fx.preflight(&agents);
-    assert_eq!(row(&info, PLUGIN_ID), "binary-missing", "{info}");
+    assert!(
+        info["configured_harnesses"].get(PLUGIN_ID).is_none(),
+        "no row for an unenabled plugin: {info}"
+    );
     assert!(
         fx.wire().is_empty(),
         "an unenabled workspace plugin is never launched"
@@ -456,6 +480,15 @@ fn t7_07_failed_initialize_is_acp_init_failed_and_reclaims_the_process() {
     assert!(
         started.elapsed() < std::time::Duration::from_secs(120),
         "the hang is bounded by the handshake budget"
+    );
+    // Garbage instead of a JSON-RPC answer: the same row, within the same budget.
+    std::fs::write(fx.control.join("scenario-claude"), "garbage\n").expect("scenario");
+    let started = std::time::Instant::now();
+    let info = fx.preflight(&agents);
+    assert_eq!(row(&info, PLUGIN_ID), "acp-init-failed", "{info}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(120),
+        "garbage is bounded by the handshake budget"
     );
     let pids = std::fs::read_dir(fx.control.join("pids"))
         .map(|entries| entries.flatten().count())

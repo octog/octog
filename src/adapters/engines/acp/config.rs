@@ -471,8 +471,8 @@ impl Drop for RunDirectory {
 const HOST_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM"];
 
 /// Child environment names a harness plugin manifest may not set (octog/octog#168): the
-/// isolation profile, the host allowlist the engine forwards itself, the package cache and
-/// bridge settings, and every credential name octog knows a built-in bridge reads.
+/// isolation profile, the host allowlist the engine forwards itself, the Node options, and
+/// (by prefix below) every npm, bridge-setting and provider family of the built-ins.
 fn reserved_plugin_env(name: &str) -> bool {
     const RESERVED: &[&str] = &[
         "HOME",
@@ -491,22 +491,22 @@ fn reserved_plugin_env(name: &str) -> bool {
         "LANG",
         "LC_ALL",
         "TERM",
-        "npm_config_cache",
-        "npm_config_offline",
-        "npm_config_ignore_scripts",
-        "npm_config_logs_max",
-        "CODEX_HOME",
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_MODEL",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
+        "NODE_OPTIONS",
+        "NODE_PATH",
     ];
     // Windows environment names are case-insensitive; compare the way the OS would.
+    // Every `npm_config_*` read by npm / the npm-launched bridges is reserved as a family:
+    // the isolated launch sets the four it needs, and any other would redirect the package
+    // cache, the registry or the user config of a built-in launch.
+    let lower = name.to_ascii_lowercase();
     RESERVED
         .iter()
         .any(|reserved| reserved.eq_ignore_ascii_case(name))
+        // The whole built-in namespace is octog's: every npm / bridge-setting family and
+        // every provider family, whatever suffix a release of the bridge reads next.
+        || ["npm_config_", "claude_code_", "anthropic_", "openai_", "codex_"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Default handshake budget (spec §5 item 5).
@@ -1657,8 +1657,13 @@ mod tests {
             "USERPROFILE",
             "PATH",
             "npm_config_cache",
+            "npm_config_registry",
+            "NODE_OPTIONS",
             "CODEX_HOME",
             "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "openai_api_key",
             "OPENAI_BASE_URL",
         ] {
             let config = AcpEngineConfig::new("fake-acp", "data").env(reserved);
