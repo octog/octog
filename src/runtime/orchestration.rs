@@ -1801,7 +1801,10 @@ where
     }
 
     /// The first reviewer title for `snapshot_id` under `parent` whose Task does not exist
-    /// yet, and the id that title resolves to. `reviewer_title` names the attempt.
+    /// yet, and the id that title resolves to. `reviewer_title` names the attempt. An
+    /// earlier attempt that is still non-terminal means a reviewer is running: the slot is
+    /// `Conflict`, which closes the check-then-act window between `reviewer_running` and
+    /// the child's creation for a concurrent request on the same parent.
     async fn fresh_reviewer_slot(
         &self,
         parent: &TaskId,
@@ -1813,6 +1816,11 @@ where
             match self.tasks.get(&reviewer).await {
                 Err(StorageError::NotFound { .. }) => return Ok((title, reviewer)),
                 Err(error) => return Err(error),
+                Ok(task) if !task.status.is_terminal() => {
+                    return Err(StorageError::Conflict {
+                        resource: format!("a reviewer of {snapshot_id} is still running"),
+                    });
+                }
                 Ok(_) => {}
             }
         }

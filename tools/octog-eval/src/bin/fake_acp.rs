@@ -447,8 +447,17 @@ fn scripted_tool_call(control: &Path) -> Option<Value> {
     std::fs::rename(&path, &claimed).ok()?;
     let path = claimed;
     let raw = std::fs::read_to_string(&path).ok()?;
-    let call: Value = serde_json::from_str(&raw).ok()?;
     let _ = std::fs::remove_file(&path);
+    let call: Value = match serde_json::from_str(&raw) {
+        Ok(call) => call,
+        Err(error) => {
+            relay_log(
+                control,
+                &format!("tool-call.json is not valid JSON: {error}"),
+            );
+            return None;
+        }
+    };
     Some(json!({
         "name": call.get("name")?.as_str()?,
         "arguments": call.get("arguments").cloned().unwrap_or_else(|| json!({})),
