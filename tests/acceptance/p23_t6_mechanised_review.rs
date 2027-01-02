@@ -388,7 +388,7 @@ async fn implementer_child(
         "harnesses": orchestration.session_get_info().configured_harnesses,
     }));
     let brain = orchestration
-        .bind_root("add one file and have it reviewed", &snapshot_hash)
+        .bind_root("add one file and have it reviewed", &snapshot_hash, None)
         .await
         .expect("root");
     let scope = Arc::new(ToolExecutionScope::new(
@@ -1238,7 +1238,7 @@ async fn real_dispatch_with(
         "harnesses": orchestration.session_get_info().configured_harnesses,
     }));
     let brain = orchestration
-        .bind_root("add one file and have it reviewed", &snapshot_hash)
+        .bind_root("add one file and have it reviewed", &snapshot_hash, None)
         .await
         .expect("root");
     let scope = Arc::new(ToolExecutionScope::new(

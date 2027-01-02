@@ -319,6 +319,7 @@ async fn real_bridge_scenario(harness: &str, tool_calls_reachable: bool) {
         .bind_root(
             "t8 real-bridge root",
             &octog::kernel::json_digest::canonical_sha256(&serde_json::json!({"harnesses": []})),
+            None,
         )
         .await
         .expect("bind root");

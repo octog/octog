@@ -22,6 +22,13 @@ use tower::ServiceExt;
 /// Supervisor cannot depend on octog, so this list is the single source both sides pin.
 /// When you add an `ENV_*` constant to `bootstrap/config.rs`, add its variable here **and** to
 /// RFC 0269 §4b; this test fails until you do.
+///
+/// The one exception is a constant that must never reach a child by contract:
+/// `OCTOG_DEV_UNATTESTED_BRAIN` (RFC 0057 amendment 2027-01-02, octog/octog#175 T9-07) is a
+/// debug-only admission switch read once at `octog run` preflight, and the amendment forbids
+/// forwarding it to any child, so it is deliberately absent from the default `child_env`.
+/// It is listed in `NEVER_FORWARDED` below; adding another name there needs the same
+/// contract-level reason.
 const RFC_0269_CHILD_ENV: &[&str] = &[
     "OCTOG_DATA_DIR",
     "OCTOG_ENGINE_CHAT",
@@ -41,6 +48,10 @@ const RFC_0269_CHILD_ENV: &[&str] = &[
     "OCTOG_SIGNAL_SOURCES_FILE",
 ];
 
+/// `ENV_*` constants that are read by the parent only and must not be forwarded by the
+/// Supervisor's default `child_env`.
+const NEVER_FORWARDED: &[&str] = &["OCTOG_DEV_UNATTESTED_BRAIN"];
+
 #[test]
 fn default_child_env_equals_every_env_constant_in_config() {
     let source = include_str!("../src/bootstrap/config.rs");
@@ -48,6 +59,7 @@ fn default_child_env_equals_every_env_constant_in_config() {
         .lines()
         .filter(|line| line.starts_with("pub const ENV_"))
         .filter_map(|line| line.split('"').nth(1))
+        .filter(|name| !NEVER_FORWARDED.contains(name))
         .collect();
     constants.sort_unstable();
     let mut expected = RFC_0269_CHILD_ENV.to_vec();

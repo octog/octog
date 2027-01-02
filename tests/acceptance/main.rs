@@ -24,3 +24,5 @@ mod p23_t6_mechanised_review;
 mod p23_t7_plugin_admission;
 #[path = "p23_t8_tool_surface.rs"]
 mod p23_t8_tool_surface;
+#[path = "p23_t9_dev_brain_admission.rs"]
+mod p23_t9_dev_brain_admission;

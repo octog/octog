@@ -47,7 +47,7 @@ fn refused_run(cmd: &mut Command, reason: &str) -> serde_json::Value {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains("private-test-goal"));
     let info: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(info["brain_readiness"], false);
+    assert_eq!(info["brain_readiness"], serde_json::json!(false));
     let configured = info["configured_harnesses"].as_object().unwrap();
     assert_eq!(configured.len(), 2);
     assert!(configured.contains_key("claude-native"));
@@ -294,7 +294,7 @@ fn cached_brain_refuses_unverified_evidence_before_launch() {
     assert!(!err.contains("private-test-goal"));
     let info: serde_json::Value =
         serde_json::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
-    assert_eq!(info["brain_readiness"], false);
+    assert_eq!(info["brain_readiness"], serde_json::json!(false));
     assert!(!data.join("octog.db").exists());
     assert_eq!(
         fs::read_to_string(&record).unwrap(),

@@ -335,7 +335,7 @@ mod tests {
 
     use super::*;
     use crate::contracts::ports::SessionOptions;
-    use crate::runtime::orchestration::{Harnesses, SessionInfo};
+    use crate::runtime::orchestration::{BrainReadiness, Harnesses, SessionInfo};
 
     fn run_args() -> impl Iterator<Item = OsString> {
         ["run", "agents", "goal"].map(OsString::from).into_iter()
@@ -445,7 +445,7 @@ mod tests {
                 order.borrow_mut().push("preflight");
                 Some(RunReport {
                     info: SessionInfo {
-                        brain_readiness: true,
+                        brain_readiness: BrainReadiness::Ready,
                         spawnable_agents: Vec::new(),
                         configured_harnesses: BTreeMap::new(),
                         declared_package_harnesses: BTreeMap::new(),
@@ -454,7 +454,7 @@ mod tests {
                     },
                     failure: None,
                     unavailable: Vec::new(),
-                    harnesses: Some(Harnesses::Run(BTreeMap::new())),
+                    harnesses: Some(Harnesses::for_run(BTreeMap::new(), BrainReadiness::Ready)),
                     brain: Some(SessionOptions::default()),
                 })
             },

@@ -885,6 +885,7 @@ async fn crash_host() {
         .bind_root(
             "dispatch one child and crash before worker evidence",
             &snapshot_hash,
+            None,
         )
         .await
         .expect("crash-host root");

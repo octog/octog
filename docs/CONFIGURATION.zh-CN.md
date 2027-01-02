@@ -29,6 +29,14 @@
 | `OCTOG_BOOT_ID` | 随机生成 | 32 位十六进制 boot identity。Supervisor 可注入；普通部署无需设置 |
 | `OCTOG_COMMIT` | 编译期注入，缺省 `unknown` | `/healthz` 报告的构建提交。Supervisor 的预期身份检查要求它是 40 位小写十六进制 |
 
+**仅限开发（debug 构建）：`OCTOG_DEV_UNATTESTED_BRAIN=1`** 允许一次 `octog run` 在 brain 因
+`attestation-failed`（pinned bridge 未应答 `_meta.octog` manifest 契约）被拒绝时继续执行
+（RFC 0057 2027-01-02 修正案）。该变量只存在于 `cfg(debug_assertions)` 构建；release 二进制既不读取
+它，也不包含这个字符串。被跳过的只有 manifest 应答：pinned 版本、artifact 身份、isolation claim
+校验以及 `DenyAllTools` + PEP 限制仍然生效；运行报告打印 `"brain_readiness": "unattested-dev"`
+（绝不打印 `true`），每条根 Task 事件和 admission snapshot hash 都带
+`admission = "unattested-dev"`，且这样的运行永远不是 Phase 23 验收证据。此路径没有配置文件键。
+
 上述两个默认值中的 `~` 取第一个可用的用户主目录绝对路径。Windows 先检查 `USERPROFILE`，再检查
 `HOME`。POSIX 先检查 `HOME`，再检查 `USERPROFILE`。如果找不到绝对路径，校验命令会跳过默认用户插件目录。
 

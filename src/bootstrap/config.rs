@@ -71,6 +71,10 @@ pub const ENV_SERVICE_SHUTDOWN_TIMEOUT_MS: &str = "OCTOG_SERVICE_SHUTDOWN_TIMEOU
 /// evolution settings.
 pub const ENV_SIGNAL_SOURCES_FILE: &str = "OCTOG_SIGNAL_SOURCES_FILE";
 
+/// Environment variable opting a development build into unattested brain admission
+/// (RFC 0057 amendment 2027-01-02, octog/octog#175). Read only under `cfg(debug_assertions)`.
+pub const ENV_DEV_UNATTESTED_BRAIN: &str = "OCTOG_DEV_UNATTESTED_BRAIN";
+
 /// Prefix every child provider host variable must carry (octog/octog#156 v2).
 pub const CHILD_PROVIDER_HOST_PREFIX: &str = "OCTOG_PROVIDER_";
 
