@@ -831,9 +831,12 @@ async fn t6_a_failed_reviewer_launch_leaves_the_commit_retryable() {
     let fx = fixture(("reviewer", REVIEW_YAML), None).await;
     let (_composition, orchestration, _orchestrator) = compose(&fx, None).await;
     let (brain, spawned) = implementer_child(&orchestration, &fx.root).await;
-    let scenario = fx.root.join("control").join("scenario-claude");
-    std::fs::write(&scenario, "exit-on-start\n").expect("failing scenario");
+    // The reviewer's harness executable is gone: `launch_for_session` fails before a
+    // process exists.
+    let hidden = fx.root.join("fake-acp.hidden");
+    std::fs::rename(&fx.fake, &hidden).expect("hide the fake ACP");
     let first = request_review_raw(&orchestration, &brain, &spawned, "review-fail").await;
+    std::fs::rename(&hidden, &fx.fake).expect("restore the fake ACP");
     assert!(
         !first.ok,
         "a failed launch is reported: {}",
@@ -844,7 +847,6 @@ async fn t6_a_failed_reviewer_launch_leaves_the_commit_retryable() {
         "{}",
         first.output_json
     );
-    std::fs::write(&scenario, "complete\n").expect("working scenario");
     let receipt = request_review(&orchestration, &brain, &spawned).await;
     let reviewer = orchestration.take_reviewers().remove(0);
     let bound = orchestration
