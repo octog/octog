@@ -180,6 +180,27 @@ fn unverified_harnesses() -> std::collections::BTreeMap<String, ReadinessStatus>
         .collect()
 }
 
+/// Returns true only in debug builds AND when `OCTOG_DEV_UNATTESTED_BRAIN=1` is set
+/// (RFC 0057 amendment 2027-01-02, octog/octog#175).
+///
+/// This is the sole function in the crate guarded by `cfg(debug_assertions)` that reads
+/// `OCTOG_DEV_UNATTESTED_BRAIN`. Release builds compile this to `false` and never reference
+/// the variable name.
+#[cfg(debug_assertions)]
+fn dev_unattested_brain_enabled() -> bool {
+    matches!(
+        std::env::var_os(config::ENV_DEV_UNATTESTED_BRAIN),
+        Some(value) if value == "1"
+    )
+}
+
+/// Release binaries have no development-only brain admission path (RFC 0057 amendment
+/// 2027-01-02).
+#[cfg(not(debug_assertions))]
+fn dev_unattested_brain_enabled() -> bool {
+    false
+}
+
 fn configured_key(preset: &preset::AcpPreset) -> Option<(&'static str, &'static str)> {
     let (target, source) = preset.run_key()?;
     std::env::var(source)
@@ -4363,5 +4384,59 @@ mod preflight_tests {
         Config::new(data_dir)
             .with_signal_sources_yaml(yaml)
             .expect("config")
+    }
+
+    #[test]
+    fn dev_unattested_brain_env_reader_accepts_only_exact_one() {
+        const CHILD_MARKER: &str = "OCTOG_TEST_DEV_UNATTESTED_BRAIN_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            assert_eq!(dev_unattested_brain_enabled(), cfg!(debug_assertions));
+            return;
+        }
+        let exe = std::env::current_exe().expect("test executable");
+        let cases: [(&str, Option<&str>); 9] = [
+            ("unset", None),
+            ("empty", Some("")),
+            ("whitespace", Some("   ")),
+            ("zero", Some("0")),
+            ("true_literal", Some("true")),
+            ("yes_literal", Some("yes")),
+            ("two_literal", Some("2")),
+            ("padded_one", Some(" 1 ")),
+            ("exact_one", Some("1")),
+        ];
+        for (label, value) in cases {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.env_clear()
+                .env(CHILD_MARKER, "1")
+                .args([
+                    "--exact",
+                    "bootstrap::composition_root::preflight_tests::dev_unattested_brain_env_reader_accepts_only_exact_one",
+                    "--nocapture",
+                ]);
+            for key in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+            if let Some(val) = value {
+                cmd.env(config::ENV_DEV_UNATTESTED_BRAIN, val);
+            }
+            let output = cmd.output().expect("spawn child test");
+            let expected_ok = cfg!(debug_assertions) && value == Some("1");
+            if expected_ok {
+                assert!(
+                    output.status.success(),
+                    "{label}: expected success, stderr: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            } else {
+                assert!(
+                    !output.status.success(),
+                    "{label}: expected failure (gate off), stdout: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            }
+        }
     }
 }

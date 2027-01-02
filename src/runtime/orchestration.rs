@@ -582,6 +582,34 @@ fn run_dispatch_uses_worker_readiness_independently_of_the_brain() {
     assert!(Harnesses::Declarations(rows).check("worker", true).is_err());
 }
 
+#[test]
+fn brain_readiness_serializes_truthfully_and_never_coerces_unattested_dev() {
+    assert_eq!(
+        serde_json::to_value(BrainReadiness::Ready).unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        serde_json::to_value(BrainReadiness::NotReady).unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        serde_json::to_value(BrainReadiness::UnattestedDev).unwrap(),
+        serde_json::json!("unattested-dev")
+    );
+    assert!(BrainReadiness::Ready.is_ready());
+    assert!(BrainReadiness::Ready.is_admitted());
+    assert!(!BrainReadiness::UnattestedDev.is_ready());
+    assert!(BrainReadiness::UnattestedDev.is_admitted());
+    assert_eq!(
+        BrainReadiness::UnattestedDev.admission_tag(),
+        Some("unattested-dev")
+    );
+    assert_eq!(BrainReadiness::Ready.admission_tag(), None);
+    assert_eq!(BrainReadiness::NotReady.admission_tag(), None);
+    assert!(!BrainReadiness::NotReady.is_ready());
+    assert!(!BrainReadiness::NotReady.is_admitted());
+}
+
 /// Brain readiness reported by preflight and `sys_session_get_info` (RFC 0006 section 1.4,
 /// RFC 0057 amendment 2027-01-02).
 ///
