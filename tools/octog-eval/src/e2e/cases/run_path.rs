@@ -317,6 +317,11 @@ fn complete_turn_run(context: &Context, scenarios: Scenarios) -> Result<Complete
     // its part of the contract instead of the binary waiving it.
     let relay = staged.admission.relay_log();
     check(
+        relay.contains("notifications/initialized sent"),
+        "the bridge did not send notifications/initialized to the brain tool mount",
+        &truncate(&relay),
+    )?;
+    check(
         relay.contains("tools/list answered [sys_"),
         "the bridge did not complete the MCP handshake with the brain tool mount",
         &truncate(&relay),

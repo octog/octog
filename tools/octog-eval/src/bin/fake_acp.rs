@@ -21,10 +21,10 @@
 //!
 //! Like a real bridge, the fake starts every stdio server of the `mcpServers` entry of
 //! `session/new` (octog/octog#107 v1.2: octog mounts its brain tools there) and performs the
-//! MCP client handshake with each one over its stdin and stdout: `initialize`, then
-//! `tools/list`. octog admits the brain session only once that handshake reached `tools/list`,
-//! so a bridge that skipped it would be refused before any prompt. The transcript of the
-//! handshake is appended to `<control>/relay.log`; it holds no token (the relay adds it).
+//! MCP client handshake with each one over its stdin and stdout: `initialize`,
+//! `notifications/initialized`, then `tools/list`. octog waits for `tools/list` before
+//! admitting the brain session. The fake appends the outcome to `<control>/relay.log`;
+//! it holds no token (the relay adds it).
 //!
 //! Every process writes its pid below `<control>/pids/`, including each started server, so
 //! the runner can prove that no process of the fake survives the octog binary. Every line
@@ -429,10 +429,8 @@ fn prompt_reply(control: &Path) -> String {
 ///
 /// Each entry is `{name, command, args, env}`. The server is started with a cleared
 /// environment plus the listed variables, its pid joins the ledger, and a thread of its own
-/// runs the handshake: `initialize`, then `tools/list` once `initialize` was answered. The
-/// outcome is appended to `<control>/relay.log`. A server that cannot be started or that
-/// answers nothing is recorded and skipped: octog then refuses the session, which is the
-/// behaviour under test when a bridge cannot reach its mounted tools.
+/// runs the handshake and lists the tools after initialization. If the server cannot
+/// start or never answers, octog refuses the session before any prompt.
 fn start_servers(control: &Path, servers: Option<&Value>) {
     let Some(servers) = servers.and_then(Value::as_array) else {
         return;
@@ -517,9 +515,29 @@ fn handshake(control: PathBuf, name: String, scripted: bool, mut child: Child) {
         return;
     };
     let mut stdout = BufReader::new(stdout);
-    let initialized = exchange(
-        &mut stdin,
-        &mut stdout,
+    let (outcome, ready) = initialize_and_list(&mut stdin, &mut stdout);
+    relay_log(&control, &format!("{name}: {outcome}"));
+    // A scripted tool call (octog/octog#165 T6-01): when the control directory names one,
+    // this bridge calls it on the mounted server as a real bridge would, and records the
+    // answer. Only the first mounted server is allowed to make it.
+    if scripted
+        && ready
+        && let Some(call) = scripted_tool_call(&control)
+        && let Some(answer) = exchange(&mut stdin, &mut stdout, 3, "tools/call", call)
+    {
+        let _ = std::fs::write(control.join("tool-answer.json"), answer.to_string());
+    }
+    // Hold the pipes open; the session ends with this process.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Returns the relay transcript and whether the handshake reached a successful tool listing.
+fn initialize_and_list(stdin: &mut impl Write, stdout: &mut impl BufRead) -> (String, bool) {
+    let Some(answer) = exchange(
+        stdin,
+        stdout,
         1,
         "initialize",
         json!({
@@ -527,21 +545,26 @@ fn handshake(control: PathBuf, name: String, scripted: bool, mut child: Child) {
             "capabilities": {},
             "clientInfo": {"name": "octog-e2e-fake-acp", "version": "0"}
         }),
-    );
-    // `tools/list` follows a successful `initialize`, as the MCP handshake requires.
-    let listed = initialized
-        .as_ref()
-        .filter(|answer| answer.get("result").is_some())
-        .and_then(|_| exchange(&mut stdin, &mut stdout, 2, "tools/list", json!({})));
-    let line = match (&initialized, &listed) {
-        (Some(answer), _) if answer.get("result").is_none() => {
-            format!("{name}: initialize refused: {}", truncate_value(answer))
-        }
-        (None, _) => format!("{name}: initialize was not answered"),
-        (_, Some(answer)) if answer.get("result").is_none() => {
-            format!("{name}: tools/list refused: {}", truncate_value(answer))
-        }
-        (_, Some(answer)) => {
+    ) else {
+        return ("initialize was not answered".to_string(), false);
+    };
+    if !answer["result"].is_object() || answer.get("error").is_some() {
+        return (
+            format!("initialize refused: {}", truncate_value(&answer)),
+            false,
+        );
+    }
+    // A notification has no id and receives no response. Flush it before listing tools.
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    if send_frame(stdin, &notification).is_err() {
+        return ("notifications/initialized write failed".to_string(), false);
+    }
+    let (listed, ready) = match exchange(stdin, stdout, 2, "tools/list", json!({})) {
+        Some(answer) if answer.get("result").is_none() => (
+            format!("tools/list refused: {}", truncate_value(&answer)),
+            false,
+        ),
+        Some(answer) => {
             let tools = answer
                 .pointer("/result/tools")
                 .and_then(Value::as_array)
@@ -553,24 +576,16 @@ fn handshake(control: PathBuf, name: String, scripted: bool, mut child: Child) {
                         .join(",")
                 })
                 .unwrap_or_default();
-            format!("{name}: tools/list answered [{tools}]")
+            (format!("tools/list answered [{tools}]"), true)
         }
-        (_, None) => format!("{name}: tools/list was not answered"),
+        None => ("tools/list was not answered".to_string(), false),
     };
-    relay_log(&control, &line);
-    // A scripted tool call (octog/octog#165 T6-01): when the control directory names one,
-    // this bridge calls it on the mounted server as a real bridge would, and records the
-    // answer. Only the first mounted server is allowed to make it.
-    if scripted
-        && let Some(call) = scripted_tool_call(&control)
-        && let Some(answer) = exchange(&mut stdin, &mut stdout, 3, "tools/call", call)
-    {
-        let _ = std::fs::write(control.join("tool-answer.json"), answer.to_string());
-    }
-    // Hold the pipes open; the session ends with this process.
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
-    }
+    (format!("notifications/initialized sent; {listed}"), ready)
+}
+
+fn send_frame(stdin: &mut impl Write, message: &Value) -> std::io::Result<()> {
+    writeln!(stdin, "{message}")?;
+    stdin.flush()
 }
 
 /// The scripted tool call of a session: `<control>/tool-call.json` holds `{name, arguments}`.
@@ -605,15 +620,14 @@ fn scripted_tool_call(control: &Path) -> Option<Value> {
 /// are skipped. A server that stays silent keeps this thread waiting; octog refuses the
 /// session on its own mount budget, which needs no transcript here.
 fn exchange(
-    stdin: &mut std::process::ChildStdin,
-    stdout: &mut BufReader<std::process::ChildStdout>,
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
     id: u8,
     method: &str,
     params: Value,
 ) -> Option<Value> {
     let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    writeln!(stdin, "{request}").ok()?;
-    stdin.flush().ok()?;
+    send_frame(stdin, &request).ok()?;
     let mut line = String::new();
     loop {
         line.clear();
@@ -667,4 +681,48 @@ fn manifest(launch_digest: &str, artifact_digest: Option<&str>) -> Value {
             "delegation": empty
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent_frames(replies: &str) -> Vec<Value> {
+        let mut sent = Vec::new();
+        initialize_and_list(&mut sent, &mut replies.as_bytes());
+        sent.lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn initialized_is_an_idless_notification_before_tools_list() {
+        let frames = sent_frames(
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}
+{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}
+"#,
+        );
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["method"], "initialize");
+        assert_eq!(frames[0]["id"], 1);
+        assert_eq!(
+            frames[1],
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        );
+        assert_eq!(frames[2]["method"], "tools/list");
+        assert_eq!(frames[2]["id"], 2);
+    }
+
+    #[test]
+    fn unanswered_or_refused_initialize_stops_the_handshake() {
+        for reply in [
+            "",
+            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"refused"}}"#,
+        ] {
+            let frames = sent_frames(reply);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0]["method"], "initialize");
+        }
+    }
 }
