@@ -305,10 +305,55 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 本白名单（验收 diff 白名单）与 D1 的别名兼容白名单相互独立：后者是它的真子集，只约束 adapter 的键映射。验收白名单含少量非授权键（`sandbox` / `os_env.type`），因为 octog 无法兑现它们。白名单之外的任何差异都使 T1 失败。
 
+### 2.7.1 修正案 2027-01-02：引入示例的工具面适配
+
+- **决策记录**：D-T10（2027-01-02 三方 cross-debate，一致结论：适配引入示例文本；绝不在 brain 上挂载 `sys_os_shell`；绝不向核心加入 polly 专用代码）。
+- **不修订规格**：本修正案仅明确 `examples/polly` 验收 diff 白名单与 T1 检查项；`docs/PROJECT_SPEC.md` 不定义验收 diff 白名单，保持不变。
+- **状态**：仅为设计契约，非已交付行为；待本 RFC PR 合并后由独立任务 Issue 实施。
+
+#### 差距
+
+引入的 `examples/polly/config.yaml` 与 `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md`（固定于上游 `omnigent-ai/omnigent@176d324ae36dfc3528a06120aefcf5c8c536b19e`）假定 omnigent 运行时模型：brain 可直接调用 `sys_os_shell`（及 `sys_os_*`）执行 `git worktree add`、保存 diff 快照、读写 `.polly/registry.json` 以及运行 shell 探测或 `gh` 命令，并可调用 `sys_terminal_launch` 与 `sys_timer_set`。与此相对，octog 的 brain 工具挂载（`src/kernel/tool_registry.rs:34`）仅暴露六个非 shell 的 `sys_*` 工具（`sys_cancel_task`、`sys_read_inbox`、`sys_session_create`、`sys_session_get_history`、`sys_session_get_info`、`sys_session_send`），且按设计绝不在 brain 上挂载 `sys_os_shell`（T3 禁止向 brain 暴露原始 shell）。此外，octog 已经原生提供了两项编排机制：`sys_session_send` 在 `purpose: "implement"` 时自动分配子 worktree（`src/runtime/orchestration.rs` 中的 `ChildWorktrees`），`sys_request_review` 自动为已完成的 `implement` 子任务生成快照（T6，octog/octog#165；已在 `SubTaskOrchestrator` 与 `ReviewCoordinator` 中按 brain 策略实现——将其加入 `brain_tools()` 对应 MCP 工具清单属于独立的运行时工作，不在本次纯文本修正案范围内）。这一差距是 octog 与 omnigent 的运行时模型差异，而不是双 worker 名册差异。
+
+#### 扩展后的 T1 白名单（唯一新增允许差异类别）
+
+除 §2.7 键表与双 worker 名册适配外，T1 在引入的 `examples/polly` 文本（`examples/polly/config.yaml` 的 prompt/注释与 `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md`）中**仅允许新增一类差异**：
+
+- **允许类别**：移除或改写对 octog 未挂载到 brain 的工具的引用——具体为 `sys_os_shell`（及 `sys_os_*`）、`sys_terminal_launch`、`sys_timer_set`——以及假定 brain 可直接执行 shell 的指令（`configured_harnesses` 的 shell 回退探测、手工 `git worktree add` / `git worktree remove`、手工 shell 重定向 diff 快照 / brain 侧直接跑门禁、直接读写 `.polly/registry.json`、经 `sys_os_shell` 调用 `gh`、直接落盘编写 skill/文档文件），改写后的流程须使用 octog 已提供的机制（`sys_session_send` 为 `purpose: "implement"` 自动创建 worktree、`sys_request_review` 自动生成跨厂商评审快照，以及 `sys_session_get_info` / `sys_read_inbox` / `sys_session_get_history` / `sys_cancel_task`）。
+- **可选模型工具**：对 `sys_list_models` 与 `sys_advise_models` 的引用保持「如可用（"if available"）」的可选语义不变。
+- **硬边界**：
+  - 不新增能力，不新增 YAML 键；
+  - 不改动 `guardrails`（`ask_timeout`、`blast_radius`、`spawn_bounds`、`purpose_guard`）、worker 名册（`claude_code`、`codex`）或本类与 §2.7 之外的任何章节；
+  - worker 声明 `examples/polly/agents/{claude_code,codex}/config.yaml` 仍严格受 §2.7 与双 worker 名册适配约束，不做额外 prompt 或键改动，且不得包含 `sys_os_shell` 引用；
+  - `examples/polly` 全目录（面向 brain 的文本与 worker prompt）不得残留任何 `sys_os_shell` / `sys_os_*`、`sys_terminal_launch` 或 `sys_timer_set` 引用；
+  - 绝不在 brain 上挂载 `sys_os_shell`，绝不向 octog 核心（`src/`）加入 polly 专用代码。
+
+#### 顶层键 `timers`、`async`、`cancellable`
+
+在 `main@13dc113` 上，`examples/polly/config.yaml` 包含顶层键 `async: true`、`cancellable: true` 与 `timers: true`。校验器（`src/kernel/agent_spec_validation.rs`）将三者列在 `ALLOWED_KEYS` 中，`src/contracts/agent_spec.rs` 将其解析进 `AgentSpec`，因此 `octog agents validate examples/polly` 可以通过，但运行时没有任何模块读取这三个字段——它们在运行时被静默忽略。
+
+**决策**：**(a) 在同一次工具面适配中从 `examples/polly/config.yaml` 删除 `async`、`cancellable`、`timers`**，并将其加入 §2.7 白名单，标注为「已删除；octog 忽略」。
+
+- **取舍**：删除这三个键可让 `examples/polly/config.yaml` 如实反映 octog 实际兑现的语义——直接消除 D-T10 讨论指出的静默忽略隐患——并避免在 prompt 移除 `sys_timer_set` 后仍保留 `timers: true` 的误导声明。代价是相对上游固定版本多删三行顶层 YAML；若保留并仅以文档说明忽略（方案 (b)），会在主示例里继续遗留无效死声明。本修正案不修改校验器（`ALLOWED_KEYS` / `AgentSpec`），因此外部仍携带这些键的 agent 包不会因此校验失败。
+
+#### §2.7.1 新增的 §2.7 白名单行
+
+| 键 / 面（精确路径） | octog 处理 |
+| --- | --- |
+| 顶层 `async`、`cancellable`、`timers` | 删除；octog 忽略（`ALLOWED_KEYS` / `AgentSpec` 接受不报错，运行时无读取方） |
+| 面向 brain 的文本（`examples/polly/config.yaml` prompt/注释与 `examples/polly/skills/{investigate,fanout,cross-review}/SKILL.md`） | 移除或改写对 `sys_os_shell` / `sys_os_*`、`sys_terminal_launch`、`sys_timer_set` 及 brain 直接 shell 操作的引用，改用 octog 已提供机制（`sys_session_send` 自动 worktree、`sys_request_review` 自动快照）；`sys_list_models` / `sys_advise_models` 保留「如可用」；不改动其他章节 |
+
+#### 新增 T1 子项（T1b）
+
+- **T1b 工具面 diff 边界**：相对上游固定版本（`omnigent-ai/omnigent@176d324ae36dfc3528a06120aefcf5c8c536b19e`）的工具面 diff 仅触及 §2.7 的键、双 worker 名册适配与上述 §2.7.1 唯一新增工具面类别（以及 `examples/polly/README.md` 记录该适配）；`octog agents validate examples/polly` 仍通过（3 个 YAML + 3 个 `SKILL.md`）；且面向 brain 的文本（以及 worker prompt）中不再残留任何 `sys_os_shell`（或 `sys_os_*`）、`sys_terminal_launch` 或 `sys_timer_set` 引用。
+
 ## 2.8 验收测试（T1–T8）
 
-- **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7 的键与
+- **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7（含 §2.7.1）的键与
   已记录的双 worker 名册调整内；`octog agents validate examples/polly` 通过（3 个 YAML + 3 个 `SKILL.md`）。
+  - **T1b 工具面 diff 边界（§2.7.1）**：工具面 diff 仅触及 §2.7.1 列明的引用（以及删除 `async`、`cancellable`、`timers`
+    与更新 `examples/polly/README.md` 表行）；`octog agents validate examples/polly` 仍通过；且面向 brain 的文本（以及
+    worker prompt）中不再残留任何 `sys_os_shell`（或 `sys_os_*`）、`sys_terminal_launch` 或 `sys_timer_set` 引用。
 - **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 2 个约定 worker 键
   （`claude-native`、`codex-native`），已装 claude-code/codex 只有在
   `set_mode` 与配置隔离成功（RFC 0057 D-T2a/b）后、且作为 brain 使用时约束探针通过（RFC 0057 D-T2c）后为 `true`；
@@ -464,3 +509,13 @@ Gate 0 在仓库外以真实两桥执行（`claude-agent-acp@0.117.1`、`codex-a
 - **脱敏**：key 值、解析后的 URL 与生成的 `config.toml` 内容绝不进入日志、错误或证据。
 - **决策记录**（cross-debate 2027-01-01，三方、三轮）：D3 定为本 RFC 的修订（既非新 RFC，也非仅改配置）；
   Q1 定为仅子会话，brain 作用域键记为后续项；Q3 缓解措施即上述命名空间要求、URL 加固与脱敏。
+
+## 2027-01-02：`examples/polly` 工具面适配（§2.7.1，D-T10）
+
+- 新增 §2.7.1，为 §2.7 的 T1 白名单扩展唯一一类允许差异：移除或改写 octog 未挂载到 brain 的工具引用
+  （`sys_os_shell` / `sys_os_*`、`sys_terminal_launch`、`sys_timer_set` 及 brain 直接 shell 操作），改为使用
+  octog 已提供的机制（`sys_session_send` 自动 worktree、`sys_request_review` 自动快照）；`sys_list_models` /
+  `sys_advise_models` 保留「如可用」；绝不在 brain 上挂载 `sys_os_shell`，绝不向核心加入 polly 专用代码。
+- 决定在同一次适配中从 `examples/polly/config.yaml` 删除被静默忽略的顶层键 `async`、`cancellable`、`timers`，
+  并将其记入白名单为「已删除；octog 忽略」（不破坏校验器兼容性）。
+- 在 §2.8 T1 下新增验收子项 **T1b**。仅为契约，由后续任务 Issue 实施。
