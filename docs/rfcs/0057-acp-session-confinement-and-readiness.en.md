@@ -10,6 +10,8 @@ English | [简体中文](0057-acp-session-confinement-and-readiness.md)
 - RFC PR: [octog/octog#57](https://github.com/octog/octog/pull/57)
 - Tracking Issue: [octog/octog#12](https://github.com/octog/octog/issues/12) (P23-D, contract v3)
 - Amends: [RFC 0006](0006-phase23-declarative-agent-orchestration.en.md) §1.4, §2.6 item 4, §2.8 T2
+- Amendments: 2027-01-01 (claude worker mode mapping, octog/octog#162); 2027-01-02 (development-only
+  brain admission without a manifest answer, D-T9)
 
 # Summary
 
@@ -29,6 +31,12 @@ against the real bridge that proves mutating actions are routed through
 `session/request_permission` before any side effect. It also records the two decisions taken in
 the #12 v3 debate: the PEP is the authoritative enforcement point keyed on a brain role, and
 failures fail closed by role.
+
+Two dated amendments follow the reference sections. The 2027-01-01 amendment fixes the claude
+worker mode mapping. The 2027-01-02 amendment adds a development-only brain admission path
+(`cfg(debug_assertions)` + `OCTOG_DEV_UNATTESTED_BRAIN=1`) that skips only the consumption of
+the bridge's `_meta.octog` answer, reports `brain_readiness = "unattested-dev"`, and never
+counts as acceptance evidence; release binaries are unchanged.
 
 # Motivation
 
@@ -477,6 +485,72 @@ isolated launch environment, so it can prove them absent. Such a proof is a reco
   a location, named an unlisted one, put a construction-guaranteed location under `planted`,
   or did not run, is refused by `octog run` (`tests/acceptance/p23_run_readiness.rs`).
 
+### Amendment 2027-01-02: Development-only brain admission without a manifest answer
+
+This dated amendment adds one explicit, default-off development path for brain admission. It
+changes nothing for worker sessions, for release binaries, or for any production composition:
+every contract above continues to hold byte-for-byte where `cfg(debug_assertions)` is off.
+
+**Motivation.** Neither pinned bridge answers the `_meta.octog` manifest contract, and the
+recorded probe evidence can only be produced by the ignored acceptance test under
+`OCTOG_TEST_EVIDENCE_DIR`, with the pin read from the preset's own launch arguments. A locally
+patched bridge therefore has no "normal" path into admission: its artifact fails the exact
+pin and digest checks, and the record writer is test-only. Until upstream ships the contract,
+`octog run` refuses every run at preflight, and the end-to-end path behind it (root Task
+binding, brain tool relay, dispatch, child worktrees, review snapshots, recovery) cannot be
+exercised on a developer machine at all. The alternative — waiting — is valid but blocks all
+local end-to-end development on a third party's release schedule.
+
+**Decision (D-T9, cross-debate record of 2027-01-02).**
+
+1. *Gate.* The path exists only under `cfg(debug_assertions)` **and** only when the operator
+   sets `OCTOG_DEV_UNATTESTED_BRAIN=1` for that one run. Both conditions are required
+   (conjunction). A release binary has no such code path; it ignores the variable and behaves
+   exactly as before. There is no configuration-file key: a key would be readable by a release
+   binary, which would turn the compile-time gate into a disjunction.
+2. *Scope.* Brain only. Workers never request an attested artifact and are unaffected.
+3. *What is skipped, and what is not.* The skipped sub-check is exactly the consumption of the
+   bridge's `_meta.octog` answer on `session/set_mode` (the `attested_surface` comparison and
+   the `launch_digest` echo, which physically cannot be echoed by a bridge that answers
+   nothing). Everything else octog verifies itself is **kept**: the pinned bridge version, the
+   artifact identity octog computes from the bundle it is about to launch, the isolation
+   claims verified against the recorded probe (`verify_isolation_claims`), and the fact that
+   octog spawned the process and holds its pipe. The brain still runs on `DenyAllTools`, the
+   brain tool mount is still mandatory, and every `sys_*` call still passes the governed
+   executor and the PEP.
+4. *Truthful state.* `sys_session_get_info.brain_readiness` reports the string
+   `"unattested-dev"` instead of `true`. RFC 0006 §1.4 already states that the boolean is
+   only the compatible surface and that octog returns a structured status; this amendment
+   extends that status with one value. Any comparison that expects an attested brain
+   (`== true`) fails; `"unattested-dev"` is never coerced to `true`. The run report printed
+   before the run starts carries the same value, and every root Task, Attempt and
+   Operation Ledger row written during the run is tagged `admission = "unattested-dev"`.
+5. *Evidence boundary.* A run admitted this way is **never** Phase 23 acceptance evidence.
+   Rows of #12 that require a real-bridge probe stay BLOCKED / NOT_RUN under this path,
+   exactly as the Acceptance section below already allows for "merged but probe not passed".
+   The D-T9 debate made this a bottom line on all four sides.
+6. *Not a precedent.* This is not a general "skip a check" mechanism. Each future relaxation
+   needs its own dated amendment with the same gate shape.
+
+**Readiness table addition.** Under the gate, `attestation-failed` for the brain resolves to
+`brain_readiness = "unattested-dev"` and the run proceeds. Without the gate the row is
+unchanged (`octog run` fails).
+
+| Category | Meaning | Brain (gate off) | Brain (gate on) | Worker |
+| --- | --- | --- | --- | --- |
+| `unattested-dev` | brain admitted without a manifest answer under `cfg(debug_assertions)` + `OCTOG_DEV_UNATTESTED_BRAIN=1` | n/a | run proceeds, tagged, not acceptance evidence | n/a |
+
+**Expiry.** If any pinned bridge answers `_meta.octog` version `"1"` on `session/set_mode`
+before 2027-02-01, this amendment is obsolete: the switch is removed in the same PR that
+bumps the pin, and this section is marked superseded. The expiry is observed by the
+real-bridge acceptance rows of #12, not by a reminder.
+
+**Rejected alternatives.** (a) *No switch, patch the bridge locally*: has no admission path
+today (see Motivation) and needs octog work of the same size to admit a local artifact, which
+would also blur "bridge answered" with "octog answered for it". (b) *A `[run] mode = "dev"`
+config key*: readable by a release binary; rejected by the debate as a disjunction. (c)
+*Keep the `launch_digest` echo*: unsatisfiable when the bridge answers nothing.
+
 ## Readiness categories
 
 `false` maps to one of:
@@ -569,6 +643,8 @@ sufficient by construction" was withdrawn in favour of "sufficient after the rou
 - Resolved by the 2027-01-01 amendment: `PermissionMode::ReadOnly` is valid for a `Worker` role
   (the review worker is the natural case); it is admitted in claude bridge mode `"default"` and
   scoped by octog's PEP, with zero PEP grants under deny-ALL.
+- Resolved by the 2027-01-02 amendment: RFC 0006 §1.4's readiness status admits one more
+  brain-only value, `"unattested-dev"`, under the development gate; the list was not closed.
 
 # Future possibilities
 

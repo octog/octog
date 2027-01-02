@@ -168,6 +168,9 @@ turns “trigger one brain turn” into “re-enqueue once per notification”.
   RFC 0057 with `"mode-unsupported"` / `"isolation-unsupported"` / `"attestation-failed"`). A failed
   readiness probe only makes that harness unselectable; it does not fail `AgentSpec` static validation. The brain's own
   harness is not among the 2 keys; if the brain is not ready, `octog run` fails immediately.
+  The brain's own readiness is the same structured status: `true`, `false`, or (RFC 0057 amendment
+  2027-01-02, development builds only) `"unattested-dev"`, which admits the run and is never acceptance
+  evidence.
 - A single bad plugin is quarantined (load error recorded, skipped) and does not affect other harnesses.
 - Capabilities are declared per engine: `systemPrompt` `override` (claude) and `append` (codex) are declared separately;
   no common mode is assumed.
