@@ -531,32 +531,39 @@ async fn request_review(
     brain: &octog::runtime::orchestration::ToolExecutionIdentity,
     spawned: &SpawnedChild,
 ) -> serde_json::Value {
+    let outcome = request_review_raw(orchestration, brain, spawned, "review").await;
+    assert!(outcome.ok, "{}", outcome.output_json);
+    serde_json::from_str(&outcome.output_json).expect("receipt")
+}
+
+async fn request_review_raw(
+    orchestration: &Orchestration,
+    brain: &octog::runtime::orchestration::ToolExecutionIdentity,
+    spawned: &SpawnedChild,
+    call_id: &str,
+) -> octog::contracts::ports::ToolCallOutcome {
     let snapshot_hash = canonical_sha256(&serde_json::json!({}));
     let scope = Arc::new(ToolExecutionScope::new(
         brain.task_id.clone(),
         brain.attempt_id.clone(),
-        SessionId::new(format!("run-{}", brain.task_id.as_str())),
+        SessionId::new(format!("run-{call_id}-{}", brain.task_id.as_str())),
         Track::Task,
         ".".to_string(),
         snapshot_hash,
         None,
         CancellationToken::new(),
     ));
-    let outcome =
-        octog::kernel::policy_scope::with_tool_scope(
-            scope,
-            orchestration.execute(&octog::contracts::ports::ToolCallRequest {
-                call_id: "review".to_string(),
-                normalized_name: tool_names::REQUEST_REVIEW.to_string(),
-                arguments_json:
-                    serde_json::json!({ "child_task_id": spawned.lineage.task_id.as_str() })
-                        .to_string(),
-            }),
-        )
-        .await
-        .expect("review call");
-    assert!(outcome.ok, "{}", outcome.output_json);
-    serde_json::from_str(&outcome.output_json).expect("receipt")
+    octog::kernel::policy_scope::with_tool_scope(
+        scope,
+        orchestration.execute(&octog::contracts::ports::ToolCallRequest {
+            call_id: call_id.to_string(),
+            normalized_name: tool_names::REQUEST_REVIEW.to_string(),
+            arguments_json: serde_json::json!({ "child_task_id": spawned.lineage.task_id.as_str() })
+                .to_string(),
+        }),
+    )
+    .await
+    .expect("review call")
 }
 
 /// T6-05 / T6-06 / T6-07: a same-vendor reviewer (descriptor override) is refused without a
@@ -744,6 +751,35 @@ async fn t6_13_the_same_commit_is_reviewed_once() {
     let (brain, spawned) = implementer_child(&orchestration, &fx.root).await;
     let _first = request_review(&orchestration, &brain, &spawned).await;
     let reviewer = orchestration.take_reviewers().remove(0);
+    // The reviewer is launched and not terminal: a second request for the same commit is
+    // refused while it runs, before anything is bound.
+    let while_running = octog::kernel::policy_scope::with_tool_scope(
+        Arc::new(ToolExecutionScope::new(
+            brain.task_id.clone(),
+            brain.attempt_id.clone(),
+            SessionId::new("run-live"),
+            Track::Task,
+            ".".to_string(),
+            canonical_sha256(&serde_json::json!({})),
+            None,
+            CancellationToken::new(),
+        )),
+        orchestration.execute(&octog::contracts::ports::ToolCallRequest {
+            call_id: "review-live".to_string(),
+            normalized_name: tool_names::REQUEST_REVIEW.to_string(),
+            arguments_json: serde_json::json!({
+                "child_task_id": spawned.lineage.task_id.as_str()
+            })
+            .to_string(),
+        }),
+    )
+    .await
+    .expect("call while running");
+    assert!(
+        !while_running.ok && while_running.output_json.contains("already has a review"),
+        "{}",
+        while_running.output_json
+    );
     let _ = orchestration
         .bind_review_verdict(
             &reviewer.spawned.lineage.task_id,
@@ -784,6 +820,50 @@ async fn t6_13_the_same_commit_is_reviewed_once() {
     assert!(
         orchestration.take_reviewers().is_empty(),
         "no second reviewer is launched"
+    );
+}
+
+/// A reviewer whose launch fails binds nothing and leaves the commit reviewable: the request
+/// reports the launch failure, the failed reviewer child is closed, and a second request
+/// for the same commit starts a reviewer that binds normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t6_a_failed_reviewer_launch_leaves_the_commit_retryable() {
+    let fx = fixture(("reviewer", REVIEW_YAML), None).await;
+    let (_composition, orchestration, _orchestrator) = compose(&fx, None).await;
+    let (brain, spawned) = implementer_child(&orchestration, &fx.root).await;
+    let scenario = fx.root.join("control").join("scenario-claude");
+    std::fs::write(&scenario, "exit-on-start\n").expect("failing scenario");
+    let first = request_review_raw(&orchestration, &brain, &spawned, "review-fail").await;
+    assert!(
+        !first.ok,
+        "a failed launch is reported: {}",
+        first.output_json
+    );
+    assert!(
+        first.output_json.contains("reviewer could not be launched"),
+        "{}",
+        first.output_json
+    );
+    std::fs::write(&scenario, "complete\n").expect("working scenario");
+    let receipt = request_review(&orchestration, &brain, &spawned).await;
+    let reviewer = orchestration.take_reviewers().remove(0);
+    let bound = orchestration
+        .bind_review_verdict(
+            &reviewer.spawned.lineage.task_id,
+            &reviewer.snapshot,
+            &verdict_text(&reviewer.snapshot, true),
+            &reviewer.implementer_workdir,
+        )
+        .await
+        .expect("bind after retry");
+    assert_eq!(bound.verdict, "accepted", "{bound:?}");
+    assert!(
+        receipt["reviewer_task_id"]
+            .as_str()
+            .expect("id")
+            .ends_with("-2"),
+        "the retry is a second reviewer child: {}",
+        receipt["reviewer_task_id"]
     );
 }
 
