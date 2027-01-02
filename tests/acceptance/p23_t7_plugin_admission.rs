@@ -629,6 +629,8 @@ async fn t7_03_08_09_10_11_plugin_child_dispatches_on_the_governed_path() {
         relay.contains("\"outcome\"") && relay.contains("\"selected\"") && relay.contains("reject"),
         "the Permission Handler's denial is what the bridge received: {relay:?}"
     );
+    // The bridge ends the turn only after the answer (the fake holds the prompt until
+    // id 9001 arrives), so a completed turn with a recorded answer proves the order.
     assert!(
         ledger.denials.load(Ordering::SeqCst) >= 1,
         "the denial reached the ledger"
@@ -644,6 +646,67 @@ async fn t7_03_08_09_10_11_plugin_child_dispatches_on_the_governed_path() {
     assert_env_only_allowlist(blocks[0]);
 }
 
+/// Every admissible worker `PermissionMode` attaches a plugin session (the RFC 0057
+/// amendment rule: the bridge runs in the one ACP `default` mode and octog's PEP scopes the
+/// session); `mode-unsupported` is reserved for a brain role on a plugin.
+#[tokio::test]
+async fn t7_16_plugin_worker_accepts_every_admissible_mode() {
+    let fx = Fixture::new();
+    fx.user_plugin("mock", &fx.good_manifest());
+    let plugins = loaded_plugins(&fx);
+    let permission: Arc<dyn octog::contracts::ports::PermissionHandler> = Arc::new(DenyAllTools);
+    let ledger = Arc::new(CountingLedger::default());
+    let launcher = LocalWorkerLauncher::from_plugins(plugins.clone()).with_engine(
+        PLUGIN_ID,
+        Arc::new(
+            AcpEngine::from_plugin_descriptor(&plugins[0], fx.root.join("data"), permission)
+                .expect("plugin engine")
+                .with_denial_ledger(ledger as Arc<dyn ToolOperationLedger>),
+        ),
+    );
+    for mode in [
+        PermissionMode::Default,
+        PermissionMode::ReadOnly,
+        PermissionMode::WorkspaceWrite,
+    ] {
+        let child_dir = tempfile::tempdir().expect("child workdir");
+        let worker = launcher
+            .launch_for_session(PLUGIN_ID, child_dir.path().to_str().expect("utf8"), mode)
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: launch: {error}"));
+        let options = SessionOptions {
+            role: SessionRole::Worker,
+            permission_mode: mode,
+            workdir: child_dir.path().display().to_string(),
+            ..SessionOptions::default()
+        };
+        let session = launcher
+            .attach_session(&worker, PLUGIN_ID, options)
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: attach: {error}"));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        session
+            .prompt("work".to_string(), tx)
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: turn: {error}"));
+        session.close().await.expect("close");
+        let _ = launcher.terminate(&worker).await;
+    }
+    let wire = fx.wire();
+    let modes = wire
+        .iter()
+        .filter(|l| l.contains("session/set_mode"))
+        .count();
+    assert_eq!(modes, 3, "one set_mode per admitted mode: {wire:?}");
+    assert!(
+        wire.iter()
+            .filter(|l| l.contains("session/set_mode"))
+            .all(|l| l.contains("\"default\"")),
+        "every admitted mode rides on the ACP `default` id: {wire:?}"
+    );
+    // A plugin is never a brain: that refusal is pinned by the config unit test
+    // `service_defaults_cannot_change_brain_options_or_admit_unknown_bridges`.
+}
 /// The block holds only the manifest allowlist, the host allowlist the engine forwards and
 /// the isolation variables; no octog variable, no provider key (T7-08 / T7-11).
 fn assert_env_only_allowlist(block: &str) {

@@ -531,18 +531,18 @@ pub(super) fn run_preflight(root: &Path, config: &Config) -> Option<RunReport> {
         .enable_all()
         .build()
         .ok()?;
-    let (harnesses, unavailable, failure, brain) = match runtime
-        .block_on(check_run(&directory, &plugins))
-    {
-        Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
-        Err(reason) => {
-            // A brain refusal still reports the worker rows truthfully (#168 T7-01):
-            // the plugin probes are read-only handshakes with no prompt, so an operator
-            // sees the whole table before the run is refused.
-            let (rows, _) = runtime.block_on(probe_workers(&directory, &plugins, probe_session));
-            (rows, Vec::new(), Some(reason), None)
-        }
-    };
+    let (harnesses, unavailable, failure, brain) =
+        match runtime.block_on(check_run(&directory, &plugins)) {
+            Ok((harnesses, unavailable, brain)) => (harnesses, unavailable, None, Some(brain)),
+            Err(reason) => {
+                // A brain refusal still reports the worker rows truthfully (#168 T7-01):
+                // the plugin probes are read-only handshakes with no prompt, so an operator
+                // sees the whole table before the run is refused.
+                let (rows, unavailable) =
+                    runtime.block_on(probe_workers(&directory, &plugins, probe_session));
+                (rows, unavailable, Some(reason), None)
+            }
+        };
     let info = harnesses.session_info(&directory);
     let info = SessionInfo {
         brain_readiness: failure.is_none(),
@@ -2589,14 +2589,26 @@ fn child_engines(
     // child runs on the governed session path like a built-in and never on the bare path.
     // A plugin engine carries no provider binding (none is configured for it).
     let plugin_engines = plugins.iter().filter_map(|descriptor| {
-        let engine = AcpEngine::from_plugin_descriptor(
+        match AcpEngine::from_plugin_descriptor(
             descriptor,
             config.data_dir(),
             Arc::clone(&permission),
-        )
-        .ok()?
-        .with_denial_ledger(Arc::clone(&ledger));
-        Some((descriptor.id.clone(), Arc::new(engine)))
+        ) {
+            Ok(engine) => Some((
+                descriptor.id.clone(),
+                Arc::new(engine.with_denial_ledger(Arc::clone(&ledger))),
+            )),
+            // Fail closed: a plugin without an engine has no session path and its
+            // dispatch is refused (`launch_for_session` errors); never the bare path.
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %descriptor.id,
+                    %error,
+                    "harness plugin engine not built; its children are refused"
+                );
+                None
+            }
+        }
     });
     preset::PRESETS
         .iter()

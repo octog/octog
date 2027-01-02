@@ -190,6 +190,8 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
     // `session/set_mode` request of this SDK version carries no `_meta`, so the echo on the
     // mode answer reuses the digest of the session it belongs to.
     let mut launch_digest = String::new();
+    // The `session/prompt` request waiting for octog's permission answer (#168 T7-09).
+    let mut pending_permission_prompt: Option<Value> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -257,15 +259,44 @@ fn serve(control: &std::path::Path, scenario: &str, hold: bool) -> ExitCode {
                 });
                 let _ = writeln!(stdout, "{request}");
                 let _ = stdout.flush();
-                // The answer is handled by the main loop below: `stdin.lock()` is already
-                // held by its iterator, and a nested lock would deadlock this process.
+                // The bridge waits for the answer before it ends the turn: the prompt is
+                // not answered here. The answer arrives on the main loop (`stdin.lock()` is
+                // already held by its iterator; a nested lock would deadlock this process).
+                pending_permission_prompt = Some(message.clone());
+                continue;
             }
         }
         if message.get("id").and_then(Value::as_u64) == Some(9001) {
-            relay_log(
-                control,
-                &format!("permission answer: {}", message["result"]),
-            );
+            relay_log(control, &format!("permission answer: {message}"));
+            // octog answered: end the pending turn like a bridge that was refused the call.
+            if let Some(prompt) = pending_permission_prompt.take() {
+                let session = prompt
+                    .pointer("/params/sessionId")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let id = prompt.get("id").cloned().unwrap_or(Value::Null);
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": prompt_reply(control)}
+                            }
+                        }
+                    })
+                );
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}})
+                );
+                let _ = stdout.flush();
+            }
             continue;
         }
         if let Some(digest) = message
