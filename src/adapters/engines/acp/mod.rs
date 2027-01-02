@@ -41,7 +41,7 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionModeRequest,
-    StopReason, TextContent,
+    StopReason, TextContent, ToolKind,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use async_trait::async_trait;
@@ -1547,8 +1547,8 @@ async fn handle_permission_request(
         .ok()
         .and_then(|names| names.get(&call_id).cloned());
 
-    let tool = match verified_tool(&request, remembered) {
-        Ok(tool) if !tool.name.trim().is_empty() => tool,
+    let verified = match verified_tool(&request, remembered) {
+        Ok(verified) if !verified.tool.name.trim().is_empty() => verified,
         _ => {
             // Hard denial by construction: the handler is not consulted, so no answer from a human
             // can turn an unverifiable name into an authorized call (spec §5.1).
@@ -1562,6 +1562,28 @@ async fn handle_permission_request(
             return reject_response(&request);
         }
     };
+
+    let tool = verified.tool;
+    // A command identity derived from the request's shape (no programmatic name) is bound to
+    // the directory the bridge named. A `cwd` that is not the session workdir is a different
+    // execution than the one the session was admitted for.
+    if let Some(cwd) = &verified.derived_cwd
+        && !same_directory(&state.workdir, std::path::Path::new(cwd))
+    {
+        state
+            .audit_refusal(
+                &request,
+                session_hash,
+                Some(&tool.name),
+                DenialExit::DeniedByPep,
+            )
+            .await;
+        warn!(
+            engine = state.engine_id,
+            "permission request rejected: derived command cwd is not the session workdir"
+        );
+        return reject_response(&request);
+    }
 
     let decision_request = PermissionRequest {
         session_id: SessionId::new(claimed.to_owned()),
@@ -1692,6 +1714,9 @@ fn claude_worker_mode_allows(
         PermissionMode::Default => return true,
         PermissionMode::WorkspaceWrite => {}
     }
+    if normalized_tool_name == BASH_TOOL {
+        return bounded_git_command(raw_input);
+    }
     if !is_edit_class_tool(normalized_tool_name) {
         return false;
     }
@@ -1705,9 +1730,199 @@ fn claude_worker_mode_allows(
 }
 
 /// The claude tools that modify files. Everything else (Bash, MCP, WebFetch, ...)
-/// is not an edit and is denied under `WorkspaceWrite`.
+/// is not an edit; under `WorkspaceWrite` only the bounded git chain of
+/// [`bounded_git_command`] is admitted, everything else is denied.
 fn is_edit_class_tool(name: &str) -> bool {
     matches!(name, "Edit" | "Write" | "NotebookEdit" | "MultiEdit")
+}
+
+/// The claude shell tool.
+const BASH_TOOL: &str = "Bash";
+
+/// The identity derived for a permission request that carries no programmatic name but
+/// the ACP `execute` kind and a `{command, cwd?}` input (the pinned Codex bridge's shape for
+/// a command the model asked for with a pending approval, octog/octog#171 F-C).
+const DERIVED_EXECUTE_COMMAND: &str = "acp_execute_command";
+
+/// Whether a claude `Bash` input is exactly the bounded git chain an implementer needs to
+/// commit its own work (octog/octog#171 F-B, option 2).
+///
+/// Admitted: `git [-c user.name=<v>] [-c user.email=<v>] add [-A|--all] [<path>...]` and
+/// `git [-c user.name=<v>] [-c user.email=<v>] commit -m <message>`, joined only by `&&`.
+/// Every other shell syntax (`;`, `|`, `||`, `&`, `$`, backticks, redirects, globs, newlines,
+/// subshells), any other subcommand (`push`, `reset`, `checkout`, ...), any other option,
+/// an absolute or parent-relative path and an input without a single `command` string are
+/// denied. The command is tokenized with quotes preserved; nothing is ever executed here.
+fn bounded_git_command(raw_input: &str) -> bool {
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(raw_input) else {
+        return false;
+    };
+    let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    // The claude bridge attaches a free-text `description` to a Bash call; it is never
+    // executed, so it is ignored. Any other key (a `cwd`, a `timeout`, ...) is not a shape
+    // this grant was written for and denies.
+    if input.as_object().is_none_or(|map| {
+        map.iter()
+            .any(|(key, value)| key != "command" && (key != "description" || !value.is_string()))
+    }) {
+        return false;
+    }
+    if command.contains(|character: char| {
+        matches!(
+            character,
+            ';' | '|'
+                | '$'
+                | '`'
+                | '<'
+                | '>'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '('
+                | ')'
+                | '~'
+                | '!'
+                | '#'
+                | '\n'
+                | '\r'
+                | '\\'
+        )
+    }) {
+        return false;
+    }
+    let segments: Vec<&str> = command.split("&&").map(str::trim).collect();
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|segment| segment.is_empty() || segment.contains('&'))
+    {
+        // A single `&` left after the `&&` split would background a command or bind two
+        // tokens into one word; neither is a shape this grant admits.
+        return false;
+    }
+    segments
+        .iter()
+        .all(|segment| is_bounded_git_invocation(segment))
+}
+
+/// Whether one `git ...` invocation (no shell operators) is an allowed `add` or `commit`.
+fn is_bounded_git_invocation(segment: &str) -> bool {
+    let Some(tokens) = shell_tokens(segment) else {
+        return false;
+    };
+    let mut tokens = tokens.into_iter().peekable();
+    if tokens.next().as_deref() != Some("git") {
+        return false;
+    }
+    let mut subcommand: Option<String> = None;
+    while let Some(token) = tokens.next() {
+        if token == "-c" {
+            let Some(setting) = tokens.next() else {
+                return false;
+            };
+            if !is_allowed_git_config(&setting) {
+                return false;
+            }
+            continue;
+        }
+        subcommand = Some(token);
+        break;
+    }
+    let rest: Vec<String> = tokens.collect();
+    match subcommand.as_deref() {
+        Some("add") => {
+            !rest.is_empty()
+                && rest.iter().all(|argument| {
+                    matches!(argument.as_str(), "-A" | "--all" | ".")
+                        || is_relative_worktree_path(argument)
+                })
+        }
+        Some("commit") => is_bounded_commit_arguments(&rest),
+        _ => false,
+    }
+}
+
+/// Splits one invocation into tokens, honouring `'...'` and `"..."`. A quote that is
+/// never closed, or a backslash inside a double-quoted token, yields `None`.
+fn shell_tokens(segment: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    for character in segment.chars() {
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                } else if character == '\\' {
+                    return None;
+                } else {
+                    current.push(character);
+                }
+            }
+            None if character == '\'' || character == '"' => {
+                quote = Some(character);
+                has_token = true;
+            }
+            None if character.is_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            None => {
+                current.push(character);
+                has_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    Some(tokens)
+}
+
+/// The only inline git settings an implementer may pass: its own identity for the commit.
+fn is_allowed_git_config(setting: &str) -> bool {
+    let Some((key, value)) = setting.split_once('=') else {
+        return false;
+    };
+    if !matches!(key, "user.name" | "user.email") || value.is_empty() {
+        return false;
+    }
+    value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || " ._@+-".contains(character))
+}
+
+/// A path inside the worktree: relative, no `..` component, no leading dash, no whitespace.
+fn is_relative_worktree_path(argument: &str) -> bool {
+    !argument.is_empty()
+        && !argument.starts_with('-')
+        && !argument.starts_with('/')
+        && !argument.contains('\\')
+        && !argument.contains(char::is_whitespace)
+        && std::path::Path::new(argument)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+/// `commit` takes exactly one `-m <message>` (one token; quote a message with spaces) and
+/// nothing else.
+fn is_bounded_commit_arguments(rest: &[String]) -> bool {
+    let mut arguments = rest.iter();
+    matches!(
+        (arguments.next(), arguments.next(), arguments.next()),
+        (Some(flag), Some(_message), None) if flag == "-m"
+    )
 }
 
 /// The single target path of an edit-class input. An input that carries none of the
@@ -1735,10 +1950,12 @@ fn edit_target_path(input: &serde_json::Value) -> Option<String> {
     found
 }
 
-/// Whether `target` resolves to a regular file strictly inside `workdir`, checked
-/// against the real filesystem at decision time. Fails closed: a `..` component,
-/// a symlink / junction on the path, a target equal to or outside `workdir`, a
-/// canonicalisation failure, or a non-regular file all deny.
+/// Whether `target` is a regular file strictly inside `workdir`, or a not-yet-existing
+/// file whose parent is an existing directory inside `workdir`, checked against the real
+/// filesystem at decision time. Fails closed: a `..` component, a symlink / junction on
+/// the path, a target equal to or outside `workdir`, a canonicalisation failure, a
+/// non-regular file, or a missing parent all deny (octog/octog#171 F-A: a `Write` of a new
+/// file must reach the handler; only the leaf may be absent).
 fn edit_target_inside_workdir(workdir: &std::path::Path, target: &str) -> bool {
     let candidate = std::path::Path::new(target);
     if candidate
@@ -1752,9 +1969,14 @@ fn edit_target_inside_workdir(workdir: &std::path::Path, target: &str) -> bool {
     } else {
         workdir.join(candidate)
     };
+    let Some(file_name) = joined.file_name().map(std::ffi::OsStr::to_owned) else {
+        return false;
+    };
+    let parent = joined.parent().map(std::path::Path::to_path_buf);
     // Reject any symlink on the way before canonicalising, so a link inside the
-    // worktree cannot point the edit outside it.
+    // worktree cannot point the edit outside it. The leaf is checked last and may be absent.
     let mut cursor = std::path::PathBuf::new();
+    let mut leaf_exists = true;
     for component in joined.components() {
         // A Windows verbatim prefix (`\\?\C:`) is not a filesystem object on its
         // own and cannot be a link; probing it fails with "incorrect function".
@@ -1763,16 +1985,41 @@ fn edit_target_inside_workdir(workdir: &std::path::Path, target: &str) -> bool {
             continue;
         }
         cursor.push(component);
+        let is_leaf = cursor.file_name().is_some_and(|name| name == file_name);
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) if meta.file_type().is_symlink() => return false,
             Ok(meta) if is_reparse_point(&meta) => return false,
+            Ok(meta) if is_leaf => {
+                if !meta.is_file() {
+                    return false;
+                }
+            }
+            Ok(meta) if !meta.is_dir() => return false,
             Ok(_) => {}
+            // Only the leaf may be missing; a missing directory on the way denies.
+            Err(error) if is_leaf && error.kind() == std::io::ErrorKind::NotFound => {
+                leaf_exists = false;
+            }
             Err(_) => return false,
         }
     }
     let Ok(canonical_workdir) = workdir.canonicalize() else {
         return false;
     };
+    let Some(parent) = parent else {
+        return false;
+    };
+    let Ok(canonical_parent) = parent.canonicalize() else {
+        return false;
+    };
+    if !canonical_parent.starts_with(&canonical_workdir) {
+        return false;
+    }
+    if !leaf_exists {
+        // The parent is inside the worktree (it may be the worktree itself) and every
+        // existing component was checked for links; the new leaf lands strictly inside.
+        return true;
+    }
     let Ok(canonical_target) = joined.canonicalize() else {
         return false;
     };
@@ -1797,6 +2044,22 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Whether `left` and `right` name the same directory on the real filesystem.
+fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// The tool a permission request asks to authorize, plus the `cwd` a shape-derived command
+/// identity is bound to (`None` for a request that named its tool).
+#[derive(Debug, Clone)]
+struct VerifiedTool {
+    tool: NormalizedTool,
+    derived_cwd: Option<String>,
+}
+
 /// Resolves the tool the request asks to authorize, or explains why it cannot be trusted.
 ///
 /// Three cases, in order of authority:
@@ -1805,17 +2068,27 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
 /// 2. the request names a tool the announcement contradicts — rejected, because one of the two is
 ///    lying and there is no way to tell which;
 /// 3. the request carries no name — the announcement for this exact call id is the only evidence
-///    left, and it predates the request.
+///    left, and it predates the request;
+/// 4. the request carries no name and there is no announcement — the ACP `execute` kind with
+///    a `{command, cwd?}` input is a programmatic fact about the call, so it yields the fixed
+///    [`DERIVED_EXECUTE_COMMAND`] identity bound to that `cwd`; the title is never read
+///    (octog/octog#171 F-C). Any other nameless shape is rejected.
 fn verified_tool(
     request: &RequestPermissionRequest,
     remembered: Option<NormalizedTool>,
-) -> Result<NormalizedTool, String> {
+) -> Result<VerifiedTool, String> {
     let raw_input = request
         .tool_call
         .fields
         .raw_input
         .as_ref()
         .map(std::string::ToString::to_string);
+    let named = |tool: NormalizedTool| {
+        Ok(VerifiedTool {
+            tool,
+            derived_cwd: None,
+        })
+    };
     let declared = normalize_tool_call(
         request.tool_call.fields.name.as_deref(),
         raw_input.as_deref(),
@@ -1830,12 +2103,55 @@ fn verified_tool(
             // The request is authoritative for the name; the announcement may still be the only
             // one that carried the MCP server context.
             declared.mcp_server = declared.mcp_server.or(remembered.mcp_server);
-            Ok(declared)
+            named(declared)
         }
-        (Ok(declared), None) => Ok(declared),
-        (Err(_), Some(remembered)) if request.tool_call.fields.name.is_none() => Ok(remembered),
+        (Ok(declared), None) => named(declared),
+        (Err(_), Some(remembered)) if request.tool_call.fields.name.is_none() => named(remembered),
+        (Err(_), None) if request.tool_call.fields.name.is_none() => {
+            match derived_execute_command(request) {
+                Some((tool, cwd)) => Ok(VerifiedTool {
+                    tool,
+                    derived_cwd: Some(cwd),
+                }),
+                None => Err(derive_refusal(request)),
+            }
+        }
         (Err(error), _) => Err(error.to_string()),
     }
+}
+
+/// The `{command: string, cwd?: string}` shape under the ACP `execute` kind, the only
+/// nameless request that identifies a call without guessing from agent-chosen text.
+fn derived_execute_command(request: &RequestPermissionRequest) -> Option<(NormalizedTool, String)> {
+    if request.tool_call.fields.kind != Some(ToolKind::Execute) {
+        return None;
+    }
+    let raw = request.tool_call.fields.raw_input.as_ref()?;
+    let command = raw.get("command")?.as_str()?;
+    if command.trim().is_empty() {
+        return None;
+    }
+    let cwd = match raw.get("cwd") {
+        None | Some(serde_json::Value::Null) => {
+            return None;
+        }
+        Some(serde_json::Value::String(cwd)) if !cwd.trim().is_empty() => cwd.clone(),
+        Some(_) => return None,
+    };
+    Some((
+        NormalizedTool {
+            name: DERIVED_EXECUTE_COMMAND.to_string(),
+            mcp_server: None,
+        },
+        cwd,
+    ))
+}
+
+fn derive_refusal(request: &RequestPermissionRequest) -> String {
+    format!(
+        "permission request for call `{}` carries no programmatic name and no executable shape",
+        request.tool_call.tool_call_id.0
+    )
 }
 
 /// Option id to answer an approval with, by **kind** only: ids and titles come from the agent, so
@@ -2437,8 +2753,9 @@ mod tests {
         }
     }
 
-    /// M-07 / M-09: WorkspaceWrite allows only an edit whose target is a regular file
-    /// strictly inside the workdir, and a ReadOnly sibling sharing the same handler,
+    /// M-07 / M-09 (+ #171 F-A / F-B): WorkspaceWrite allows only an edit whose target is a
+    /// regular file strictly inside the workdir or a new file whose parent is inside it, plus
+    /// the bounded git chain in `Bash`; a ReadOnly sibling sharing the same handler,
     /// interleaved with every request, never inherits it.
     #[tokio::test]
     async fn a_workspace_write_claude_worker_allows_only_in_worktree_edits() {
@@ -2464,9 +2781,22 @@ mod tests {
             // real filesystem, so it is the same permitted target, not an escape.
             #[cfg(windows)]
             ("Edit", serde_json::json!({"file_path": "IN.RS"}), true),
+            ("Edit", serde_json::json!({"file_path": "missing.rs"}), true),
+            // #171 F-A: a new leaf under an existing in-worktree directory reaches the
+            // handler; a missing directory on the way still denies.
             (
-                "Edit",
-                serde_json::json!({"file_path": "missing.rs"}),
+                "Write",
+                serde_json::json!({"file_path": "sub/new.txt"}),
+                true,
+            ),
+            (
+                "Write",
+                serde_json::json!({"file_path": "missing-dir/new.txt"}),
+                false,
+            ),
+            (
+                "Write",
+                serde_json::json!({"file_path": "../outside-new.txt"}),
                 false,
             ),
             (
@@ -2494,6 +2824,18 @@ mod tests {
             ("Edit", serde_json::json!({"command": "ls"}), false),
             ("Bash", serde_json::json!({"file_path": "in.rs"}), false),
             ("Write", serde_json::json!({"file_path": "in.rs"}), true),
+            // #171 F-B: only the bounded git chain runs; `ls` stays denied.
+            ("Bash", serde_json::json!({"command": "ls"}), false),
+            (
+                "Bash",
+                serde_json::json!({"command": "git add -A && git -c user.name=t -c user.email=t@t commit -m 't6 real change'"}),
+                true,
+            ),
+            (
+                "Bash",
+                serde_json::json!({"command": "git add -A && git push"}),
+                false,
+            ),
         ];
         // A link inside the worktree that points outside it must be denied on every
         // platform: a directory symlink on Unix, a junction on Windows (a file symlink
@@ -2750,10 +3092,12 @@ mod tests {
             mcp_server: Some("fs".to_string()),
         };
 
-        let tool = verified_tool(&request, Some(announced)).expect("the announcement is enough");
+        let verified =
+            verified_tool(&request, Some(announced)).expect("the announcement is enough");
 
-        assert_eq!(tool.name, "mcp__fs__read");
-        assert_eq!(tool.mcp_server.as_deref(), Some("fs"));
+        assert_eq!(verified.tool.name, "mcp__fs__read");
+        assert_eq!(verified.tool.mcp_server.as_deref(), Some("fs"));
+        assert_eq!(verified.derived_cwd, None);
     }
 
     #[test]
@@ -2794,5 +3138,247 @@ mod tests {
         );
         // Idempotent, and the second call must not wait either.
         session.close().await.expect("closing twice is fine");
+    }
+    /// #171 A-06 (F-B, option 2): the bounded git chain is admitted under WorkspaceWrite and
+    /// every other shell shape is denied before the handler, whatever it claims to run.
+    #[test]
+    fn bounded_git_chain_admits_only_add_and_commit() {
+        let admitted = [
+            "git add -A && git commit -m t6",
+            "git add -A && git -c user.name=t -c user.email=t@t commit -m 't6 real change'",
+            "git add --all && git commit -m \"t6 real change\"",
+            "git add . && git commit -m t6",
+            "git add src/lib.rs docs/new.md && git commit -m t6",
+            "git commit -m t6",
+            "git -c user.name='Octo G' -c user.email=o@t.io commit -m t6",
+        ];
+        let denied = [
+            "git add -A && git commit -m x && git push",
+            "git add .; rm -rf /",
+            "git commit -m $(whoami)",
+            "git add ../x",
+            "git add /etc/passwd",
+            "git push",
+            "git reset --hard origin/main",
+            "cargo test",
+            "git add -A && git commit",
+            "git commit -m t6 --amend",
+            "git commit -m 'unterminated",
+            "git commit -a -m t6",
+            "git add -A &&",
+            "git add -A &",
+            "git add a&b",
+            "git commit -m x &",
+            "",
+            "git commit -m a && git commit -m b && git add -A && git push",
+            "git -c core.sshCommand=evil commit -m t6",
+            "git -c user.name=t commit -m t6 --author='x <y>'",
+            "git -c user.name=Octo G commit -m t6",
+            "git add -- ../x",
+        ];
+        for command in admitted {
+            let input = serde_json::json!({ "command": command }).to_string();
+            assert!(bounded_git_command(&input), "must admit: {command}");
+        }
+        for command in denied {
+            let input = serde_json::json!({ "command": command }).to_string();
+            assert!(!bounded_git_command(&input), "must deny: {command}");
+        }
+        // Shapes without exactly one `command` string are denied.
+        // The claude bridge's recorded Bash shape (command + free-text description) is admitted.
+        let recorded = serde_json::json!({
+            "command": "git add -A && git -c user.name=t -c user.email=t@t commit -m \"t6 real change\"",
+            "description": "Stage all changes and commit"
+        })
+        .to_string();
+        assert!(
+            bounded_git_command(&recorded),
+            "the recorded claude Bash shape"
+        );
+        for input in [
+            serde_json::json!({}).to_string(),
+            serde_json::json!({ "command": "" }).to_string(),
+            serde_json::json!({ "command": "git add -A", "cwd": "/tmp" }).to_string(),
+            serde_json::json!({ "command": "git add -A", "description": 7 }).to_string(),
+            serde_json::json!({ "command": ["git", "add"] }).to_string(),
+            "not json".to_string(),
+        ] {
+            assert!(!bounded_git_command(&input), "must deny shape: {input}");
+        }
+    }
+
+    struct DenyAll(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl PermissionHandler for DenyAll {
+        async fn decide(
+            &self,
+            _: &PermissionRequest,
+        ) -> Result<PermissionDecision, crate::contracts::errors::PermissionError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(PermissionDecision::Deny {
+                reason: "denied by test".to_string(),
+            })
+        }
+    }
+
+    /// A permission request with the given nameless fields and the AllowOnce / RejectOnce options.
+    fn nameless_request(
+        call_id: impl Into<String>,
+        fields: ToolCallUpdateFields,
+    ) -> RequestPermissionRequest {
+        RequestPermissionRequest::new(
+            "session-1",
+            ToolCallUpdate::new(call_id.into(), fields),
+            vec![
+                option("yes", PermissionOptionKind::AllowOnce),
+                option("no", PermissionOptionKind::RejectOnce),
+            ],
+        )
+    }
+
+    /// #171 A-03 / A-04 / A-05 (F-C): a nameless `execute` request with a `{command, cwd}`
+    /// input is verified as `acp_execute_command` bound to that cwd, consults the handler and
+    /// is allowed or denied by it; any other nameless shape is refused as unverifiable, and a
+    /// cwd that is not the session workdir is refused before the handler.
+    #[tokio::test]
+    async fn a_nameless_execute_request_is_verified_from_its_shape() {
+        let outer = tempfile::tempdir().unwrap();
+        let workdir = outer.path().canonicalize().unwrap();
+        let elsewhere = outer.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let refusals = Arc::new(Refusals::default());
+        let allow = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut state = worker_state(
+            preset::CODEX.engine_id,
+            PermissionMode::WorkspaceWrite,
+            workdir.clone(),
+            Arc::new(AllowAll(allow.clone())),
+        );
+        state.audit.ledger = Some(refusals.clone());
+        let deny = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut denying = worker_state(
+            preset::CODEX.engine_id,
+            PermissionMode::WorkspaceWrite,
+            workdir.clone(),
+            Arc::new(DenyAll(deny.clone())),
+        );
+        denying.audit.ledger = Some(refusals.clone());
+
+        // A-03: the recorded codex-acp shape (no name, kind execute, title, {command, cwd}).
+        let recorded = || {
+            ToolCallUpdateFields::new()
+                .kind(ToolKind::Execute)
+                .title("git add -A && git commit -m x".to_owned())
+                .raw_input(serde_json::json!({
+                    "command": "git add -A && git commit -m x",
+                    "cwd": workdir.to_str().unwrap(),
+                }))
+        };
+        let allowed =
+            handle_permission_request(&state, nameless_request("call-1", recorded())).await;
+        assert_eq!(
+            serde_json::to_value(allowed).unwrap(),
+            serde_json::to_value(allow_response("yes".to_owned())).unwrap(),
+            "a verifiable shape is allowed by the handler"
+        );
+        assert_eq!(
+            allow.load(Ordering::SeqCst),
+            1,
+            "the handler was consulted once"
+        );
+
+        // A-05: with the derivation in place a Deny decision still refuses the call.
+        let denied =
+            handle_permission_request(&denying, nameless_request("call-2", recorded())).await;
+        assert_eq!(
+            serde_json::to_value(denied).unwrap(),
+            serde_json::to_value(allow_response("no".to_owned())).unwrap(),
+            "a Deny decision refuses the call (no bypass)"
+        );
+        assert_eq!(deny.load(Ordering::SeqCst), 1);
+
+        // A-04: shapes the derivation cannot verify stay unverifiable; the handler is untouched.
+        let workdir_text = workdir.to_str().unwrap();
+        let unverifiable: Vec<ToolCallUpdateFields> = vec![
+            ToolCallUpdateFields::new()
+                .kind(ToolKind::Execute)
+                .title("git add -A".to_owned())
+                .raw_input(serde_json::json!({ "command": "git add -A" })),
+            ToolCallUpdateFields::new()
+                .kind(ToolKind::Execute)
+                .title("git add -A".to_owned())
+                .raw_input(serde_json::json!({ "cwd": workdir_text })),
+            ToolCallUpdateFields::new()
+                .kind(ToolKind::Edit)
+                .title("Edit file 'x'".to_owned())
+                .raw_input(serde_json::json!({ "command": "ls", "cwd": workdir_text })),
+            ToolCallUpdateFields::new()
+                .title("exec_command".to_owned())
+                .raw_input(serde_json::json!({ "command": "ls", "cwd": workdir_text })),
+            ToolCallUpdateFields::new()
+                .kind(ToolKind::Execute)
+                .title("exec_command".to_owned()),
+        ];
+        let before = allow.load(Ordering::SeqCst);
+        for (index, fields) in unverifiable.into_iter().enumerate() {
+            let response = handle_permission_request(
+                &state,
+                nameless_request(format!("call-u{index}"), fields),
+            )
+            .await;
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::to_value(allow_response("no".to_owned())).unwrap(),
+                "shape {index} must be refused"
+            );
+        }
+        assert_eq!(allow.load(Ordering::SeqCst), before, "no handler consult");
+
+        // A cwd other than the session workdir is a different execution: refused by the PEP.
+        let foreign = ToolCallUpdateFields::new()
+            .kind(ToolKind::Execute)
+            .title("git add -A".to_owned())
+            .raw_input(serde_json::json!({
+                "command": "git add -A",
+                "cwd": elsewhere.to_str().unwrap(),
+            }));
+        let response =
+            handle_permission_request(&state, nameless_request("call-cwd", foreign)).await;
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::to_value(allow_response("no".to_owned())).unwrap(),
+            "a foreign cwd is refused with the bridge's reject option"
+        );
+        assert_eq!(
+            allow.load(Ordering::SeqCst),
+            before,
+            "no handler consult for a foreign cwd"
+        );
+        let rows = refusals.0.lock().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.exit == DenialExit::UnverifiableTool)
+                .count(),
+            5,
+            "every unverifiable shape is audited"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.exit == DenialExit::DeniedByPep)
+                .count(),
+            2,
+            "the Deny decision and the foreign cwd are audited"
+        );
+        drop(rows);
+        // The derived identity is what the handler is asked about, bound to the request's cwd.
+        let recorded_request = nameless_request("call-1", recorded());
+        let (derived, cwd) = match verified_tool(&recorded_request, None) {
+            Ok(verified) => (verified.tool, verified.derived_cwd),
+            Err(error) => panic!("the recorded shape must verify: {error}"),
+        };
+        assert_eq!(derived.name, "acp_execute_command");
+        assert_eq!(derived.mcp_server, None);
+        assert_eq!(cwd.as_deref(), Some(workdir.to_str().unwrap()));
     }
 }
