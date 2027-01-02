@@ -31,6 +31,9 @@ fn parse_release(
         .next()
         .and_then(|value| value.into_string().ok())
         .ok_or_else(|| "missing credential".to_string())?;
+    if args.next().is_some() {
+        return Err("unknown trailing argument".to_string());
+    }
     crate::runtime::review::parse_vendor_release(&raw).map(Some)
 }
 
@@ -336,6 +339,29 @@ mod tests {
 
     fn run_args() -> impl Iterator<Item = OsString> {
         ["run", "agents", "goal"].map(OsString::from).into_iter()
+    }
+
+    #[test]
+    fn a_release_credential_must_be_the_last_argument() {
+        let digest = "a".repeat(64);
+        let credential = format!("run:openai:review-x:{digest}");
+        let ok = ["--release-vendor-review", credential.as_str()]
+            .into_iter()
+            .map(OsString::from);
+        assert!(parse_release(ok).expect("parses").is_some());
+
+        let trailing = [
+            "--release-vendor-review",
+            credential.as_str(),
+            "--release-vendor-review",
+            credential.as_str(),
+        ]
+        .into_iter()
+        .map(OsString::from);
+        assert_eq!(
+            parse_release(trailing).expect_err("a second flag is refused"),
+            "unknown trailing argument"
+        );
     }
 
     #[test]

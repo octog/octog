@@ -351,7 +351,7 @@ where
 }
 
 /// Pre-prompt failure: stop the process and fail the child only on a confirmed stop.
-async fn stop_and_fail<S, I, W, T>(
+pub(crate) async fn stop_and_fail<S, I, W, T>(
     orchestration: Arc<SubTaskOrchestrator<S, I, W, T>>,
     child_task_id: &TaskId,
 ) -> ChildSessionOutcome

@@ -1374,6 +1374,9 @@ pub async fn run_root(
             // The mount is torn down inside `run_turn` before it returns: an unsettled denial
             // audit parks the root even when the turn itself failed (octog/octog#107 v1.2 §5.5).
             mount.end_attempt(&root.attempt_id);
+            // A reviewer the failed turn had already launched is closed, never abandoned
+            // as a `Running` child with no session behind it.
+            abandon_reviewers(&orchestration).await;
             if let Some(parked) = park_if_audit_unsettled(&orchestration, &mount, &root).await? {
                 return Ok(parked);
             }
@@ -1388,13 +1391,14 @@ pub async fn run_root(
         }
     };
     mount.end_attempt(&root.attempt_id);
+    // Reviewers `sys_request_review` launched inside the turn run their governed turns
+    // detached, like every other session child (octog/octog#165); they are already
+    // `Running`, so the launch loop below must not touch them. They start before the
+    // audit park so a parked root still has the reviewer's completion to wake it.
+    let reviewing = launch_reviewers(&orchestration, &orchestrator, &options).await;
     if let Some(parked) = park_if_audit_unsettled(&orchestration, &mount, &root).await? {
         return Ok(parked);
     }
-    // Reviewers `sys_request_review` launched inside the turn run their governed turns
-    // detached, like every other session child (octog/octog#165); they are already
-    // `Running`, so the launch loop below must not touch them.
-    let reviewing = launch_reviewers(&orchestration, &orchestrator, &options).await;
     // A reviewer counts as a dispatched descendant: its governed turn is detached and
     // writes the verdict and the brain's inbox entry, so a turn that only launched
     // reviewers must still go through the wait loop. Completing the root here would end
@@ -1568,6 +1572,7 @@ pub async fn run_root(
         .await?
         {
             TurnOutcome::Finished(outcome) => {
+                launch_reviewers(&orchestration, &orchestrator, &options).await;
                 drop(observers);
                 return Ok(outcome);
             }
@@ -1579,6 +1584,18 @@ pub async fn run_root(
                 parked = orchestration.repark_root(&resumed).await?;
             }
         }
+    }
+}
+
+/// Closes every reviewer the brain launched in a turn that then failed: its process is
+/// stopped and its child ends as failed only on a confirmed stop (C-18), through the same
+/// pre-prompt path as a failed session attach.
+async fn abandon_reviewers(orchestration: &Arc<RunOrchestration>) {
+    for reviewer in orchestration.take_reviewers() {
+        let task_id = reviewer.spawned.lineage.task_id.clone();
+        let outcome =
+            crate::runtime::child_session::stop_and_fail(Arc::clone(orchestration), &task_id).await;
+        tracing::info!(child = %task_id, ?outcome, "reviewer abandoned by a failed brain turn");
     }
 }
 
