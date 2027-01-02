@@ -303,8 +303,12 @@ impl AcpEngine {
         .await;
         match session {
             Ok(live) => {
-                drop(live);
-                Ok(())
+                // `close` waits for the driver to reclaim the process tree (`finished`),
+                // so no probe process outlives this call; a drop alone only closes the
+                // command channel and leaves the reclaim racing the caller.
+                live.close()
+                    .await
+                    .map_err(|_| ReadinessReason::AcpInitFailed)
             }
             Err(AgentError::Engine(EngineError::Admission(reason))) => Err(reason),
             Err(_) => Err(ReadinessReason::AcpInitFailed),
